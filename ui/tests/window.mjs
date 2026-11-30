@@ -56,6 +56,7 @@ import { testArtifactStage2 } from "./artifact-stage2.mjs";
 import { testArtifactFlow } from "./artifact-flow.mjs";
 import { testArtifactGeist } from "./artifact-geist.mjs";
 import { testArtifactSeams } from "./artifact-seams.mjs";
+import { testArtifactPress } from "./artifact-press.mjs";
 import { testAgentSupport } from "./agent-support.mjs";
 import { testCoordinatorDesk } from "./coordinator-desk.mjs";
 import { testQuotaWallChip } from "./quota-wall-chip.mjs";
@@ -159,6 +160,7 @@ import { testEditorRecovery } from "./editor-recovery.mjs";
 import { testComposerAttach } from "./attach.mjs";
 import { testComposerMenuHandling, testComposerMenuPosition } from "./composer-menu-position.mjs";
 import { testComposerEffort } from "./composer-effort.mjs";
+import { testComposerBeforeCatalog } from "./composer-before-catalog.mjs";
 import { testImeBrokenCommit } from "./ime-broken-commit.mjs";
 import { testImeKoreanRegression } from "./ime-korean-regression.mjs";
 import { testWorkers } from "./workers.mjs";
@@ -768,6 +770,9 @@ suite("artifact-flow", ({ browser, origin, ok }) => testArtifactFlow(browser, or
 suite("artifact-geist", ({ browser, origin, ok }) => testArtifactGeist(browser, origin, ok));
 // 아티팩트의 이음매(2026-11-10): 접힌 사이드바의 「새 N」, 프로젝트의 띠, 카드의 「새」 · 프로젝트 · 지식, 읽는 칸의 지식 페이지.
 suite("artifact-seams", ({ browser, origin, ok }) => testArtifactSeams(browser, origin, ok));
+// 카드 하나를 누를 때 하는 일(t-134792): 서랍을 연 채 누름은 카드를 다시 입히지 않고 레이아웃을 읽지 않는다, 큰 본문은 앞부분 먼저,
+// 바뀌지 않은 다시 읽기는 아무것도 쓰지 않는다.
+suite("artifact-press", ({ browser, origin, ok }) => testArtifactPress(browser, origin, ok));
 suite("agent-support", ({ browser, origin, ok }) => testAgentSupport(browser, origin, ok));
 // The coordinator's desk above the task list (t-6588, docs/design/agent-board-round4.md).
 suite("coordinator-desk", ({ browser, origin, ok }) => testCoordinatorDesk(browser, origin, ok));
@@ -7504,6 +7509,134 @@ ok(
   JSON.stringify({ linuxSelection, linuxSelectionFaults }),
 );
 await linuxSelectionPage.close();
+
+/* A selection the person leaves before its capture (t-136370). The window remembers a selection 100 ms after the
+ * last selection event; it used to read the field in front at that moment, so a click into another field inside
+ * those 100 ms — or one a busy main thread hands over ahead of the timer — left the capture reading the field the
+ * person had moved to, and the middle click pasted what was remembered before. Each order below is made in one task,
+ * so no timer runs inside it, and each wait is for the state it needs. Linux runs with the system's PRIMARY read
+ * refused, so on both platforms the window's own copy is what pastes. */
+for (const [platformName, platform] of [["macOS", "MacIntel"], ["Linux", "Linux x86_64"]]) {
+  const leftFaults = [];
+  const leftPage = await openPlainWindowPage(browser, origin, {
+    viewport: { width: 960, height: 720 }, faults: leftFaults,
+    prepare: async (page) => {
+      await addReportedPlatform(page, platform);
+      await standBackend(page);
+    },
+  });
+  const left = await leftPage.evaluate(async () => {
+    const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+    window.__PRIMARY_WRITES__ = [];
+    window.__ANSWER__.write_primary_selection = (args) => (window.__PRIMARY_WRITES__.push(args.text), null);
+    window.__FAIL__.add("read_primary_selection");
+    // The capture has run: its timer is spent and the native write it chained has answered.
+    const settled = async () => {
+      for (let beat = 0; beat < 300 && primarySelectionCaptureTimer !== 0; beat += 1) await wait(10);
+      await primarySelectionNativeWrite;
+    };
+    const pasted = async (field) => {
+      for (let beat = 0; beat < 300 && field.value === "target:"; beat += 1) await wait(10);
+      return field.value;
+    };
+    const press = (node, button) => {
+      for (const type of button === 1 ? ["mousedown", "mouseup", "auxclick"] : ["mousedown", "mouseup", "click"]) {
+        node.dispatchEvent(new MouseEvent(type, { button, bubbles: true, cancelable: true }));
+      }
+    };
+    const select = (field) => {
+      field.focus();
+      field.setSelectionRange(0, field.value.length);
+      field.dispatchEvent(new Event("select", { bubbles: true }));
+    };
+    // A left click into the field: its focus, and a caret at its end.
+    const clickInto = (field) => {
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+      press(field, 0);
+    };
+    const source = document.createElement("textarea");
+    const target = document.createElement("textarea");
+    const secret = document.createElement("input");
+    source.value = "source words";
+    secret.type = "password";
+    secret.value = "secret words";
+    document.body.append(source, target, secret);
+    const earlier = async () => {
+      rememberPrimarySelection("earlier words");
+      target.value = "target:";
+      await settled();
+    };
+
+    // Left inside the 100 ms, pasted after the capture has run.
+    await earlier();
+    select(source);
+    clickInto(target);
+    await settled();
+    const leftRemembered = privatePrimarySelectionText;
+    press(target, 1);
+    const leftPaste = await pasted(target);
+
+    // Left and pasted inside the 100 ms: the middle click comes while the capture still waits.
+    await earlier();
+    select(source);
+    clickInto(target);
+    press(target, 1);
+    const pendingPaste = await pasted(target);
+    await settled();
+    const leftWrites = [...window.__PRIMARY_WRITES__];
+
+    // What stays: a password field's selection is never remembered and the empty caret after it clears nothing,
+    // and a drag of twelve selection events is one capture.
+    await earlier();
+    select(secret);
+    clickInto(target);
+    await settled();
+    const afterSecret = privatePrimarySelectionText;
+    const dragFrom = window.__PRIMARY_WRITES__.length;
+    source.focus();
+    for (let end = 1; end <= source.value.length; end += 1) {
+      source.setSelectionRange(0, end);
+      source.dispatchEvent(new Event("select", { bubbles: true }));
+    }
+    await settled();
+    const answer = {
+      linux: usesLinuxPlatform,
+      leftRemembered,
+      leftPaste,
+      pendingPaste,
+      leftWrites,
+      afterSecret,
+      dragRemembered: privatePrimarySelectionText,
+      dragWrites: window.__PRIMARY_WRITES__.slice(dragFrom),
+    };
+    window.__FAIL__.delete("read_primary_selection");
+    source.remove();
+    target.remove();
+    secret.remove();
+    return answer;
+  });
+  const linuxRoad = platformName === "Linux";
+  ok(
+    `${platformName}: a selection left before its capture is what the middle click pastes, after the capture and before it`,
+    left.linux === linuxRoad &&
+      left.leftRemembered === "source words" && left.leftPaste === "target:source words" &&
+      left.pendingPaste === "target:source words" &&
+      JSON.stringify(left.leftWrites) === JSON.stringify(linuxRoad
+        ? ["earlier words", "source words", "earlier words", "source words"]
+        : []) &&
+      leftFaults.length === 0,
+    JSON.stringify({ left, leftFaults }),
+  );
+  ok(
+    `${platformName}: a selection taken at its event still skips password fields, outlasts an empty caret, and is one capture per drag`,
+    left.afterSecret === "earlier words" && left.dragRemembered === "source words" &&
+      JSON.stringify(left.dragWrites) === JSON.stringify(linuxRoad ? ["source words"] : []) &&
+      leftFaults.length === 0,
+    JSON.stringify({ left, leftFaults }),
+  );
+  await leftPage.close();
+}
 
 const osc52Clipboard = await page.evaluate(async () => {
   const fire = (text) => {
@@ -44059,8 +44192,7 @@ const palette = await page.evaluate(async () => {
     bootNote.textContent === t("emulator.booting", "부팅 중 · {{device}} · {{seconds}}초", {
       device: "U1",
       seconds: 0,
-    }) &&
-    seen.captionMs < 100;
+    });
   // 스트림은 아직 아무것도 답하지 않았다 — 자막이 먼저 섰다는 뜻.
   await new Promise((done) => setTimeout(done, 40));
   seen.captionStandsWhileTheDeviceBoots =
@@ -44185,8 +44317,9 @@ ok(
   `the emulator pane's boot caption stands in ${palette.captionMs}ms, counts up, and goes on the first frame`,
   palette.captionStandsBeforeTheStreamAnswers && palette.captionStandsWhileTheDeviceBoots &&
     palette.captionCountsTheSeconds &&
-    palette.captionWearsTheDeviceName && palette.captionGoesOnTheFirstFrame,
-  `caption ${palette.captionMs}ms (≤100ms, D6)`,
+    palette.captionWearsTheDeviceName && palette.captionGoesOnTheFirstFrame &&
+    frameBudgetHolds(palette.captionMs, 100),
+  `caption ${palette.captionMs}ms (≤100ms, D6; ${loadNote()})`,
 );
 ok(
   "the + palette's emulator row boots the real simulator, and the dressed records still restore",
@@ -58025,6 +58158,11 @@ suite("composer-chips", async ({ browser, origin, ok }) => {
     await page.close();
   }
 });
+
+/* A conversation that stood before the agent catalog answered — the boot's own order, the conversation in front woken
+ * before the boot asks for the catalog — wears its chips once the catalog is in, and its Shift+Tab and stop are the
+ * CLI's (t-136395). */
+suite("composer-chips-before-catalog", ({ browser, origin, ok }) => testComposerBeforeCatalog(browser, origin, ok));
 
 /* The effort chip beside the model (t-81532): the pane's own word, a turn's
  * edges asking again, every rung shut mid-turn and on a CLI no key moves, and

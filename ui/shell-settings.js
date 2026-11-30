@@ -2520,6 +2520,8 @@ async function refreshAgents(rereadPath = false) {
   // was painted before it answered wears a letter until the next render, and
   // nothing else promises one.
   renderTabs();
+  // And so do the composers' chips: one built before it answered has none.
+  wearCatalogChips();
 }
 
 function installedAgents() {
@@ -9303,6 +9305,10 @@ function paintLocaleChoice(code, { refresh = true, persist = true } = {}) {
     paintCliLogins();
   }
   paintStackedWorkCount();
+  // The status bar's 「답할 일」 and the sidebar badge: the inbox paints them only
+  // when its answer changes, and the first answer can land before the boot's
+  // language does (I-audit1129-8).
+  paintInboxBadge();
   paintUsageSegments();
   paintUsagePanel();
   paintStatsUsage();
