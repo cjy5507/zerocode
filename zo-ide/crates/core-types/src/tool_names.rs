@@ -51,7 +51,6 @@ pub const TOOL_NAME_ALIASES: &[(&str, &str)] = &[
     ("notebook_edit", "NotebookEdit"),
     ("web_fetch", "WebFetch"),
     ("web_search", "WebSearch"),
-    ("task", "TaskCreate"),
 ];
 
 /// Codex's patch-envelope edit tool (`*** Begin Patch` … `*** End Patch`). One
@@ -128,10 +127,16 @@ pub fn carrying(name: &str, arguments: Value) -> Value {
     Value::Object(wrapper)
 }
 
-/// Alias keys that are zo's own shorthand rather than another agent's name for
-/// the same tool: Claude Code's `Task` starts a sub-agent (zo's `Agent`),
-/// while zo reads `task` as `TaskCreate`.
-const ZO_SHORTHAND_ALIASES: &[&str] = &["task"];
+// The old 'Task' spelling occurs in imported agent transcripts.
+const LEGACY_SUBAGENT_TASK: &str = "Task";
+
+/// Names recognized as a spawn in transcripts, hooks and the launch deny list.
+pub const SPAWN_FAMILY_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", LEGACY_SUBAGENT_TASK];
+
+/// Tool handlers that can actually delegate a model call in this session.
+pub fn delegation_tools() -> impl Iterator<Item = &'static str> {
+    SPAWN_FAMILY_TOOLS.iter().copied().filter(|name| *name != LEGACY_SUBAGENT_TASK)
+}
 
 /// Map any accepted tool alias to the canonical handler name used by the
 /// dispatcher. Returns the input unchanged when no alias matches, so
@@ -146,20 +151,18 @@ pub fn canonical_tool_name(name: &str) -> String {
         .map_or_else(|| name.to_string(), |(_, handler)| (*handler).to_string())
 }
 
-/// zo's tool for `name` when the alias table maps it to one and the name means
-/// that tool elsewhere too (`Edit` is `edit_file`). `None` for a name the
-/// table does not map and for zo's own shorthand.
+/// zo's tool for `name` when the alias table maps it to one (`Edit` is
+/// `edit_file`). `None` for a name the table does not map.
 fn same_tool_alias(name: &str) -> Option<&'static str> {
     let normalized = normalize_tool_name(name);
     TOOL_NAME_ALIASES
         .iter()
-        .find(|(alias, _)| *alias == normalized && !ZO_SHORTHAND_ALIASES.contains(alias))
+        .find(|(alias, _)| *alias == normalized)
         .map(|(_, handler)| *handler)
 }
 
 /// The key two names of one tool share: `Edit(src/**)` and `edit_file(src/**)`
-/// are one rule, `Bash` and `bash` one matcher. zo's own shorthand stays its
-/// own (`Task` is not `TaskCreate`).
+/// are one rule, `Bash` and `bash` one matcher.
 #[must_use]
 pub fn tool_key(name: &str) -> String {
     normalize_tool_name(same_tool_alias(name).unwrap_or(name))
@@ -461,8 +464,6 @@ mod tests {
             assert_eq!(CoreTool::of(name), None, "{name}");
             assert_eq!(wire_tool_name(name), name, "{name}");
         }
-        // zo's own `task` shorthand is not Claude Code's `Task` in a rule.
-        assert_ne!(tool_key("Task"), tool_key("TaskCreate"));
         assert_eq!(tool_key("todo_write"), tool_key("TodoWrite"));
     }
 

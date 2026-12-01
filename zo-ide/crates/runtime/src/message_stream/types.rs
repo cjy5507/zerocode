@@ -376,8 +376,6 @@ pub enum WireModelSource {
     OverloadDemotion,
     /// The confidence cascade escalated this turn to a stronger model.
     Escalation,
-    /// A deep-gate PLAN leg on its planner model.
-    DeepPlan,
     /// A deep-gate VERIFY leg on its verifier model.
     DeepVerify,
     /// An Architect EXEC leg on the implementer model.
@@ -387,14 +385,13 @@ pub enum WireModelSource {
 impl WireModelSource {
     /// Every source, in resolution order — the one table [`Self::as_tag`] and
     /// [`Self::from_tag`] both walk.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Session,
         Self::RefusalFallback,
         Self::RefusalCooldown,
         Self::QuotaFallback,
         Self::OverloadDemotion,
         Self::Escalation,
-        Self::DeepPlan,
         Self::DeepVerify,
         Self::ExecImplementer,
     ];
@@ -409,7 +406,6 @@ impl WireModelSource {
             Self::QuotaFallback => "quota_fallback",
             Self::OverloadDemotion => "overload_demotion",
             Self::Escalation => "escalation",
-            Self::DeepPlan => "deep_plan",
             Self::DeepVerify => "deep_verify",
             Self::ExecImplementer => "exec_implementer",
         }
@@ -489,6 +485,11 @@ pub enum ToolPreview {
         path: String,
         /// Number of hunks in the edit.
         hunk_count: usize,
+        /// A stable print of the text the edit writes — its `new_string`, or
+        /// every `edits[].new_string` in order — so the screen can tell a
+        /// retry of the same change (the old text corrected) from another
+        /// change to the same file. `None` when the input names none.
+        writes: Option<String>,
     },
     /// `glob`.
     Glob {
@@ -583,12 +584,19 @@ pub enum ToolResultBody {
         /// `true` if the adapter truncated the output.
         truncated: bool,
     },
-    /// The dispatch policy declined the call — a small delegated task kept
-    /// inline, an implementation model reserved for orchestration. `reason`
+    /// The dispatch policy declined the call — an implementation model
+    /// reserved for orchestration, for one. `reason`
     /// is the instruction the model reads; the screen heads it as a verdict,
     /// not a failure.
     Declined {
         /// What to do instead, in the policy's words.
+        reason: String,
+    },
+    /// The runtime refused the call before it ran: a permission rule or
+    /// mode, a hook, a refused or expired approval, a repetition stop, or
+    /// input that was not a JSON object. `reason` is the text the model reads.
+    NotRun {
+        /// Why the call was not run, as the model is told.
         reason: String,
     },
 }

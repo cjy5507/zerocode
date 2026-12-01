@@ -826,7 +826,15 @@ fn a_session_reaches_what_it_advertises_and_the_deferred_tools_behind_its_door()
     }
     assert_eq!(listed.task_reach(), TaskReach::Completion);
 
-    let no_spawn: BTreeSet<String> = ["Agent", "SpawnMultiAgent", "Workflow", "Task"].map(String::from).into();
+    assert!(open.reaches_delegation());
+    let blocked: BTreeSet<String> = ["Agent", "CapabilityInvoke"].map(String::from).into();
+    assert!(!crate::ToolOffer::new(None, Some(&blocked)).reaches_delegation());
+    let explicit: BTreeSet<String> = ["Workflow".to_string()].into();
+    assert!(crate::ToolOffer::new(Some(&explicit), Some(&blocked)).reaches_delegation());
+    let legacy: BTreeSet<String> = ["Task".to_string()].into();
+    assert!(!crate::ToolOffer::new(Some(&legacy), None).reaches_delegation());
+
+    let no_spawn = core_types::tool_names::SPAWN_FAMILY_TOOLS.iter().map(|&name| name.to_string()).collect();
     let denied = crate::ToolOffer::new(None, Some(&no_spawn));
     assert!(!denied.reaches("Agent") && !denied.reaches("Workflow"), "denied, never reached");
     assert!(denied.reaches("AskUserQuestion") && denied.reaches("MemoryWrite"), "the rest as before");
@@ -979,36 +987,11 @@ fn tool_search_respects_disabled_tools_from_context() {
 }
 
 #[test]
-fn task_creation_tools_are_not_exposed_and_specs_are_honest() {
+fn task_read_and_manage_tools_stay_exposed() {
     let specs = mvp_tool_specs();
-
-    // Creation tools must not be advertised to the model: no runner drives
-    // a created task past `Created`, so exposing them invites hang-over.
     let names: Vec<_> = specs.iter().map(|spec| spec.name).collect();
-    assert!(!names.contains(&"TaskCreate"));
-    assert!(!names.contains(&"RunTaskPacket"));
-
-    // Read/manage tools stay exposed.
     assert!(names.contains(&"TaskGet"));
     assert!(names.contains(&"TaskList"));
-
-    // Even though they are hidden, the spec descriptions must no longer
-    // claim subprocess execution that the build cannot honor.
-    let task_specs = crate::task_tools::tool_specs_for_test();
-    for spec in &task_specs {
-        if matches!(spec.name, "TaskCreate" | "RunTaskPacket") {
-            assert!(
-                !spec.description.to_lowercase().contains("subprocess"),
-                "{} still claims subprocess execution",
-                spec.name
-            );
-            assert!(
-                spec.description.contains("not yet wired"),
-                "{} should disclose that execution is not wired",
-                spec.name
-            );
-        }
-    }
 }
 
 /// `PushNotification` is deferred like `ListAgents` (the wire is full and the

@@ -25,12 +25,12 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_agent_task, assess_turn_complexity, assess_turn_complexity_probed,
+    assess_turn_complexity_probed,
     assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, smart_deep_tier_models, smart_deep_tier_models_for, smart_exec_swap,
+    decide_host_prelude, smart_deep_tier_models, smart_deep_tier_models_for,
     smart_setting_defaults, smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    turn_has_write_intent, AgentTaskAssessment,
-    DeepTierModelsSetting, HostOrchestration, HostPrelude, PlanShadowSettings, SmartExecSwap,
+    turn_has_write_intent,
+    DeepTierModelsSetting, HostOrchestration, HostPrelude, PlanShadowSettings,
     SmartSettingDefaults, AssessmentReaders, SmartTurnRouting, TurnOrchestrationHint,
     TurnProbeAssessment,
     merged_settings_root,
@@ -53,19 +53,18 @@ pub use smart_router::{
 pub use smart_router::{tier_judgment_for, tier_judgment_path, tier_seat_mode, TierRow, TIER_JUDGMENT_FILE};
 pub use smart_router::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,
-    FilePickLabelRow, FilePickRow, JEV_FILE_PICK_SETTING, FILE_PICK_FILE,
+    FilePickLabelRow, FilePickRow, FILE_PICK_FILE,
     FILE_PICK_OUTCOME_ANSWERED,
 };
 pub use smart_router::{
     challenger_path, jev_challenger_mode_from, note_challenger_verdicts, read_learning_outcomes,
     ChallengerRow, CHALLENGER_FILE, CHALLENGER_ROUTE_SOURCE, CHALLENGER_RUBRIC_VERSION,
-    JEV_CHALLENGER_SETTING,
 };
 pub use smart_router::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,
-    JEV_COMMAND_GUARD_SETTING, JEV_TOOL_TEXT_GUARD_SETTING, TOOL_GUARD_OUTCOME_ANSWERED,
+    TOOL_GUARD_OUTCOME_ANSWERED,
     TOOL_TEXT_GUARD_FILE,
 };
 pub use smart_router::{
@@ -87,13 +86,12 @@ pub use smart_router::{
 pub use smart_router::{
     agent_tool_mode_from, agent_tool_path, jev_decide, AgentToolRow, JevAnswer, JevCaller, JevInvalid,
     JevQuestion, JevShape, JevVerdict, ScoredItem, AGENT_TOOL_FILE, AGENT_TOOL_OUTCOME_ANSWERED,
-    AGENT_TOOL_SETTING,
 };
 pub use smart_router::{
     note_loaded_skill, note_search_answer, skill_search, skill_search_mode_from, SkillSuggestionJudge,
     skill_search_path,
     Chosen, Searched, SkillLabelRow, SkillRequestName, SkillSearchRow,
-    SKILL_OUTCOME_ANSWERED, SKILL_SEARCH_DEADLINE, SKILL_SEARCH_FILE, SKILL_SEARCH_SETTING, SKILL_SUGGESTION_SETTING,
+    SKILL_OUTCOME_ANSWERED, SKILL_SEARCH_DEADLINE, SKILL_SEARCH_FILE,
     judge_step_effort_ledger, record_step_event, step_effort_path, step_effort_raised,
     step_effort_word, step_effort_word_in, StepEffortWord, StepJudgmentRow, StepSeat,
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
@@ -111,7 +109,8 @@ pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
     agent_worker_generation_is_live, cancel_and_salvage_agent_attempt,
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
-    agent_permission_policy, allowed_tools_for_subagent, inspection_shell_for_subagent, cancel_and_salvage_agent,
+    agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
+    custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
     classify_lane_failure, execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     normalize_subagent_type, persist_agent_terminal_state, push_output_block,

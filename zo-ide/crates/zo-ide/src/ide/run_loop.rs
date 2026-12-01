@@ -175,7 +175,6 @@ fn decide_unattended<W: Write>(
 /// 않는다. 테스트가 두 세계(패인 / 파이프)를 주입할 수 있어야 하기 때문이다.
 fn render_options(flags: RenderFlags, session: &PlainSession) -> RenderOptions {
     RenderOptions {
-        render_markdown: flags.render_markdown,
         show_thinking: flags.show_thinking,
         json: flags.json,
         input: if tools::stdin_is_terminal() {
@@ -645,6 +644,10 @@ fn handle_slash<W: Write>(
             notice(renderer, &crate::status_format::card_text(&rows));
             SlashOutcome::Continue
         }
+        Some(Slash::Harness) => {
+            notice(renderer, &session.harness_summary());
+            SlashOutcome::Continue
+        }
         Some(Slash::Context) => {
             notice(renderer, &session.runtime.context_breakdown_report());
             SlashOutcome::Continue
@@ -745,6 +748,7 @@ fn handle_slash<W: Write>(
             | Slash::New
             | Slash::Resume
             | Slash::Find
+            | Slash::Result
             | Slash::Diff
             | Slash::Warnings
             | Slash::Rewind

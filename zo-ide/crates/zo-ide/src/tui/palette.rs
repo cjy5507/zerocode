@@ -95,6 +95,20 @@ pub const TOOL_OK: Color = Color::Indexed(2);
 pub const TOOL_FAIL: Color = Color::Indexed(1);
 /// `Exploring` 목록과 MCP 셀의 도구 이름.
 pub const TOOL_LABEL: Color = Color::Indexed(6);
+/// The terminal slot a command's name and the marks look's working `✻` take:
+/// cyan, the slot of codex's command token (안 2 「길잡이」, 2026-11-30).
+pub const COMMAND_SLOT: u8 = 6;
+/// The marks look's working row `✻`: the named cyan slot (`36`), so a change
+/// of the window's theme recolours it (the person, 2026-11-30, 안 2 「길잡이」
+/// — it was the shimmer's grey before).
+pub const WORKING_MARK: Color = Color::Base(COMMAND_SLOT);
+/// A file's name on a tool row in the marks look: the inline-code slot, so a
+/// file reads in one colour in prose and in the work (안 2 「길잡이」).
+pub const FILE_NAME: Color = Color::Role(Role::Code);
+/// Lines a change added, wherever it is counted (`+3`).
+pub const CHANGE_ADDED: Color = Color::GREEN;
+/// Lines a change removed, wherever it is counted (`-2`).
+pub const CHANGE_REMOVED: Color = Color::RED;
 /// Accent for marks headings (H1/H2) and table headers.
 pub const HEADING_ACCENT: Color = Color::Role(Role::Heading);
 /// 표 헤더 행의 전경색.
@@ -412,6 +426,43 @@ pub(crate) fn row_background(terminal_palette: TerminalPalette, selected: bool) 
     };
     let (red, green, blue) = blend_rgb(overlay, terminal_palette.background(), alpha);
     Color::Rgb(red, green, blue)
+}
+
+/// A full-width inverse selection. When its colours are measured, fit the
+/// theme accent to the actual screen. With an unknown ground, use the
+/// terminal's own foreground/background pair, including its monochrome theme.
+pub(super) fn model_selection_style() -> Style {
+    let ground = super::ground::current();
+    let level = ground.palette().map_or_else(color_level_from_env, TerminalPalette::color_level);
+    let accent = super::theme::with_active(|theme| theme.accent);
+    model_selection_style_on(ground, level, accent)
+}
+
+fn model_selection_style_on(
+    ground: super::ground::Ground, level: ColorLevel, accent: Option<(u8, u8, u8)>,
+) -> Style {
+    use super::ground::Ground;
+    let inverse = Style::new().bold().reversed();
+    let canvas = match ground {
+        Ground::Measured(palette) => palette.background(),
+        Ground::Lightness { light } => super::ground::stand_in(light),
+        Ground::Unknown => return inverse,
+    };
+    let Color::Indexed(slot) = SESSION_SELECTED else { return inverse };
+    let native_accent = ground.palette().and_then(|palette| palette.ansi_color(slot));
+    let native_is_readable = native_accent.is_some_and(|rgb| contrast_ratio(rgb, canvas) >= MIN_SECONDARY_CONTRAST);
+    if native_is_readable && (accent.is_none() || level == ColorLevel::Ansi16) {
+        return inverse.fg(SESSION_SELECTED);
+    }
+    if level == ColorLevel::Ansi16 { return inverse; }
+    let Color::Rgb(r, g, b) = Role::Caret.terminal_color() else { return inverse };
+    let rgb = super::ground::fit_without_body_ink(accent.or(native_accent).unwrap_or((r, g, b)), canvas);
+    if level == ColorLevel::Ansi256 {
+        let index = nearest_xterm_index(rgb);
+        if contrast_ratio(xterm_rgb(index), canvas) < MIN_SECONDARY_CONTRAST { return inverse; }
+        return inverse.fg(Color::Indexed(index));
+    }
+    inverse.fg(Color::Rgb(rgb.0, rgb.1, rgb.2))
 }
 
 /// Reduce theme-colour saturation the same way Codex softens footer accents.
@@ -1097,6 +1148,32 @@ mod tests {
 
     /// The band under the person's words takes Geist's surface step in the
     /// marks look and codex's in codex's, on a dark ground and on a light one.
+    #[test]
+    fn model_focus_meets_the_text_floor_on_light_dark_and_indexed_terminals() {
+        use crate::tui::ansi::Color;
+        use crate::tui::ground::Ground;
+        for (ink, canvas) in [((230, 228, 226), (28, 30, 38)), ((35, 37, 39), (247, 246, 242))] {
+            for level in [super::ColorLevel::TrueColor, super::ColorLevel::Ansi256, super::ColorLevel::Ansi16] {
+                let mut slots = [None; 16];
+                slots[3] = Some(canvas);
+                let palette = super::TerminalPalette::new(ink, canvas, level).with_ansi16(slots);
+                for accent in [Some(canvas), Some((240, 191, 70))] {
+                    let style = super::model_selection_style_on(Ground::Measured(palette), level, accent);
+                    assert!(style.reverse && style.bold && !style.dim);
+                    let band = match style.fg {
+                        Some(Color::Rgb(r, g, b)) => (r, g, b),
+                        Some(Color::Indexed(index)) if index >= 16 => super::xterm_rgb(index),
+                        None => ink,
+                        other => panic!("unexpected focus colour {other:?}"),
+                    };
+                    assert!(super::contrast_ratio(band, canvas) >= super::MIN_SECONDARY_CONTRAST);
+                }
+            }
+        }
+        let unknown = super::model_selection_style_on(Ground::Unknown, super::ColorLevel::Ansi16, None);
+        assert!(unknown.reverse && unknown.fg.is_none());
+    }
+
     #[test]
     fn the_band_takes_geists_step_in_the_marks_look_and_codexs_in_codexs() {
         use crate::tui::style::TuiStyle;
