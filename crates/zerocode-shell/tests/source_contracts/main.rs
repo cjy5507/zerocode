@@ -17774,6 +17774,83 @@ mod tests {
         );
     }
 
+    /// Who a row of the branch list stands under is one reading: the pane
+    /// seated in its run, in the ledger's words, else the pane that opened it
+    /// (t-139200; the person, 11-30: 「코디가 소환한 워커 밑으로 계층형으로
+    /// 표시되야하는데 … 될때도있고 안될때도있고」). The card's tree read
+    /// `paneParents` alone, which the window and the backend keep in memory,
+    /// so a restart stood every worker as a root. Pinned: the tree and a
+    /// worker's second line ask one function each, neither reads the edge or
+    /// the seats in a hand of its own, and a row whose depth moved is stood
+    /// again instead of dressed in place.
+    #[test]
+    fn a_rows_parent_in_the_branch_list_is_read_in_one_place_from_the_ledger_first() {
+        let window = window_source();
+        let parent = block_after(window, "function agentParentOf(term) {");
+        assert!(
+            parent.contains("return ledgerSeatOf(term)?.term ?? paneParents.get(term);"),
+            "who a row stands under is no longer the ledger's seat, then the pane that opened it:\n{parent}"
+        );
+        let fitted = block_after(window, "function fittedAgentRowWords(node, row) {");
+        assert!(
+            fitted.contains(
+                "if ((node.dataset.depth ?? \"0\") !== String(row.depth ?? 0)) return null;"
+            ),
+            "a row whose parent moved keeps the indent and elbow of its old depth:\n{fitted}"
+        );
+        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        assert!(
+            rows.contains(
+                "const parentOf = new Map(here.map((row) => [row.term, agentParentOf(row.term)]));"
+            ) && !rows.contains("paneParents.get("),
+            "the card's tree reads `paneParents` in a hand of its own again — the edge a restart empties:\n{rows}"
+        );
+        let crew = block_after(window, "function agentRowCrewOf(row) {");
+        assert!(
+            crew.contains("const seat = ledgerSeatOf(row.term);")
+                && !crew.contains("coordinatorSeats.find("),
+            "a worker's second line finds its coordinator by a road of its own:\n{crew}"
+        );
+    }
+
+    /// A coordinator's workers at panes elsewhere stand a line each under its
+    /// row (t-139200; the person, 11-30: 「코디가 소환한 워커 밑으로 계층형으로
+    /// 표시되야하는데」). They were one counted line — 「워커 N」 with the most
+    /// pressing state — so which worker it was, and how the others stood, took
+    /// a press or a search for their cards. Pinned: the card stands a row a
+    /// worker, each named by the reading the worker's own row uses and ordered
+    /// by how much the person is wanted, and a press goes to that worker.
+    #[test]
+    fn a_coordinators_workers_elsewhere_stand_a_line_each_under_its_row() {
+        let window = window_source();
+        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        assert!(
+            rows.contains("for (const crew of coordinatorCrew(row, held)) {"),
+            "a coordinator's workers are counted on one line again:\n{rows}"
+        );
+        let crew = block_after(window, "function coordinatorCrew(row, drawn = new Set()) {");
+        assert!(
+            crew.contains("name: agentRowPrimary(")
+                && crew.contains("{ term, get tab() { return tabOfTerm(term); }, agent: paneAgents.get(term) ?? null },")
+                && crew.contains(".sort((a, b) => a.mood.rank - b.mood.rank || a.term - b.term);"),
+            "a worker's line is not named as its own row is — its tab looked up only on demand — the most pressing first:\n{crew}"
+        );
+        let drawing = block_after(window, "function makeAgentRow(row, gutter = false) {");
+        assert!(
+            drawing.contains("name.textContent = row.crew.name;")
+                && drawing.contains("const seat = tabOfTerm(row.crew.term);"),
+            "a worker's line lost its name or its press goes to another pane:\n{drawing}"
+        );
+        // And a line whose words moved is stood again in its own button — built anew, it dropped the keyboard's focus.
+        let standing = block_after(window, "function samePaneSlot(standing, taken, row) {");
+        assert!(
+            standing.contains(
+                "if (slot.dataset.term === String(row.term) && slot.dataset.crewTerm === String(row.crew.term)) return slot;"
+            ) && drawing.contains("node.dataset.crewTerm = String(row.crew.term);"),
+            "a worker's line is built again each time its state moves:\n{standing}"
+        );
+    }
+
     /// The agents in a workspace card are drawn from what the window already
     /// has, and never polled for.
     ///
@@ -17843,6 +17920,16 @@ mod tests {
                 && styles.contains(".wt-agent[style*=\"--card-depth\"]::before")
                 && styles.contains(".wt-agent[style*=\"--card-depth\"]::after"),
             "the card's rows do not cap visual depth with a lineage guide:\n{row_style}"
+        );
+        // And the step is drawn (t-140292, the person over the before/after pictures: 「너무 워커랑 코디랑
+        // 같은위치인데」). The chevron's seat stood on root rows only, so a parent's chevron took back the one step its
+        // child is indented by — measured, the worker's row stood 1px LEFT of its coordinator's. Every row with no
+        // rows of its own keeps the seat, whatever its depth and whether it is a pane's row or a helper's.
+        let drawing = block_after(window, "function makeAgentRow(row, gutter = false) {");
+        assert!(
+            drawing.contains("  } else if (gutter) {\n    fold = document.createElement(\"span\");\n    fold.className = \"wt-agent-fold is-quiet\";")
+                && !drawing.contains("row.depth === 0"),
+            "a row under another lost the chevron's seat, so it stands on its parent's axis again:\n{drawing}"
         );
     }
 

@@ -10659,6 +10659,29 @@ function openSettledWork(path, worker) {
   });
 }
 
+/* The seat of the run a ledger worker answers to, when a pane of this window holds it (t-139200): who started the
+ * worker, in the ledger's words — which outlive a window restart, and follow a seat handed to another pane, as the
+ * board's columns do (`agentGraphTeamLayout`, E2). `null` for a pane the ledger holds no run of, one the person took
+ * over, a run whose seat is empty, and the seat's own pane. One reading, for a worker's second line
+ * (`agentRowCrewOf`) and for the tree the cards draw (`agentParentOf`). */
+function ledgerSeatOf(term) {
+  const entry = paneLedger.get(term);
+  if (!entry?.run || entry.takenOver) return null;
+  const seat = coordinatorSeats.find((one) => one.run === entry.run && one.held && one.term !== null);
+  return seat && seat.term !== term ? seat : null;
+}
+
+/* The pane a pane's row stands under (t-139200; the person, 11-30: 「코디가 소환한 워커 밑으로 계층형으로
+ * 표시되야하는데 … 될때도있고 안될때도있고」): the pane seated in its run, in the ledger's words, else the pane that
+ * opened it. `paneParents` was the one edge the rows read; it lives in memory only, so after a restart every worker
+ * stood as a root beside its coordinator. The ledger's seat outlives the restart and follows a seat handed to another
+ * pane. Where the ledger names no seat for the pane — a helper's split, a worker whose run's seat is empty or sits in
+ * another window, a pane the person took over — the pane stands under the one that opened it, as before: a finished
+ * child still folds into 「완료 N개」 there. `undefined` for a pane nobody started. */
+function agentParentOf(term) {
+  return ledgerSeatOf(term)?.term ?? paneParents.get(term);
+}
+
 /* The agents to draw under one workspace, parents first and children under
  * them.
  *
@@ -10727,6 +10750,8 @@ function worktreeAgentRows(path) {
     });
   }
   const held = new Set(here.map((row) => row.term));
+  // Who each row stands under (`agentParentOf`), read once a row.
+  const parentOf = new Map(here.map((row) => [row.term, agentParentOf(row.term)]));
   const ordered = [];
   const seen = new Set();
   // Whether anything under this row — a helper still at work, a child pane
@@ -10739,7 +10764,7 @@ function worktreeAgentRows(path) {
     if ((paneSubagents.get(row.term) ?? []).some((sub) => sub.state !== "done")) return true;
     return here.some(
       (child) =>
-        paneParents.get(child.term) === row.term &&
+        parentOf.get(child.term) === row.term &&
         (LIVE_HOOK_STATES.has(child.state) || liveBelow(child, visiting)),
     );
   };
@@ -10750,7 +10775,7 @@ function worktreeAgentRows(path) {
   const walk = (row, depth, buried = false, inHistory = false) => {
     if (seen.has(row.term)) return;
     seen.add(row.term);
-    const children = here.filter((child) => paneParents.get(child.term) === row.term);
+    const children = here.filter((child) => parentOf.get(child.term) === row.term);
     // 한 신원, 한 행(t-3024). zo 판 레인의 헬퍼는 두 길로 온다 — 훅이 세운
     // 헬퍼 행(`paneSubagents`)과 split이 세운 판 행(`paneParents`) — 그리고
     // `term:split`이 실어 온 헬퍼 id(`paneHelpers`)가 둘을 잇는다. 판 행이
@@ -10783,10 +10808,11 @@ function worktreeAgentRows(path) {
     if (!buried) {
       const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : null;
       ordered.push({ ...row, depth, kids, kidsShown: shown, ...(reclaimOf?.word ? { reclaimOf } : {}) });
-      // A coordinator's workers, counted on one line under it (2026-11-05, `coordinatorCrew`).
-      // `held` is this card's own panes: a worker already standing here is not counted on the line again.
-      const crew = coordinatorCrew(row, held);
-      if (crew !== null) ordered.push({ ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false, crew });
+      // A coordinator's workers at panes elsewhere, a line each under it (`coordinatorCrew`). `held` is this card's
+      // own panes: a worker already standing here has its row and gets no line.
+      for (const crew of coordinatorCrew(row, held)) {
+        ordered.push({ ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false, crew });
+      }
     } else if (live) {
       ordered.push({
         ...row, depth, kids, kidsShown: shown,
@@ -10853,7 +10879,7 @@ function worktreeAgentRows(path) {
     for (const child of finished) walk(child, depth + 1, hideBelow || !historyShown, true);
   };
   for (const row of here) {
-    const parent = paneParents.get(row.term);
+    const parent = parentOf.get(row.term);
     if (parent !== undefined && held.has(parent)) continue;
     walk(row, 0);
   }
@@ -11034,15 +11060,13 @@ function agentRowAccount(row) {
  * stands, in the card of its own checkout. `null` for anything that is not a seated worker's own pane. */
 function agentRowCrewOf(row) {
   if (row.sub || row.work || row.history || row.crew || typeof row.term !== "number") return null;
-  const entry = paneLedger.get(row.term);
-  if (!entry?.run || entry.takenOver) return null;
-  const seat = coordinatorSeats.find((one) => one.run === entry.run && one.held && one.term !== null);
-  const lead = seat && seat.term !== row.term
+  const seat = ledgerSeatOf(row.term);
+  const lead = seat
     ? paneLedger.get(seat.term)?.task?.trim() || agentPaneName(tabOfTerm(seat.term), seat.term, paneAgents.get(seat.term) ?? "") || seat.name
     : "";
   // Without a seated coordinator to name, the row keeps its usual second line (agent · model · tool).
   if (!lead) return null;
-  return { taskId: entry.taskId, lead };
+  return { taskId: paneLedger.get(row.term).taskId, lead };
 }
 
 /* Whether a row wears its model chip (t-95957, draft v4): a row at work, on its second line — and not a worker's,
@@ -11073,27 +11097,31 @@ function agentRowTipTail(row) {
   return parts.join(" · ");
 }
 
-/* A coordinator's crew (2026-11-05): the workers its run has seated, counted on one line under its row — how many,
- * the most pressing of their states and their tasks — so a coordinator reads with its workers although each works
- * in a checkout (and a card) of its own. A worker already standing in this card (`drawn`, the card's own rows) is
- * not counted again. Ordered by how much the person is wanted, the way the team view ranks a family. `null` for a
- * row that holds no seat or whose run has no worker at a pane elsewhere. */
+/* A coordinator's crew: the workers its run has seated at panes elsewhere, a line each under its row — the worker's
+ * name as its own row says it, its state and its task — so a coordinator reads with every worker it summoned
+ * although each works in a checkout (and a card) of its own (the person, 11-30: 「코디가 소환한 워커 밑으로
+ * 계층형으로 표시되야하는데」). They stood as one counted line, 「워커 N」 with the most pressing state (2026-11-05):
+ * which worker, and how the others were doing, took a press or a search for their cards. A worker already standing in
+ * this card (`drawn`, the card's own rows) has its row and gets no line. Ordered by how much the person is wanted,
+ * the way the team view ranks a family. Empty for a row that holds no seat or whose run has no worker elsewhere. */
 function coordinatorCrew(row, drawn = new Set()) {
-  if (row.sub || row.work || row.history || row.crew || typeof row.term !== "number") return null;
+  if (row.sub || row.work || row.history || row.crew || typeof row.term !== "number") return [];
   const seat = coordinatorSeats.find((one) => one.term === row.term && one.held);
-  if (!seat) return null;
-  const workers = [...paneLedger.entries()]
+  if (!seat) return [];
+  return [...paneLedger.entries()]
     .filter(([term, entry]) => term !== row.term && !drawn.has(term) && entry.run === seat.run && !entry.takenOver)
-    .map(([term, entry]) => ({ term, entry, mood: crewMood(term, entry) }))
+    .map(([term, entry]) => ({
+      term,
+      mood: crewMood(term, entry),
+      taskId: entry.taskId,
+      // Its name, read the way its own row reads it. The tab is looked up only if that reading asks for it — a worker
+      // with no task — since a card's rows are read many times a paint and `tabOfTerm` walks every tab's leaves.
+      name: agentRowPrimary(
+        { term, get tab() { return tabOfTerm(term); }, agent: paneAgents.get(term) ?? null },
+        hookStates.get(term) ?? "working",
+      ),
+    }))
     .sort((a, b) => a.mood.rank - b.mood.rank || a.term - b.term);
-  if (workers.length === 0) return null;
-  return {
-    count: workers.length,
-    mood: workers[0].mood,
-    head: workers[0].term,
-    tasks: workers.map((one) => one.entry.taskId).filter(Boolean),
-    lines: workers.map((one) => [one.entry.taskId, one.entry.task?.trim(), one.mood.word].filter(Boolean).join(" · ")),
-  };
 }
 
 /* One worker's state on its coordinator's crew line, by how much the person is wanted: a question first, then a
@@ -11115,7 +11143,7 @@ function crewMood(term, entry) {
 }
 
 function crewSaid(crew) {
-  return crew ? `${crew.count}|${crew.mood.tone}|${crew.mood.word}|${crew.head}|${crew.tasks.join(",")}|${crew.lines.join("/")}` : "";
+  return crew ? `${crew.term}|${crew.mood.tone}|${crew.mood.word}|${crew.taskId}|${crew.name}` : "";
 }
 
 /* Where one finished pane stands with the window's reclaim (2026-11-05): a refused or unconfirmed close is 보류 with
@@ -11311,7 +11339,9 @@ function stepAgentRows(event) {
   const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
   // Any other key is not this list's: nothing is read for it.
   if (!fold && step === 0 && event.key !== "Home" && event.key !== "End") return;
-  const rows = agentRowsOf(event.currentTarget);
+  // A row the column does not draw is no stop: the rail draws no worker line under a coordinator (t-139200), and a
+  // key that landed on one stayed where it was.
+  const rows = agentRowsOf(event.currentTarget).filter((one) => one.getClientRects().length > 0);
   const rowOf = (node) => rows.find((one) => one.contains(node) ||
     (one.parentElement.classList.contains("wt-agent-line") && one.parentElement.contains(node))) ?? null;
   if (fold) {
@@ -12060,6 +12090,9 @@ function fittedAgentRowWords(node, row) {
   // again on every press (v1.1.149, 「왼쪽 네비 판이 계속 깜박」).
   const here = agentRowHere(row);
   const classes = agentRowClasses(state, here, foldedSummary, row);
+  // A row whose generation moved wears another indent and elbow (`makeAgentRow`): it is stood again, not dressed in
+  // place (t-139200 — a row's parent is its run's seat now, and a seat moves while the rows under it stand).
+  if ((node.dataset.depth ?? "0") !== String(row.depth ?? 0)) return null;
   // A coordinator's crew line wears its term and what it says, and nothing of its lead's agent or role
   // (`makeAgentRow`): read against the checks below it never fitted, so it was built again on every paint of its card
   // — each tool call of any agent — and its ring began again each time (v1.1.149, 「왼쪽 네비 판이 계속 깜박」).
@@ -12186,13 +12219,19 @@ function fittedOrMadeAgentSlots(host, rows) {
   });
 }
 
-/* A standing slot that draws the same pane's own row as `row` — the same term, helper and released work — with the
- * press `makeAgentRow` holds on its node. A helper's line (its row beside its reading hand), the 「완료 N개」 line and
- * a coordinator's crew line are not stood again: they are built, as before. */
+/* A standing slot that draws the same pane's own row as `row` — the same term, helper and released work — or the
+ * same worker's line under its coordinator, with the press `makeAgentRow` holds on its node. A worker's line is its
+ * worker's whatever it says now: built again each time its state moved, it dropped the keyboard's focus (t-139200,
+ * the read of 7dc120452). A helper's line (its row beside its reading hand) and the 「완료 N개」 line are not stood
+ * again: they are built, as before. */
 function samePaneSlot(standing, taken, row) {
-  if (row.history || row.crew) return null;
+  if (row.history) return null;
   for (const slot of standing) {
     if (taken.has(slot) || !slot.classList.contains("wt-agent") || typeof slot.__press !== "function") continue;
+    if (row.crew) {
+      if (slot.dataset.term === String(row.term) && slot.dataset.crewTerm === String(row.crew.term)) return slot;
+      continue;
+    }
     if (slot.dataset.term === String(row.term) && (slot.dataset.sub ?? "") === (row.sub?.id ?? "")
       && (slot.dataset.work ?? "") === (row.work?.worker ?? "") && slot.dataset.history === undefined
       && slot.dataset.crew === undefined) return slot;
@@ -12355,10 +12394,11 @@ function makeAgentRow(row, gutter = false) {
   // The tooltip stands BESIDE the row, off the list: below it, it stood over
   // the next agent's row (t-11827, "한 줄은 떠 있는 풍선말에 가려 있다").
   node.dataset.tipSide = "end";
-  // A coordinator's crew (2026-11-05, `coordinatorCrew`): 「워커 N · 상태 · 과업」 under its row. A press goes to the
-  // most pressing worker's pane, where that state is — the chevron says the line leads somewhere.
+  // One of a coordinator's workers at a pane elsewhere (`coordinatorCrew`): 「이름 · 상태 · 과업」 under the
+  // coordinator's row. A press goes to that worker's pane — the chevron says the line leads somewhere.
   if (row.crew) {
     node.dataset.crew = crewSaid(row.crew);
+    node.dataset.crewTerm = String(row.crew.term);
     node.dataset.depth = String(row.depth ?? 0);
     if (row.depth > 0) node.style.setProperty("--card-depth", String(row.depth));
     const fold = document.createElement("span");
@@ -12369,7 +12409,7 @@ function makeAgentRow(row, gutter = false) {
     body.className = "wt-agent-body";
     const name = document.createElement("span");
     name.className = "wt-agent-name";
-    name.textContent = t("agent.crew.count", "워커 {{count}}", { count: row.crew.count });
+    name.textContent = row.crew.name;
     const mood = document.createElement("span");
     mood.className = `wt-agent-crew-mood is-${row.crew.mood.tone}`;
     if (row.crew.mood.tone === "work") {
@@ -12380,23 +12420,25 @@ function makeAgentRow(row, gutter = false) {
     }
     mood.append(row.crew.mood.word);
     body.append(name, mood);
-    if (row.crew.tasks.length > 0) {
+    if (row.crew.taskId) {
       const tasks = document.createElement("span");
       tasks.className = "wt-agent-crew-tasks";
-      tasks.textContent = row.crew.tasks.length > 1
-        ? t("agent.crew.tasks", "{{first}} 외 {{more}}", { first: row.crew.tasks[0], more: row.crew.tasks.length - 1 })
-        : row.crew.tasks[0];
+      tasks.textContent = row.crew.taskId;
       body.appendChild(tasks);
     }
     node.append(fold, body);
-    const words = [t("agent.crew.tip", "이 코디가 띄운 워커 — 누르면 가장 급한 워커의 판으로 갑니다"), ...row.crew.lines].join("\n");
-    node.dataset.tip = words;
-    node.setAttribute("aria-label", [name.textContent, row.crew.mood.word, ...row.crew.tasks].join(" · "));
-    node.addEventListener("click", (event) => {
+    // The whole of what the line says, for a name the column cut short and for a reader that hears it.
+    const said = [row.crew.name, row.crew.mood.word, row.crew.taskId].filter(Boolean).join(" · ");
+    node.dataset.tip = [t("agent.crew.tip", "이 코디가 띄운 워커 — 누르면 이 워커의 판으로 갑니다"), said].join("\n");
+    node.setAttribute("aria-label", said);
+    // The press is held on the node, as a pane's row holds its own: a line whose words moved is stood again in the
+    // node that stands (`samePaneSlot`) and takes the new press with them.
+    node.addEventListener("click", (event) => node.__press(event));
+    node.__press = (event) => {
       event.stopPropagation();
-      const seat = tabOfTerm(row.crew.head);
-      void focusAgentPane(seat?.worktree ?? row.worktree, seat?.id ?? null, row.crew.head, paneAgents.get(row.crew.head) ?? null);
-    });
+      const seat = tabOfTerm(row.crew.term);
+      void focusAgentPane(seat?.worktree ?? row.worktree, seat?.id ?? null, row.crew.term, paneAgents.get(row.crew.term) ?? null);
+    };
     return node;
   }
   // 「완료 N개」 — 정착한 헬퍼 이력의 한 줄. 누르면 그 N개가 각각의 전사 손을
@@ -12468,7 +12510,9 @@ function makeAgentRow(row, gutter = false) {
   // either, so there is no class here that nothing can ever wear.
   // 자식이 있는 행은 셰브론을(누르면 그 밑이 열리고 닫힌다), 없는 행은 같은
   // 폭의 빈 자리를 — 형제 중 하나라도 셰브론을 차면 점들이 한 줄에 선다
-  // (실측: reserveDisclosureGutter).
+  // (실측: reserveDisclosureGutter). 깊이가 몇이든 그렇다(t-140292, 「너무 워커랑 코디랑 같은위치」): 그 자리가
+  // 깊이 0에만 서면 밑에 선 행의 들여쓰기 한 단을 부모의 셰브론 자리가 그대로 지워, 워커의 점이 코디의 점과 같은
+  // 세로줄(1px 차)에 선다. 모든 행이 자리를 지키면 밑에 선 행의 점은 부모의 점보다 한 단 안에 선다.
   // 행이 단추 하나다(t-95957 r2): 셰브론은 눈에 그려질 뿐 aria-hidden이고 역할도 탭 자리도 없다. 열렸는지는 행이
   // aria-expanded로 말하고, 셰브론에 닿은 누름은 아래 행의 누름이 같은 접힘으로 받는다(`flipAgentFold`). 단추 안의
   // 두 번째 손은 한 번의 누름에 이름이 둘이다 — axe의 nested-interactive. 「완료 N개」 줄과 워커 한 줄이 이미 그렇다.
@@ -12479,7 +12523,7 @@ function makeAgentRow(row, gutter = false) {
     fold.setAttribute("aria-hidden", "true");
     fold.innerHTML = icon("chevron", row.kidsShown);
     node.setAttribute("aria-expanded", String(row.kidsShown));
-  } else if (gutter && !row.sub && row.depth === 0) {
+  } else if (gutter) {
     fold = document.createElement("span");
     fold.className = "wt-agent-fold is-quiet";
     fold.setAttribute("aria-hidden", "true");

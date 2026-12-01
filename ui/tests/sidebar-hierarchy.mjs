@@ -1,0 +1,320 @@
+import { openWindowTestPage } from "./window-boot.mjs";
+
+/* A coordinator's workers stand under its row in the branch list, every time (t-139200).
+ *
+ * The person, 11-30 22:5x, over a photo of the sidebar: 「코디가 소환한 워커 밑으로 계층형으로 표시되야하는데 지금은
+ * 그게 잘안되어있어 될때도있고 안될때도있고」. Reproduced on the window's own roads (`hook:agent`, `ledger:changed` over
+ * `ledger_agents` and `coordinator_seats`, `project_catalog`, `term:exited`) with a fake ledger: a worker stood under
+ * its coordinator only while the window had not restarted — `paneParents` was the one edge the rows read, the window
+ * and the backend keep it in memory, and a restart empties it. Who opened the coordinator's pane changed nothing.
+ *
+ *   ① the same checkout, after a restart (`paneParents` empty) and before: the worker stands under its coordinator
+ *      from the ledger's seat, one step in with its elbow;
+ *   ② the seat moves while the rows stand: handed to another pane (a new generation) the worker stands under that pane,
+ *      before a restart too; with the seat empty, or the worker's pane taken over by the person, the ledger names no
+ *      seat and the worker stands where the pane that opened it puts it — under it before a restart, a root after;
+ *      it comes back under the seat when the ledger names one again; the seated pane ending leaves it a root. No row
+ *      is lost, and a row whose depth moved wears its new indent;
+ *   ③ a pane the ledger holds no run of — a helper's split — stands under the pane that opened it, and follows its
+ *      worker's depth as the worker's seat goes and comes;
+ *   ④ the depth is drawn (t-140292). The person, 12-01 13:57, over the before/after pictures of ①: 「이런 뎁스 느낌이
+ *      아닌데.. 너무 워커랑 코디랑 같은위치인데」. Measured on those pictures: the worker's row stood 1px LEFT of its
+ *      coordinator's — the chevron's seat stood on root rows only, so it took back the one step a row under another is
+ *      indented by. Every row keeps the seat now: a row under another has its state mark a step right of its parent's,
+ *      at each depth, and the rows under one parent keep one column whether or not they have rows of their own. */
+
+const RUN = "run-hier";
+const LEAD = 9801;
+const WORKER = 9802;
+const NEXT = 9803;
+const HELPER = 9804;
+
+/* One scene on a fresh page: the coordinator's pane and the worker's in /r/main, the worker's ledger row and its run's
+ * seat, and the catalog (main and an idle checkout). `parented` is the window before a restart: `paneParents` holds
+ * the edge the pane's opening left. */
+async function standScene(page, { parented }) {
+  await page.setViewportSize({ width: 1280, height: 1400 });
+  await page.waitForFunction(() => projectsRead);
+  await page.evaluate(async ({ lead, worker, parented, run }) => {
+    setLocale("ko", { persist: false });
+    setEveryProjectClosed(false);
+    setPanelWidth("sidebar", 313);
+    const tell = (name, payload) => {
+      for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+    };
+    window.__TELL__ = tell;
+    const pane = (term, worktree) => {
+      tabs.push({ kind: "term", worktree, id: `tab-${term}`, layout: { type: "leaf", term } });
+      paneAgents.set(term, "claude");
+      tell("hook:agent", { term, state: "working", agent: "claude", session: `s-${term}`, model: "claude-opus-5-5" });
+    };
+    window.__PANE__ = pane;
+    pane(lead, "/r/main");
+    pane(worker, "/r/main");
+    if (parented) paneParents.set(worker, lead);
+    window.__LEDGER__ = [{
+      run, worker: `w-${worker}`, agent: "claude", state: "working", ledger: "active", hearing: "pending", hearing_at: 1,
+      term: worker, checkout: "/r/main", task: "계층 과업", task_id: `t-${worker}`, reported: false, failed: false,
+      settled: false, session: null, at: 1,
+      review: { verified: false, merged: false, deployed: false, written: false, author: null },
+      review_since_ms: null, closed: null, asking: false, wall: null, model: null, effort: null, handed_in: null,
+      kept: null, taken_over: false,
+    }];
+    window.__SEAT__ = { term: lead, held: true };
+    window.__ANSWER__.coordinator_seats = () => [{
+      run, name: "계층 런", seat: true, term: window.__SEAT__.term, held: window.__SEAT__.held,
+      generation: window.__SEAT__.generation ?? 1, vacated_ms: null,
+    }];
+    const landing = (ahead) => ({
+      state: ahead > 0 ? "unlanded" : "no_commits", detached: false, ahead, dirty: false, dirty_checked_ms: Date.now() - 1000,
+      compare_ref: "origin/main", ref_updated_ms: Date.now() - 86_400_000,
+    });
+    const trees = [
+      { path: "/r/main", branch: "main", is_main: true, active: true, landing: landing(0) },
+      { path: "/r/idle", branch: "wt/idle", is_main: false, active: false, landing: landing(1) },
+    ];
+    window.__ANSWER__.project_catalog = () => [{
+      name: "r", path: "/r",
+      external: { visibility: "show", legacy: false, authoritative: true, shown: 0, hidden: [], prompt: false, inbox: [] },
+      worktrees: trees.map((one, at) => ({
+        path: one.path, branch: one.branch, is_main: one.is_main, active: one.active, is_folder: false,
+        ownership: "zerocode-managed", external_hidden: false, last_activity_ms: at, task_id: null, landing: one.landing,
+      })),
+    }];
+    window.__ANSWER__.set_sidebar_view = () => null;
+    setSidebarView({ groupBy: "repo", layout: "branches" });
+    await refreshWorktrees();
+    window.__SETTLE__ = async () => {
+      for (let round = 0; round < 3; round += 1) {
+        await window.__PAINTED__();
+        await new Promise((done) => setTimeout(done, 120));
+      }
+    };
+    window.__LEDGER_MOVED__ = async () => {
+      for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+      for (let tries = 0; tries < 80 && paneLedger.size < 1; tries += 1) await new Promise((done) => setTimeout(done, 25));
+      await refreshWorktrees();
+      await window.__SETTLE__();
+    };
+    await window.__LEDGER_MOVED__();
+    // The agent rows the coordinator's card draws, in the order they stand.
+    window.__ROWS__ = () => {
+      const host = document.querySelector('.wt-agents[data-worktree-path="/r/main"]');
+      return host && !host.hidden ? agentRowsOf(host)
+        .filter((one) => !one.classList.contains("is-crew") && !one.classList.contains("is-history"))
+        .map((one) => ({
+          term: Number(one.dataset.term),
+          depth: Number(one.dataset.depth ?? 0),
+          elbow: one.style.getPropertyValue("--card-depth") !== "",
+          // Where the row's state mark starts, in whole pixels: what the eye reads a row's depth from. Its place in
+          // the row's layout (`offsetLeft`), not its painted box — the working ring turns, and a turned box reads up
+          // to 2px left of where it stands. -1: the row has no mark.
+          mark: (() => {
+            const dot = one.querySelector(".wt-agent-dot");
+            if (dot === null) return -1;
+            // A glyph mark is an svg: it has no place in the row's layout to ask for, and it does not turn.
+            if (!(dot instanceof HTMLElement)) return Math.round(dot.getBoundingClientRect().left);
+            return Math.round(one.getBoundingClientRect().left + one.clientLeft + dot.offsetLeft);
+          })(),
+          // How far in from the start of the row's own room (past its border and padding) the mark stands: 0 when
+          // nothing stands before it. -1: no mark to ask.
+          inset: (() => {
+            const dot = one.querySelector(".wt-agent-dot");
+            return dot instanceof HTMLElement ? Math.round(dot.offsetLeft - parseFloat(getComputedStyle(one).paddingLeft)) : -1;
+          })(),
+          // How far the row's last word runs past the room the row's words have — its right edge less its padding —
+          // in whole pixels (0: it fits).
+          spill: (() => {
+            const last = one.lastElementChild;
+            if (last === null) return 0;
+            const room = one.getBoundingClientRect().right - parseFloat(getComputedStyle(one).paddingRight);
+            return Math.max(0, Math.round(last.getBoundingClientRect().right - room));
+          })(),
+          seat: Math.round(one.querySelector(":scope > .wt-agent-fold.is-quiet")?.getBoundingClientRect().width ?? -1),
+        })) : [];
+    };
+  }, { lead: LEAD, worker: WORKER, parented, run: RUN });
+}
+
+const rows = (page) => page.evaluate(() => window.__ROWS__());
+const rowOf = (drawn, term) => drawn.find((row) => row.term === term) ?? null;
+/* The least a row under another is drawn in from it: the chevron's box (`.wt-agent-fold`, 16px). */
+const STEP_IN = 16;
+/* A row under another: one step in with its elbow, the first row above it one step out is that other's, and it is
+ * DRAWN a step in — its state mark right of the other's (④). */
+const standsUnder = (drawn, term, lead) => {
+  const at = drawn.findIndex((row) => row.term === term);
+  if (at < 0 || !drawn[at].elbow || drawn[at].depth < 1) return false;
+  for (let above = at - 1; above >= 0; above -= 1) {
+    if (drawn[above].depth < drawn[at].depth) {
+      return drawn[above].term === lead && drawn[above].depth === drawn[at].depth - 1
+        && drawn[at].mark >= 0 && drawn[above].mark >= 0 && drawn[at].mark - drawn[above].mark >= STEP_IN;
+    }
+  }
+  return false;
+};
+const isRoot = (drawn, term) => rowOf(drawn, term)?.depth === 0 && rowOf(drawn, term)?.elbow === false;
+const seatMoves = (page, seat) => page.evaluate(async (next) => {
+  window.__SEAT__ = next;
+  await window.__LEDGER_MOVED__();
+}, seat);
+
+export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
+  for (const parented of [false, true]) {
+    const when = parented ? "before a restart (paneParents holds the edge)" : "after a restart (paneParents empty)";
+    // Where the ledger names no seat for the worker, the pane that opened it decides — and a restart forgot it.
+    const unseated = (drawn) => (parented ? standsUnder(drawn, WORKER, LEAD) : isRoot(drawn, WORKER));
+    const unseatedWords = parented ? "it stands under the pane that opened it, as before" : "it stands as a root";
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      /* ① the same checkout. */
+      await standScene(page, { parented });
+      const edges = await page.evaluate(() => paneParents.size);
+      const stood = await rows(page);
+      ok(
+        `① a worker in its coordinator's checkout stands under the coordinator's row, one step in with its elbow, ${when}`,
+        edges === (parented ? 1 : 0) && standsUnder(stood, WORKER, LEAD) && isRoot(stood, LEAD) && stood.length === 2,
+        JSON.stringify({ edges, stood }),
+      );
+
+      /* ② the seat vacated: the ledger names nobody for the worker's run. */
+      await seatMoves(page, { term: null, held: false, generation: 2 });
+      const vacated = await rows(page);
+      ok(
+        `② the seat vacated: the ledger names no seat for the worker — ${unseatedWords} — and no row is lost, ${when}`,
+        unseated(vacated) && isRoot(vacated, LEAD) && vacated.length === 2,
+        JSON.stringify(vacated),
+      );
+
+      /* ② the seat handed to another pane, a new generation. */
+      await page.evaluate(({ next }) => window.__PANE__(next, "/r/main"), { next: NEXT });
+      await seatMoves(page, { term: NEXT, held: true, generation: 3 });
+      const handed = await rows(page);
+      ok(
+        `② the seat handed to another pane: the worker stands under the pane that sits in it now, ${when}`,
+        standsUnder(handed, WORKER, NEXT) && !standsUnder(handed, WORKER, LEAD) && isRoot(handed, LEAD) && isRoot(handed, NEXT)
+          && handed.length === 3,
+        JSON.stringify(handed),
+      );
+
+      /* ② the person takes the worker's pane over: it answers to no seat. */
+      await page.evaluate(async () => {
+        window.__LEDGER__[0].taken_over = true;
+        await window.__LEDGER_MOVED__();
+      });
+      const taken = await rows(page);
+      ok(
+        `② the person took the worker's pane over: it leaves the seat's pane — ${unseatedWords}, ${when}`,
+        unseated(taken) && !standsUnder(taken, WORKER, NEXT) && taken.length === 3,
+        JSON.stringify(taken),
+      );
+
+      /* ② and handed back: the ledger names the seat again. */
+      await page.evaluate(async () => {
+        window.__LEDGER__[0].taken_over = false;
+        await window.__LEDGER_MOVED__();
+      });
+      const back = await rows(page);
+      ok(
+        `② the pane handed back: the worker stands under the seat's pane again, wearing that depth, ${when}`,
+        standsUnder(back, WORKER, NEXT) && back.length === 3,
+        JSON.stringify(back),
+      );
+
+      /* ② the seated coordinator's pane ends while the ledger still names it. */
+      await page.evaluate(async ({ next }) => {
+        const at = tabs.findIndex((tab) => tab.id === `tab-${next}`);
+        if (at >= 0) tabs.splice(at, 1);
+        window.__TELL__("term:exited", { term: next });
+        await window.__SETTLE__();
+      }, { next: NEXT });
+      const ended = await rows(page);
+      ok(
+        `② the seated coordinator's pane ends: the worker is a root, its elbow gone, and not lost, ${when}`,
+        isRoot(ended, WORKER) && rowOf(ended, NEXT) === null && ended.length === 2,
+        JSON.stringify(ended),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ③ a pane the ledger holds no run of, under a worker whose seat goes and comes. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async ({ helper, worker }) => {
+        window.__PANE__(helper, "/r/main");
+        paneParents.set(helper, worker);
+        await window.__LEDGER_MOVED__();
+      }, { helper: HELPER, worker: WORKER });
+      const split = await rows(page);
+      ok(
+        "③ a pane the ledger holds no run of stands under the pane that opened it: a helper's split under its worker, two steps in",
+        standsUnder(split, HELPER, WORKER) && rowOf(split, HELPER)?.depth === 2 && standsUnder(split, WORKER, LEAD) && split.length === 3,
+        JSON.stringify(split),
+      );
+      await seatMoves(page, { term: null, held: false, generation: 2 });
+      const dropped = await rows(page);
+      ok(
+        "③ the worker's seat vacated: the worker is a root and its helper follows it one step out — one step in, not two",
+        isRoot(dropped, WORKER) && standsUnder(dropped, HELPER, WORKER) && rowOf(dropped, HELPER)?.depth === 1 && dropped.length === 3,
+        JSON.stringify(dropped),
+      );
+      await seatMoves(page, { term: LEAD, held: true, generation: 3 });
+      const reseated = await rows(page);
+      ok(
+        "③ the seat taken again: the worker stands under it and its helper two steps in again",
+        standsUnder(reseated, WORKER, LEAD) && standsUnder(reseated, HELPER, WORKER) && rowOf(reseated, HELPER)?.depth === 2
+          && reseated.length === 3,
+        JSON.stringify(reseated),
+      );
+
+      /* ④ the depth is drawn: a second pane under the coordinator, with no rows of its own, beside the worker (which
+       * has its helper). */
+      await page.evaluate(async ({ next, lead }) => {
+        window.__PANE__(next, "/r/main");
+        paneParents.set(next, lead);
+        await window.__LEDGER_MOVED__();
+      }, { next: NEXT, lead: LEAD });
+      const deep = await rows(page);
+      const mark = (term) => rowOf(deep, term)?.mark ?? NaN;
+      ok(
+        "④ a row under another is drawn a step in from it at each depth: the worker's state mark right of its coordinator's, the helper's right of its worker's",
+        [LEAD, WORKER, HELPER, NEXT].every((term) => mark(term) >= 0)
+          && mark(WORKER) - mark(LEAD) >= STEP_IN && mark(HELPER) - mark(WORKER) >= STEP_IN && deep.length === 4,
+        JSON.stringify(deep),
+      );
+      ok(
+        "④ the rows under one parent keep one column: a pane with no rows of its own starts where its sibling with a chevron does",
+        standsUnder(deep, NEXT, LEAD) && rowOf(deep, NEXT)?.depth === 1 && mark(NEXT) === mark(WORKER),
+        JSON.stringify(deep),
+      );
+
+      /* ④ and the seat is the first thing to go where there is no room: at the narrowest sidebar the row under the
+       * coordinator still shows its state and its clock inside the column — its seat has given the room back. Two
+       * steps in there is less room than the row's words need whatever the seat does: that seat is gone altogether,
+       * and it leaves no gap behind — the mark stands at the very start of the row's room. */
+      const wide = rowOf(deep, NEXT);
+      await page.evaluate(async () => {
+        setPanelWidth("sidebar", PANEL_BOUNDS.sidebar.min);
+        await window.__SETTLE__();
+      });
+      const narrow = await rows(page);
+      ok(
+        "④ at the narrowest sidebar a row under another keeps its last word inside the row: its quiet seat gives way first",
+        wide?.seat > 0 && wide?.spill === 0 && rowOf(narrow, NEXT)?.spill === 0 && rowOf(narrow, NEXT)?.seat < wide.seat
+          && rowOf(narrow, NEXT)?.seat >= 0,
+        JSON.stringify({ wide, narrow }),
+      );
+      ok(
+        "④ a seat that has given way altogether leaves no gap behind: two steps in at the narrowest sidebar, the mark stands at the start of the row's room",
+        rowOf(deep, HELPER)?.inset > 0 && rowOf(narrow, HELPER)?.seat === 0 && rowOf(narrow, HELPER)?.inset === 0,
+        JSON.stringify({ wide: rowOf(deep, HELPER), narrow: rowOf(narrow, HELPER) }),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+}
