@@ -917,7 +917,7 @@ fn append_history(history: &HistoryFile, text: &str) -> std::io::Result<()> {
 fn composer_style_for_palette(terminal_palette: Option<palette::TerminalPalette>) -> Style {
     // The same band the person's words stand on once they are said.
     terminal_palette.map_or_else(Style::new, |terminal_palette| {
-        Style::new().bg(palette::band_background(terminal_palette, super::style::current().style))
+        Style::new().bg(palette::band_background(terminal_palette))
     })
 }
 
@@ -1174,12 +1174,12 @@ mod tests {
 
         assert!(lines
             .iter()
-            .all(|line| line.style.bg == Some(Color::Rgb(48, 48, 48))));
+            .all(|line| line.style.bg == Some(Color::Rgb(34, 34, 34))));
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(128, 128, 128)));
         let mut rendered = String::new();
         write_spans_for_palette(&lines[0], Some(palette), &mut rendered);
         assert!(
-            rendered.starts_with("\u{1b}[38;2;128;128;128;48;2;48;48;48m"),
+            rendered.starts_with("\u{1b}[38;2;128;128;128;48;2;34;34;34m"),
             "border foreground and composer background must coexist: {rendered:?}"
         );
     }

@@ -129,6 +129,7 @@ pub struct Status {
 #[derive(Debug, Clone)]
 struct ActiveTool {
     id: String,
+    description: Option<String>,
     activity: Activity,
     started_at: Duration,
 }
@@ -382,6 +383,13 @@ impl Status {
     /// Remember a tool boundary using turn-relative time so the row can be
     /// redrawn from `elapsed` without consulting a wall clock.
     pub fn note_tool_started(&mut self, id: &str, tool: &str, target: Option<&str>) {
+        self.note_described_tool(id, tool, target, None);
+    }
+
+    pub(super) fn note_described_tool(&mut self, id: &str, tool: &str, target: Option<&str>, description: Option<&str>) {
+        let description = description.map(crate::util::ansi::sanitize_inline)
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| super::thinking::fit(text, super::thinking::LIVE_HEADING_MAX_COLUMNS));
         let activity = Activity::new(tool, target);
         self.last_tool = Some(activity.clone());
         self.housekeeping = None;
@@ -389,6 +397,7 @@ impl Status {
         self.active_tools.retain(|active| active.id != id);
         self.active_tools.push(ActiveTool {
             id: id.to_string(),
+            description,
             activity,
             started_at: self.elapsed,
         });
@@ -612,13 +621,25 @@ impl Status {
     /// 상태 줄 한 줄 — `<•> <Working> (0s • esc to interrupt)`.
     #[must_use]
     pub fn line(&self, width: usize) -> Line {
-        let mut spans = vec![activity_marker(self.elapsed), Span::raw(" ")];
-        spans.extend(shimmer_spans(&self.header, self.elapsed));
-        spans.push(Span::raw(" "));
+        let mut spans = vec![activity_marker(), Span::raw(" ")];
         let mut elapsed = fmt_elapsed_compact(self.elapsed.as_secs());
         if self.steps > 0 {
             elapsed = format!("{elapsed} {} {}", super::style::glyphs().dot, super::turns::steps_word(self.steps));
         }
+        let activity = self.activity();
+        let label = self.active_tools.last().and_then(|tool| tool.description.as_deref())
+            .filter(|_| matches!(activity, Some(StatusActivity::Tool { .. })));
+        if let Some(label) = label {
+            // Leave room for the timer and interrupt key on narrow panes.
+            let suffix = if self.interruptible {
+                super::ansi::str_width(" ( ·  to interrupt)") + super::ansi::str_width(&self.interrupt_binding)
+            } else { " ()".len() };
+            let room = width.saturating_sub(2 + super::ansi::str_width(&elapsed) + suffix);
+            spans.push(Span::bold(super::thinking::fit(label.to_owned(), room)));
+        } else {
+            spans.extend(shimmer_spans(&self.header, self.elapsed));
+        }
+        spans.push(Span::raw(" "));
         if self.interruptible {
             spans.push(Span::dim(format!("({elapsed} {} ", super::style::glyphs().dot)));
             spans.push(Span::dim(self.interrupt_binding.clone()));
@@ -633,8 +654,7 @@ impl Status {
         // has not answered yet (t-3177), but it does not stand in front of a
         // wait that has one (t-68694: a trim's word stood for 51 minutes in
         // front of a compaction).
-        if let Some(word) = self
-            .activity()
+        if let Some(word) = activity
             .and_then(|activity| activity.wait_phrase())
             .or_else(|| self.housekeeping.clone())
         {
@@ -763,11 +783,11 @@ impl Dialog {
         }
     }
 
-    /// The whole command a permission card asks about, over its reason.
+    /// The command or file path the permission card asks about.
     #[must_use]
-    pub fn with_command(mut self, command: &str) -> Self {
-        let command: Vec<String> = command.lines().map(crate::util::ansi::sanitize_inline).collect();
-        self.body = format!("{}\n\n{}", command.join("\n"), self.body);
+    pub fn with_target(mut self, target: &str) -> Self {
+        let target: Vec<String> = target.lines().map(crate::util::ansi::sanitize_inline).collect();
+        self.body = format!("{}\n\n{}", target.join("\n"), self.body);
         self
     }
 
@@ -1860,9 +1880,8 @@ pub(crate) fn footer_theme_style_in(
     color_level: palette::ColorLevel,
     window: bool,
 ) -> Style {
-    let marks = super::style::current().style == super::style::TuiStyle::Marks;
-    let named_theme = !super::theme::is_terminal() && marks && color_level != palette::ColorLevel::Ansi16;
-    let window_roles = window && marks && super::theme::is_terminal();
+    let named_theme = !super::theme::is_terminal() && color_level != palette::ColorLevel::Ansi16;
+    let window_roles = window && super::theme::is_terminal();
     if named_theme || window_roles || matches!(ground, Ground::Lightness { .. }) {
         return Style::new().fg(fallback);
     }
@@ -1965,7 +1984,7 @@ pub struct Frame<'a> {
     /// The `?` card ([`super::shortcuts::card`]), grown above the composer
     /// while it is open; cut to the rows the frame has.
     pub shortcuts: Option<&'a [Line]>,
-    /// The F2 viewer's page ([`super::warnings::Viewer::lines`]). It takes
+    /// The F2 viewer's page (the rows [`super::warnings::Viewer`] laid out). It takes
     /// the viewport as the pager does — the draft waits under it.
     pub warnings: Option<&'a [Line]>,
     /// What the footer's second row says ([`super::footer_hints::hint_row`]).
@@ -2276,7 +2295,6 @@ fn custom_footer(custom: &str, permission: Option<&str>, width: usize) -> Line {
 
 /// 컴포저 아래의 줄들 — 빈 줄 하나, 그리고 팝업이나(없으면) 푸터.
 fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
-    let marks = super::style::current().style == super::style::TuiStyle::Marks;
     let mut under: Vec<Line> = vec![Line::empty()];
     // 팝업은 푸터 자리에 앉는다 — 캡처의 `/model` 프레임이 그 자리에서
     // 모델·cwd 줄을 밀어냈다. 둘째 줄도 함께 밀려난다.
@@ -2284,7 +2302,7 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         under.extend(mention.lines(frame.width, focus));
     } else if let Some(popup) = frame.popup {
         under.extend(popup.lines_with_focus(frame.width, focus));
-    } else if marks {
+    } else {
         // One row under the field, right under it. A hint that says what a
         // key does right now — what Enter does to a draft while a turn runs,
         // how the open card closes, the second ctrl+c — takes the row for as
@@ -2306,15 +2324,6 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
             }
         } else {
             under.push(super::footer_hints::hint_row(frame.hints, frame.width));
-        }
-    } else {
-        if let Some(dream) = frame.dream {
-            under.push(dreamer_footer(dream, frame.width));
-        }
-        under.push(footer_row(frame));
-        under.push(super::footer_hints::hint_row(frame.hints, frame.width));
-        if frame.hints.transcript_keys {
-            under.push(super::footer_hints::transcript_row(frame.width));
         }
     }
     under
@@ -2617,7 +2626,7 @@ mod tests {
             .expect("the footer row");
         assert_eq!(
             footer_row.trim_end(),
-            "  ▲ Full Access   claude-opus-5-5 ◆ smart · /tmp",
+            format!("  {} Full Access   claude-opus-5-5 ◆ smart · /tmp", crate::tui::style::glyphs().permission_mark),
             "{plain:#?}"
         );
     }
@@ -2627,15 +2636,13 @@ mod tests {
         let composer = Composer::new();
         let (rows, cursor) = build(&frame(&composer, None));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 8);
+        assert_eq!(plain.len(), 6);
         assert_eq!(plain[0], "");
         assert_eq!(plain[1], "");
         assert_eq!(plain[2], format!("╭{}╮", "─".repeat(58)));
         assert_eq!(plain[3], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
         assert_eq!(plain[4], format!("╰{}╯", "─".repeat(58)));
-        assert_eq!(plain[5], "");
-        assert_eq!(plain[6], "  claude-opus-5 high · /tmp/x");
-        assert_eq!(plain[7], "  ← for agents · ? for shortcuts");
+        assert_eq!(plain[5], "  claude-opus-5 high · /tmp/x");
         assert_eq!(cursor, Some((3, 3)));
     }
 
@@ -2672,7 +2679,6 @@ mod tests {
         drafting.insert_str("draft");
         let mut queued = frame(&drafting, Some(&status));
         queued.hints.mode = HintMode::Queue(EnterKey::AddToTurn);
-        queued.hints.transcript_keys = true;
         let rows = plain(&queued);
         assert!(rows[rows.len() - 1].contains("to add to this turn"), "{rows:#?}");
         assert!(rows[rows.len() - 2].starts_with('╰'), "the hint took the one row: {rows:#?}");
@@ -2687,44 +2693,6 @@ mod tests {
         status.set_steps(1);
         status.interruptible = false;
         assert_eq!(status.line(60).plain(), "✻ Working (3s · 1 step)");
-    }
-
-    #[test]
-    fn the_footer_is_two_rows_and_the_second_says_what_the_keys_do() {
-        use crate::tui::footer_hints::{EnterKey, HintMode};
-
-        let composer = Composer::new();
-        let plain = |frame: &Frame<'_>| -> Vec<String> {
-            build(frame).0.iter().map(Line::plain).collect()
-        };
-        let idle = plain(&frame(&composer, None));
-        assert_eq!(idle[idle.len() - 2], "  claude-opus-5 high · /tmp/x");
-        assert_eq!(idle[idle.len() - 1], "  ← for agents · ? for shortcuts");
-
-        let mut counted = frame(&composer, None);
-        counted.hints.warnings = 2;
-        let rows = plain(&counted);
-        assert!(rows[rows.len() - 1].ends_with("⚠ 2 warnings · f2 to view"), "{rows:#?}");
-        assert_eq!(rows[rows.len() - 2], idle[idle.len() - 2], "row one is untouched");
-
-        let status = Status::working(Duration::from_secs(3));
-        let mut drafting = Composer::new();
-        drafting.insert_str("draft");
-        let mut queued = frame(&drafting, Some(&status));
-        // The whole transcript row is 73 columns; at this frame's 60 it drops
-        // its last clause, as `footer_hints` pins, so this one is as wide as a
-        // terminal.
-        queued.width = 80;
-        queued.hints.mode = HintMode::Queue(EnterKey::AddToTurn);
-        queued.hints.transcript_keys = true;
-        let rows = plain(&queued);
-        assert_eq!(rows[rows.len() - 2], "  enter to add to this turn · tab to queue next turn");
-        assert_eq!(
-            rows[rows.len() - 1],
-            "  ctrl + t transcript · [ / ] previous / next turn · native copy & scroll",
-            "a running turn adds a quiet third row for the transcript keys"
-        );
-        assert_eq!(rows[rows.len() - 3], idle[idle.len() - 2], "row one is untouched");
     }
 
     /// Codex `shortcut_help_above_*.snap`: the card grows above the composer;
@@ -2776,19 +2744,21 @@ mod tests {
     }
 
     #[test]
-    fn a_working_viewport_is_seven_rows_with_the_status_second() {
+    fn a_working_viewport_puts_its_status_on_the_second_row() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let composer = Composer::new();
         let status = Status::working(Duration::from_secs(3));
         let (rows, cursor) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 10);
-        assert_eq!(plain[1], "• Working (3s • esc to interrupt)");
+        assert_eq!(plain.len(), 8);
+        assert_eq!(plain[1], format!("{working} Working (3s {dot} esc to interrupt)"));
         assert_eq!(plain[5], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
         assert_eq!(cursor, Some((3, 5)));
     }
 
     #[test]
     fn pending_input_sits_between_the_status_and_composer_gaps() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let composer = Composer::new();
         let status = Status::working(Duration::from_secs(3));
         let pending = vec![
@@ -2800,7 +2770,7 @@ mod tests {
         frame.pending_input = Some(&pending);
         let (rows, _) = build(&frame);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain[1], "• Working (3s • esc to interrupt)");
+        assert_eq!(plain[1], format!("{working} Working (3s {dot} esc to interrupt)"));
         assert_eq!(plain[2], "");
         assert_eq!(plain[3], "• Queued follow-up inputs");
         assert_eq!(plain[5], "    ⌥ + ↑ edit last queued message");
@@ -2818,8 +2788,8 @@ mod tests {
         ], StatusDetailsCapitalization::Preserve);
         let (rows, _) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain[2], "  └ scout · reading src/lib.rs · 12s");
-        assert_eq!(plain[3], "  └ reviewer · thinking · 9s");
+        assert_eq!(plain[2], format!("{}scout · reading src/lib.rs · 12s", crate::tui::style::glyphs().result_first));
+        assert_eq!(plain[3], format!("{}reviewer · thinking · 9s", crate::tui::style::glyphs().result_first));
     }
 
     #[test]
@@ -2832,9 +2802,9 @@ mod tests {
         );
         let (rows, _) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain[2], "  └ agent-1");
-        assert_eq!(plain[3], "  └ agent-2");
-        assert_eq!(plain[4], "  └ agent-3…");
+        assert_eq!(plain[2], format!("{}agent-1", crate::tui::style::glyphs().result_first));
+        assert_eq!(plain[3], format!("{}agent-2", crate::tui::style::glyphs().result_first));
+        assert_eq!(plain[4], format!("{}agent-3…", crate::tui::style::glyphs().result_first));
         assert!(!plain.iter().any(|row| row.contains("+3 more")));
     }
 
@@ -2845,6 +2815,7 @@ mod tests {
     #[test]
     fn a_housekeeping_note_takes_the_activity_place_and_outlives_the_request_phase() {
         use runtime::message_stream::types::StreamPhase;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let mut status = Status::working(Duration::from_secs(3));
         status.note_housekeeping("Context trim · cleared 3 old tool result(s) (~12k tokens freed)");
@@ -2852,42 +2823,44 @@ mod tests {
         status.elapsed = Duration::from_secs(9);
         assert_eq!(
             status.line(140).plain(),
-            "• Working (9s • esc to interrupt) · Context trim · cleared 3 old tool result(s) (~12k tokens freed)",
+            format!("{working} Working (9s {dot} esc to interrupt) · Context trim · cleared 3 old tool result(s) (~12k tokens freed)"),
             "a request just out is no wait with a name yet: the note stands"
         );
 
         status.note_stream_content();
-        assert_eq!(status.line(140).plain(), "• Working (9s • esc to interrupt)");
+        assert_eq!(status.line(140).plain(), format!("{working} Working (9s {dot} esc to interrupt)"));
 
         status.note_housekeeping("Context nearing auto-compaction — threshold 80% of window");
         status.note_tool_started("t1", "bash", Some("cargo test"));
         status.elapsed = Duration::from_secs(10);
         let line = status.line(140).plain();
         assert_eq!(
-            line, "• Working (10s • esc to interrupt)",
+            line, format!("{working} Working (10s {dot} esc to interrupt)"),
             "a tool boundary retires the note; the tool names itself on its own row"
         );
     }
 
     #[test]
     fn status_appends_inline_context_after_the_interrupt_group() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let mut status = Status::working(Duration::from_secs(3));
         status.set_inline_message(Some("2 background terminals".to_string()));
 
         assert_eq!(
             status.line(120).plain(),
-            "• Working (3s • esc to interrupt) · 2 background terminals"
+            format!("{working} Working (3s {dot} esc to interrupt) · 2 background terminals")
         );
     }
 
     #[test]
     fn status_interrupt_binding_is_its_own_configurable_span() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let mut status = Status::working(Duration::ZERO);
         status.set_interrupt_binding("f12");
 
         let line = status.line(80);
 
-        assert_eq!(line.plain(), "• Working (0s • f12 to interrupt)");
+        assert_eq!(line.plain(), format!("{working} Working (0s {dot} f12 to interrupt)"));
         assert!(line.spans.iter().any(|span| span.text == "f12"));
     }
 
@@ -2901,7 +2874,7 @@ mod tests {
 
         let plain: Vec<String> = status.detail_lines(14).iter().map(Line::plain).collect();
 
-        assert_eq!(plain, ["  └ alpha", "    bravo", "    charlie…"]);
+        assert_eq!(plain, [format!("{}alpha", crate::tui::style::glyphs().result_first).as_str(), "    bravo", "    charlie…"]);
     }
 
     #[test]
@@ -3122,11 +3095,11 @@ mod tests {
         frame.dream = Some(dream);
         let (rows, _) = build(&frame);
         assert_eq!(
-            rows[rows.len() - 3].plain(),
+            rows[rows.len() - 2].plain(),
             dreamer_footer(dream, frame.width).plain()
         );
         assert!(
-            rows[rows.len() - 3]
+            rows[rows.len() - 2]
                 .spans
                 .iter()
                 .all(|span| span.style.dim),
@@ -3374,16 +3347,16 @@ mod tests {
 
     /// The hint has its own row now, so a long path cannot take its seat.
     #[test]
-    fn a_long_path_never_reaches_the_second_rows_hint() {
+    fn a_long_path_fits_the_model_footer_below_the_field() {
         let long = "/private/tmp/one/two/three/four/five/six/seven/eight/nine";
         let composer = Composer::new();
         let mut frame = frame(&composer, None);
         frame.cwd = long;
         let (rows, _) = build(&frame);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert!(rows[rows.len() - 2].width() <= 60, "{plain:#?}");
-        assert!(plain[plain.len() - 2].ends_with('…'), "{plain:#?}");
-        assert_eq!(plain[plain.len() - 1], "  ← for agents · ? for shortcuts");
+        assert!(rows[rows.len() - 1].width() <= 60, "{plain:#?}");
+        assert!(plain[plain.len() - 1].ends_with('…'), "{plain:#?}");
+        assert!(plain[plain.len() - 2].starts_with('╰'), "{plain:#?}");
     }
 
     #[test]
@@ -3441,7 +3414,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_retires_the_shortcut_hint() {
+    fn a_draft_keeps_the_model_footer() {
         let mut composer = Composer::new();
         composer.insert_str("x");
         let mut frame = frame(&composer, None);
@@ -3449,7 +3422,7 @@ mod tests {
         let (rows, _) = build(&frame);
         let footer = rows.last().expect("footer").plain();
         assert!(!footer.contains("? for shortcuts"), "footer was {footer:?}");
-        assert_eq!(rows[rows.len() - 2].plain(), "  claude-opus-5 high · /tmp/x");
+        assert_eq!(footer, "  claude-opus-5 high · /tmp/x");
     }
 
     #[test]
@@ -3471,11 +3444,12 @@ mod tests {
     /// `as_renderable` 의 `top: 1`.
     #[test]
     fn a_running_tool_cell_sits_above_the_working_row() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let composer = Composer::new();
         let status = Status::working(Duration::from_secs(1));
         let active = vec![
             Line::from_text("• Exploring"),
-            Line::from_text("  └ Read README.md"),
+            Line::from_text(format!("{}Read README.md", crate::tui::style::glyphs().result_first)),
         ];
         let mut frame = frame(&composer, Some(&status));
         frame.active = Some(&active);
@@ -3483,9 +3457,9 @@ mod tests {
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
         assert_eq!(plain[0], "");
         assert_eq!(plain[1], "• Exploring");
-        assert_eq!(plain[2], "  └ Read README.md");
+        assert_eq!(plain[2], format!("{}Read README.md", crate::tui::style::glyphs().result_first));
         assert_eq!(plain[3], "");
-        assert_eq!(plain[4], "• Working (1s • esc to interrupt)");
+        assert_eq!(plain[4], format!("{working} Working (1s {dot} esc to interrupt)"));
     }
 
     /// The rows that say the work in progress are counted from the first:
@@ -3501,7 +3475,7 @@ mod tests {
         let status = Status::working(Duration::from_secs(1));
         let active = vec![
             Line::from_text("• Exploring"),
-            Line::from_text("  └ Read README.md"),
+            Line::from_text(format!("{}Read README.md", crate::tui::style::glyphs().result_first)),
         ];
         let plain = |rows: &[Line]| rows.iter().map(Line::plain).collect::<Vec<_>>();
 
@@ -3721,6 +3695,7 @@ mod tests {
     /// `Edited 5 files` diffs pushed the input line off the bottom).
     #[test]
     fn a_tall_active_cell_is_clipped_so_the_composer_stays_in_the_head() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let composer = Composer::new();
         let status = Status::working(Duration::from_secs(3));
         let cell: Vec<Line> = (1..=110)
@@ -3735,23 +3710,22 @@ mod tests {
         // The bottom pane is the working viewport's 10 rows, the cell above
         // it gets 23 - 10 - 1 = 12 rows: 11 of its own and the count of the rest.
         assert_eq!(plain[1], "diff line 1");
-        assert_eq!(plain[11], "diff line 11");
-        assert_eq!(plain[12], "… 99 more lines");
-        assert_eq!(plain[13], "");
-        assert_eq!(plain[14], "• Working (3s • esc to interrupt)");
-        assert_eq!(plain[18], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
-        assert_eq!(plain[21], "  claude-opus-5 high · /tmp/x");
-        assert_eq!(plain[22], "  ← for agents · ? for shortcuts");
-        assert_eq!(cursor, Some((3, 18)));
+        assert_eq!(plain[13], "diff line 13");
+        assert_eq!(plain[14], "… 97 more lines");
+        assert_eq!(plain[15], "");
+        assert_eq!(plain[16], format!("{working} Working (3s {dot} esc to interrupt)"));
+        assert_eq!(plain[20], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
+        assert_eq!(plain[22], "  claude-opus-5 high · /tmp/x");
+        assert_eq!(cursor, Some((3, 20)));
 
         // A cell that fits is drawn whole, as before.
         let short: Vec<Line> = cell[..5].to_vec();
         frame.active = Some(&short);
         let (rows, cursor) = build(&frame);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 16, "{plain:#?}");
+        assert_eq!(plain.len(), 14, "{plain:#?}");
         assert_eq!(plain[5], "diff line 5");
-        assert_eq!(plain[7], "• Working (3s • esc to interrupt)");
+        assert_eq!(plain[7], format!("{working} Working (3s {dot} esc to interrupt)"));
         assert_eq!(cursor, Some((3, 11)));
     }
 }
@@ -3928,9 +3902,10 @@ mod card_tests {
     /// keeps the turn's clock and does not name the command a second time.
     #[test]
     fn the_status_row_keeps_one_clock_and_leaves_the_command_to_its_row() {
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
         let mut status = Status::working(Duration::from_secs(7));
         status.note_tool_started("toolu_run", "Run", Some("for t in create list; do echo $t; done"));
-        assert_eq!(status.line(120).plain(), "• Working (7s • esc to interrupt)");
+        assert_eq!(status.line(120).plain(), format!("{working} Working (7s {dot} esc to interrupt)"));
     }
 }
 
@@ -3958,7 +3933,7 @@ mod footer_mark_tests {
             Some("Full Access"),
             Some(EffortTier::Smart.caret_span()),
         );
-        assert_eq!(line.plain(), "  ▲ Full Access   claude-opus-5-5 ◆ smart · /tmp");
+        assert_eq!(line.plain(), format!("  {} Full Access   claude-opus-5-5 ◆ smart · /tmp", crate::tui::style::glyphs().permission_mark));
         let mark = line
             .spans
             .iter()

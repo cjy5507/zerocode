@@ -464,6 +464,8 @@ pub enum ToolPreview {
     Bash {
         /// Command line as submitted by the model.
         command: String,
+        /// Optional display label supplied with this call.
+        description: Option<String>,
     },
     /// `read_file`, `view`, etc.
     Read {
@@ -718,6 +720,8 @@ pub struct PermissionPrompt {
     pub tool_call_id: ToolCallId,
     /// Canonical tool name, for display. Empty for a question.
     pub tool_name: String,
+    /// Display-safe file path from the permission request.
+    pub file_target: Option<String>,
     /// Human-readable justification shown to the user.
     pub reasoning: String,
     /// Short audit line explaining risk and the explicit unblock action. None

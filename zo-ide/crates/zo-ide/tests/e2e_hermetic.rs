@@ -23,12 +23,13 @@ use std::time::{Duration, Instant};
 
 use e2e::contract::{self, Rule};
 use e2e::harness::{
-    find_bytes, history_rows_raw, run_pipe, run_pipe_held_open, run_pipe_with_env, visible_row_occupancy, PtyRun, Screen,
-    SYNC_END,
+    find_bytes, footer_last_row, history_rows_raw, run_pipe, run_pipe_held_open, run_pipe_with_env, visible_row_occupancy,
+    PtyRun, Screen, READY, SYNC_END,
 };
 use e2e::scripted::{user_text_contains, ScriptedAnthropicService, HELPER_RENDEZVOUS_DEADLINE};
 use mock_anthropic_service::{CapturedRequest, MockAnthropicService};
 use tempfile::TempDir;
+use zo_ide::tui::{strings, style};
 use zerocode_harness::{method, Client};
 
 const DIRECT_ANSWER: &str = "### Deterministic answer\n\n- first item\n- second item\n";
@@ -96,6 +97,13 @@ impl Layout {
         let path = self.home.join("settings.json");
         let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         settings["smart"]["orchestration"] = serde_json::json!("model");
+        fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    }
+
+    fn set_preference(&self, key: &str, value: serde_json::Value) {
+        let path = self.home.join("settings.json");
+        let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings[key] = value;
         fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
     }
 
@@ -221,39 +229,75 @@ fn mask_volatile(bytes: &[u8], layout: &Layout) -> Vec<u8> {
     masked
 }
 
-/// 히스토리 **한 행**에만 쓰는 규칙. 부팅 카드의 `directory:` 행은 폭에 맞춰
-/// 가운데가 접히므로 경로 문자열이 원문으로 남지 않는다 — 라벨 뒤를 통째로
-/// 가린다. 행 단위라서 안전하다(스트림 전체에 쓰면 뒤를 전부 잘라 먹는다).
+/// Mask the clock on the turn-end row and the version and temporary directory
+/// on the session header. Every other byte, including each style, is evidence.
 fn mask_history_row(row: &[u8], layout: &Layout) -> Vec<u8> {
-    let mut masked = mask_turn_elapsed(&mask_volatile(row, layout));
-    if let Some(at) = find_bytes(&masked, b"directory:") {
-        masked.truncate(at + b"directory:".len());
-        masked.extend_from_slice(b" <cwd>");
+    let masked = mask_volatile(row, layout);
+    let Ok(text) = std::str::from_utf8(&masked) else { return masked };
+    let first = &text[sgr_prefix_len(text)..];
+    if let Some(rest) = first.strip_prefix(style::glyphs().thinking) {
+        let rest = &rest[sgr_prefix_len(rest)..];
+        if let Some(rest) = rest.strip_prefix(zo_ide::status_format::PRODUCT) {
+            let rest = &rest[sgr_prefix_len(rest)..];
+            if let Some(after) = rest.strip_prefix(' ').and_then(|rest| rest.strip_prefix(PACKAGE_VERSION)) {
+                // The last span contains only the displayed directory. A long
+                // temporary path can have its middle elided by the renderer.
+                if let Some((head, path)) = after.rsplit_once("  ·  ") {
+                    let (style, path) = path.split_at(sgr_prefix_len(path));
+                    let end = path.find('\u{1b}').unwrap_or(path.len());
+                    let before = &text[..text.len() - rest.len()];
+                    return format!("{before} {{VERSION}}{head}  ·  {style}<cwd>{}", &path[end..]).into_bytes();
+                }
+            }
+        }
     }
-    masked
+    mask_run_elapsed(text).unwrap_or_else(|| mask_turn_elapsed(text))
 }
 
-/// The rule a work turn ends on opens with its wall time, `── 3s · 1 tool
-/// call ──…`, which the clock decides: the time becomes a token, and the dash
-/// fill after the label, whose length is the time's width in disguise, folds
-/// to one dash. Only a row that opens with the rule is touched.
-fn mask_turn_elapsed(row: &[u8]) -> Vec<u8> {
-    const RULE: &str = "── ";
-    let Ok(text) = std::str::from_utf8(row) else {
-        return row.to_vec();
-    };
-    let start = sgr_prefix_len(text);
-    let Some(rest) = text[start..].strip_prefix(RULE) else {
-        return row.to_vec();
-    };
-    let time = elapsed_len(rest);
-    if time == 0 {
-        return row.to_vec();
+/// A completed command can also report its wall time after the result.
+fn mask_run_elapsed(text: &str) -> Option<Vec<u8>> {
+    let (body, duration) = text.rsplit_once("  ")?;
+    let (seconds, tenth) = duration.strip_suffix('s')?.split_once('.')?;
+    if seconds.is_empty() || !seconds.bytes().all(|byte| byte.is_ascii_digit())
+        || tenth.len() != 1 || !tenth.as_bytes()[0].is_ascii_digit()
+    {
+        return None;
     }
-    let after = &rest[time..];
-    let label = after.trim_end_matches('─');
-    let fill = if label.len() < after.len() { "─" } else { "" };
-    format!("{}{RULE}{ELAPSED_TOKEN}{label}{fill}", &text[..start]).into_bytes()
+    let glyphs = style::glyphs();
+    let first = &body[sgr_prefix_len(body)..];
+    let call = first.strip_prefix(glyphs.result_first).or_else(|| first.strip_prefix(glyphs.result_rest))?;
+    let rest = call[sgr_prefix_len(call)..].strip_prefix(strings::TOOL_RUN)?;
+    rest[sgr_prefix_len(rest)..].starts_with('(').then(|| format!("{body}  {ELAPSED_TOKEN}").into_bytes())
+}
+
+/// Normalize the turn timer and its contribution to the padding before the
+/// right-aligned shortcuts. A change to the padding itself still fails.
+fn mask_turn_elapsed(text: &str) -> Vec<u8> {
+    let first = &text[sgr_prefix_len(text)..];
+    let end_marks = [strings::TOOL_DONE, strings::TOOL_FAILED, style::glyphs().tool_failed];
+    let Some(rest) = end_marks.iter().find_map(|mark| first.strip_prefix(*mark)?.strip_prefix(' ')) else {
+        return text.as_bytes().to_vec();
+    };
+    let label = &rest[sgr_prefix_len(rest)..];
+    let leads = [strings::TURN_DONE_IN, strings::TURN_ENDED_IN, strings::TURN_STOPPED_IN, strings::TURN_ERROR_IN];
+    let Some(clock) = leads.iter().find_map(|lead| label.strip_prefix(*lead)?.strip_prefix(' ')) else {
+        return text.as_bytes().to_vec();
+    };
+    let time = elapsed_len(clock);
+    if time == 0 {
+        return text.as_bytes().to_vec();
+    }
+    let before = &text[..text.len() - clock.len()];
+    let tail = &clock[time..];
+    let mut masked = format!("{before}{ELAPSED_TOKEN}");
+    if let Some((label, actions)) = tail.split_once("  ") {
+        masked.push_str(label);
+        masked.push_str(&" ".repeat(time));
+        masked.push_str(actions);
+    } else {
+        masked.push_str(tail);
+    }
+    masked.into_bytes()
 }
 
 /// The bytes of the SGR sequences `text` opens with.
@@ -291,20 +335,30 @@ fn elapsed_len(text: &str) -> usize {
 }
 
 #[test]
-fn the_turn_rule_mask_hides_its_time_and_the_times_width() {
-    let three = "\u{1b}[2m── 3s · 1 step ──────".as_bytes();
-    let twelve = "\u{1b}[2m── 12s · 1 step ─────".as_bytes();
-    let minute = "\u{1b}[2m── 1m 05s · 1 step ──".as_bytes();
-    let masked = "\u{1b}[2m── {ELAPSED} · 1 step ─".as_bytes();
-    assert_eq!(mask_turn_elapsed(three), masked);
-    assert_eq!(mask_turn_elapsed(twelve), masked);
-    assert_eq!(mask_turn_elapsed(minute), masked);
-    // The tally is still evidence.
-    let two = "\u{1b}[2m── 3s · 2 steps ─────".as_bytes();
-    assert_ne!(mask_turn_elapsed(two), masked);
-    for row in ["  ── 3s · not a rule", "── done ──", "╭──────╮", "── 3x ──"] {
-        assert_eq!(mask_turn_elapsed(row.as_bytes()), row.as_bytes(), "{row}");
+fn the_turn_clock_mask_keeps_the_tally_and_alignment() {
+    let mark = strings::TOOL_DONE;
+    let lead = strings::TURN_DONE_IN;
+    let row = |time: &str, steps: usize, gap: usize| {
+        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} {time} · {steps} steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
+    };
+    let expected = mask_turn_elapsed(&row("3s", 2, 7));
+    assert_eq!(mask_turn_elapsed(&row("12s", 2, 6)), expected);
+    assert_eq!(mask_turn_elapsed(&row("1m 05s", 2, 3)), expected);
+    assert_ne!(mask_turn_elapsed(&row("3s", 3, 7)), expected);
+    assert_ne!(mask_turn_elapsed(&row("3s", 2, 6)), expected);
+    for text in [format!(" {mark} {lead} 3s"), format!("{mark} {lead} 3x"), "3s in the answer".into()] {
+        assert_eq!(mask_turn_elapsed(&text), text.as_bytes());
     }
+}
+
+#[test]
+fn only_the_measured_seconds_on_a_command_row_are_masked() {
+    let lead = format!("\x1b[2m{}\x1b[22m\x1b[1mRun\x1b[22m(sleep 3)  1 line", style::glyphs().result_first);
+    let expected = format!("{lead}  {ELAPSED_TOKEN}").into_bytes();
+    assert_eq!(mask_run_elapsed(&format!("{lead}  3.1s")), Some(expected.clone()));
+    assert_eq!(mask_run_elapsed(&format!("{lead}  12.0s")), Some(expected));
+    assert_eq!(mask_run_elapsed(&format!("{lead}  3.11s")), None);
+    assert_eq!(mask_run_elapsed("the answer took  3.1s"), None);
 }
 
 /// `session-<millis>-<n>` 을 고정 문자열로. 숫자 자리는 시계에서 온다.
@@ -583,11 +637,11 @@ async fn e2e_boot_card_and_direct_heading_answer() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Give me the deterministic heading and two bullets\r")
         .expect("send direct prompt");
     run.wait_for_history_row("second item", TEST_TIMEOUT);
-    run.wait_for_history_row("/find", TEST_TIMEOUT);
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
     let capture = run.finish();
 
     assert_history_golden(&capture, "direct-answer", "boot card + direct heading answer", &layout);
@@ -603,7 +657,7 @@ async fn e2e_loop_three_runs_three_iterations_and_completes() {
         .expect("start loop mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop 3 PARITY_SCENARIO:streaming_text echo hi\r")
         .expect("start fixed loop");
     run.wait_for("runs 3/50", TEST_TIMEOUT);
@@ -885,7 +939,7 @@ async fn e2e_auth_reload_shows_the_account_label_once_in_the_idle_tui() {
         ],
     )
     .expect("spawn idle TUI");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let mut client = connect_to_addr_file(&addr_file, TOKEN).await;
     let response = client
@@ -1045,7 +1099,7 @@ async fn e2e_a_notice_wakes_an_idle_root_and_leaves_the_draft() {
         &[("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(DRAFT.as_bytes()).expect("type a draft");
     run.wait_for_screen(DRAFT, 40, TEST_TIMEOUT);
 
@@ -1172,11 +1226,17 @@ async fn e2e_interval_loop_wakes_twice_then_stops_from_human_input() {
         .expect("start interval-loop mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop every 1s PARITY_SCENARIO:streaming_text poll CI\r")
         .expect("start interval loop");
-    let after_first = run.wait_for("Mock streaming says hello", TEST_TIMEOUT);
-    run.wait_for_after("Mock streaming says hello", after_first, TEST_TIMEOUT);
+    // The live answer and its history row can both paint the first response.
+    // Stop only after the provider has actually received the second iteration.
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while service.captured_requests().await.len() < 2 {
+        assert!(Instant::now() < deadline, "the interval did not issue its second request");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    run.wait_for_history_row("Mock streaming says hello", TEST_TIMEOUT);
     run.send(b"/loop stop\r").expect("stop interval loop");
     run.wait_for("loop-1 stopped", TEST_TIMEOUT);
     let _capture = run.finish();
@@ -1193,7 +1253,7 @@ async fn e2e_goal_false_gate_repairs_once_then_stalls_without_rerunning() {
         .expect("start goal mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(
         b"/goal start PARITY_SCENARIO:bash_stdout_roundtrip repair me --check false --no-plan\r",
     )
@@ -1226,7 +1286,7 @@ async fn e2e_goal_gate_is_judged_by_the_commands_exit_code() {
             .expect("start goal gate mock service");
         let args = interactive_args();
         let mut run = pty(&layout, &service.base_url(), &args);
-        run.wait_for("directory:", TEST_TIMEOUT);
+        run.wait_for(READY, TEST_TIMEOUT);
         run.send(
             format!("/goal start PARITY_SCENARIO:goal_gate_exact ship it --check {check} --no-plan\r")
                 .as_bytes(),
@@ -1257,7 +1317,7 @@ async fn e2e_goal_resumes_after_provider_retry_after_and_reaches_its_condition()
         .expect("start rate-limit mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(
         b"/goal start PARITY_SCENARIO:goal_rate_limit_resume deploy --until true --no-plan\r",
     )
@@ -1303,7 +1363,7 @@ async fn e2e_bare_goal_starts_at_once_and_stops_when_nothing_changes() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{BARE_GOAL}\r").as_bytes()).expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
     run.wait_for_after("(paused)", started, TEST_TIMEOUT);
@@ -1338,7 +1398,7 @@ async fn e2e_bare_goal_in_a_writing_session_runs_read_only_and_stalls() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", "workspace-write"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{BARE_GOAL}\r").as_bytes()).expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
     run.wait_for_after("(paused)", started, TEST_TIMEOUT);
@@ -1372,7 +1432,7 @@ async fn e2e_goal_start_without_a_gate_starts_too() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/goal start PARITY_SCENARIO:goal_turns go --max-turns 2\r")
         .expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
@@ -1398,7 +1458,7 @@ async fn e2e_bare_goal_stops_at_its_turn_limit() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{BARE_GOAL} --max-turns 2\r").as_bytes())
         .expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
@@ -1483,7 +1543,7 @@ async fn e2e_a_spent_budget_says_why_and_the_persons_start_or_resume_goes_on() {
         &[("ZO_AUTONOMY_MAX_CONTINUATIONS", "1")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/goal start PARITY_SCENARIO:goal_turns go --check \"touch gate-ran\"\r")
         .expect("type the first goal");
     let first = run.wait_for(
@@ -1608,7 +1668,7 @@ async fn e2e_full_access_goal_without_allow_writes_plans_writes_and_runs_its_gat
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", mode]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{GOAL_TURNS_START}\r").as_bytes())
         .expect("start goal");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
@@ -1651,7 +1711,7 @@ async fn e2e_full_access_loop_without_allow_writes_writes() {
         .await
         .expect("start loop mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop 1 PARITY_SCENARIO:write_file_allowed make the file\r")
         .expect("start loop");
     run.wait_for("runs 1/", TEST_TIMEOUT);
@@ -1744,7 +1804,7 @@ async fn e2e_workspace_write_loop_without_allow_writes_names_the_flag_not_permis
         .await
         .expect("start loop mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", "workspace-write"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop 1 PARITY_SCENARIO:write_file_denied try the file\r")
         .expect("start loop");
     run.wait_for("runs 1/", TEST_TIMEOUT);
@@ -1900,7 +1960,7 @@ async fn e2e_allow_writes_goal_plans_and_stops_its_gate_for_a_person() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", "workspace-write"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{GOAL_TURNS_START} --allow-writes\r").as_bytes())
         .expect("start goal");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
@@ -2243,7 +2303,7 @@ async fn e2e_fresh_pane_ignores_quit_noise_then_accepts_composer_input() {
         .await
         .expect("start unused provider");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     run.send(&[0x03, 0x03, 0x04])
         .expect("send launch-road quit noise");
@@ -2268,14 +2328,13 @@ async fn e2e_tool_turn_runs_bash_and_read_and_compacts_to_two_commands() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
-    // The read's row: its bold verb, one space before the path (t-51389) —
-    // the bold is what tells it from the prompt, which names `Read` too.
-    run.wait_for("\u{1b}[1mRead \u{1b}[22m", TEST_TIMEOUT);
+    // The committed call includes its target. The prompt mentions the file too.
+    run.wait_for_screen("Read(fixture.txt)", 40, TEST_TIMEOUT);
     run.wait_for_history_row("fixture read", TEST_TIMEOUT);
-    run.wait_for_history_row("/find", TEST_TIMEOUT);
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
     let capture = run.finish();
 
     assert_history_golden(&capture, "tool-turn", "tool turn", &layout);
@@ -2323,7 +2382,7 @@ async fn e2e_pane_key_preserves_bare_terminal_history_bytes() {
             )
         }
         .expect("spawn zo in PTY");
-        run.wait_for("directory:", TEST_TIMEOUT);
+        run.wait_for(READY, TEST_TIMEOUT);
         run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
             .expect("send tool prompt");
         // The composer placeholder can repaint while the final answer is still
@@ -2363,7 +2422,7 @@ async fn e2e_resume_picker_finds_a_session_below_home() {
         .expect("start first script");
     let args = interactive_args();
     let mut first = pty(&layout, first_service.base_url(), &args);
-    first.wait_for("directory:", TEST_TIMEOUT);
+    first.wait_for(READY, TEST_TIMEOUT);
     first
         .send(b"remember the home nested resume fixture\r")
         .expect("send first prompt");
@@ -2374,7 +2433,7 @@ async fn e2e_resume_picker_finds_a_session_below_home() {
         .await
         .expect("start second script");
     let mut second = pty(&layout, second_service.base_url(), &args);
-    second.wait_for("directory:", TEST_TIMEOUT);
+    second.wait_for(READY, TEST_TIMEOUT);
     second.send(b"/resume\r").expect("open resume picker");
     second.wait_for("Resume a previous session", TEST_TIMEOUT);
     second.wait_for_screen("remember the home nested resume fixture", 40, TEST_TIMEOUT);
@@ -2418,7 +2477,7 @@ async fn e2e_resume_picker_search_completion_wakes_without_another_key() {
     fs::File::open(path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
     let service = ScriptedAnthropicService::text("unused").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/resume\r").unwrap();
     run.wait_for("Resume a previous session", TEST_TIMEOUT);
     run.send(b"discard").unwrap();
@@ -2441,16 +2500,16 @@ async fn e2e_new_and_clear_start_named_resumable_chats() {
         .expect("start script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let new_at = run.output_len();
     run.send(b"/new planning pass\r").expect("start new chat");
-    run.wait_for_after("directory:", new_at, TEST_TIMEOUT);
+    run.wait_for_after(zo_ide::tui::strings::START_HEADING, new_at, TEST_TIMEOUT);
 
     let clear_at = run.output_len();
     run.send(b"/clear clean slate\r")
         .expect("clear and start new chat");
-    run.wait_for_after("directory:", clear_at, TEST_TIMEOUT);
+    run.wait_for_after(zo_ide::tui::strings::START_HEADING, clear_at, TEST_TIMEOUT);
     let capture = run.finish();
 
     assert!(
@@ -2504,7 +2563,7 @@ async fn e2e_new_and_clear_are_disabled_during_an_active_turn() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     let session_dir = layout.sessions.join("sessions");
@@ -2652,11 +2711,11 @@ async fn e2e_hook_context_reaches_the_model_and_never_the_screen() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for_history_row("fixture read", TEST_TIMEOUT);
-    run.wait_for_history_row("/find", TEST_TIMEOUT);
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
     let capture = run.finish();
 
     assert_no_hook_material_on_screen(
@@ -2726,7 +2785,7 @@ async fn e2e_a_blocking_hooks_refusal_is_not_its_prompt_material() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for("fixture read", TEST_TIMEOUT);
@@ -2909,7 +2968,7 @@ async fn e2e_last_message_writes_the_settled_answer() {
     args.push("--last-message");
     args.push(&path_arg);
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Say the thing\r").expect("send prompt");
     run.wait_for("the settled answer", TEST_TIMEOUT);
     let _ = run.finish();
@@ -2948,7 +3007,7 @@ async fn e2e_ctrl_t_unfolds_the_tool_body_the_cell_hid() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for("fixture read", TEST_TIMEOUT);
@@ -2958,7 +3017,7 @@ async fn e2e_ctrl_t_unfolds_the_tool_body_the_cell_hid() {
     run.wait_for_screen("Transcript", 40, TEST_TIMEOUT);
     run.wait_for("FIXTURE_MARKER_IN_TRANSCRIPT", TEST_TIMEOUT);
     run.send(&[0x14]).expect("close transcript");
-    run.wait_for_screen("for shortcuts", 40, TEST_TIMEOUT);
+    run.wait_for_screen(READY, 40, TEST_TIMEOUT);
     let capture = run.finish();
     let text = String::from_utf8_lossy(&capture);
 
@@ -2982,6 +3041,7 @@ async fn e2e_ctrl_t_unfolds_the_tool_body_the_cell_hid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
     let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
     layout.model_led();
     let service = ScriptedAnthropicService::spawn_agent("### Done\n\n- delegated\n")
         .await
@@ -2989,7 +3049,7 @@ async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Delegate the survey\r").expect("send spawn prompt");
     // The humanized detail, straight off the wire's `subagent_type` and
     // `description`.
@@ -3020,7 +3080,7 @@ async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
     // A detached spawn commits the collab-shaped completion cell and suppresses
     // the result envelope; the report arrives later as its own AgentResult cell.
     assert!(
-        plain_screen.contains("Spawn agent [general-purpose]"),
+        plain_screen.contains("Spawn(agent [general-purpose])"),
         "the result cell must use the spawn row"
     );
     for syntax in ["agentId", "outputFile", "subagentType"] {
@@ -3048,6 +3108,9 @@ async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
 #[allow(clippy::too_many_lines)] // one turn read in its order: the row while it thinks, the cell it leaves, then `/thinking` — split, the turn loses its order
 async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell() {
     let layout = Layout::new();
+    layout.set_preference("showThinking", serde_json::json!(true));
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let thinking_title = format!("{}{}", style::glyphs().thinking, strings::THINKING);
     let sentences = [
         "The person wants the fixture summarised. ",
         "Let me read the fixture before answering. ",
@@ -3065,12 +3128,15 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     let timeout = Duration::from_secs(20);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Summarise the fixture\r").expect("send prompt");
 
-    // The first sentence's word on the status row, and how long after its
-    // delta left the server. The shimmer styles every glyph, so the row is
-    // read through the screen, never as raw bytes.
+    // While thinking is shown, the status names the phase and the row below
+    // it carries the sentence. Measure its latency on the rendered screen.
+    let detail_under_thinking = |visible: &[String]| {
+        visible.iter().position(|row| row.contains(strings::THINKING) && row.contains("esc to interrupt"))
+            .and_then(|header| (header + 1 < visible.len()).then_some(header + 1))
+    };
     let mut latencies_ms = Vec::new();
     for (index, word) in words.iter().enumerate().take(1) {
         let deadline = Instant::now() + timeout;
@@ -3078,10 +3144,7 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
             let mut screen = Screen::new(40);
             screen.feed(&run.snapshot_output());
             let visible = screen.visible();
-            if visible
-                .iter()
-                .any(|row| row.contains("esc to interrupt") && row.contains(word))
-            {
+            if detail_under_thinking(&visible).is_some_and(|at| visible[at].contains(word)) {
                 break Instant::now();
             }
             assert!(
@@ -3109,14 +3172,18 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
         latencies_ms.iter().all(|ms| *ms < 1_000.0),
         "the status word lagged its delta: {latencies_ms:?}"
     );
-    // Until the answer is in: the sentences that ended within the first
-    // word's dwell never take the row (the block's end comes first, and
-    // waits too).
+    // The detail holds the first sentence for its own dwell. While the
+    // answer is still pending it can show the newest sentence after that.
+    let first_sent = service.event_marks().into_iter()
+        .find(|mark| mark.request_index == 0 && mark.event_index == 2)
+        .expect("the first thinking delta").at;
     let deadline = Instant::now() + timeout;
     loop {
         let mut screen = Screen::new(40);
         screen.feed(&run.snapshot_output());
-        for row in screen.visible().iter().filter(|row| row.contains("esc to interrupt")) {
+        let visible = screen.visible();
+        if let Some(at) = detail_under_thinking(&visible).filter(|_| first_sent.elapsed() < zo_ide::tui::thinking::ROW_DWELL) {
+            let row = &visible[at];
             for later in &words[1..] {
                 assert!(!row.contains(later), "a sentence took the row inside the first one's dwell: {row}");
             }
@@ -3137,7 +3204,7 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     let transcript = screen.transcript();
     let title = transcript
         .iter()
-        .position(|row| row.trim() == "• Thinking")
+        .position(|row| row.trim() == thinking_title)
         .unwrap_or_else(|| panic!("no thinking title row: {transcript:#?}"));
     assert!(
         transcript[title + 1].contains("The person wants the fixture summarised"),
@@ -3157,7 +3224,7 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     let cells_before = {
         let mut screen = Screen::new(40);
         screen.feed(&run.snapshot_output());
-        screen.transcript().iter().filter(|row| row.trim() == "• Thinking").count()
+        screen.transcript().iter().filter(|row| row.trim() == thinking_title).count()
     };
     run.send(b"Summarise it again\r").expect("send second prompt");
     let deadline = Instant::now() + timeout;
@@ -3177,7 +3244,7 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     run.wait_for_history_row("three lines", timeout);
     let mut screen = Screen::new(40);
     screen.feed(&run.snapshot_output());
-    let cells_after = screen.transcript().iter().filter(|row| row.trim() == "• Thinking").count();
+    let cells_after = screen.transcript().iter().filter(|row| row.trim() == thinking_title).count();
     assert_eq!(cells_after, cells_before, "a hidden block commits no thinking cell");
     let _ = run.finish();
 }
@@ -3195,7 +3262,7 @@ async fn e2e_rewind_command_works_in_the_shipped_tui() {
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     let timeout = Duration::from_secs(20);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"remember the ZEBRA-REWIND prompt\r").expect("send prompt");
     run.wait_for_history_row("rewind fixture answer", timeout);
     // The actions row under the answer is the turn's end: zo draws it after
@@ -3203,7 +3270,7 @@ async fn e2e_rewind_command_works_in_the_shipped_tui() {
     // after the answer is not that — on a busy machine the turn went on past
     // 300 ms of quiet, and `/rewind list` met "'/rewind' is disabled while a
     // task is in progress." (10-01, 11-18).
-    run.wait_for_screen("/find search", 40, timeout);
+    run.wait_for_history_row(strings::TURN_DONE_IN, timeout);
 
     run.send(b"/rewind list\r").expect("send /rewind list");
     run.wait_for_history_row("Workspace checkpoints", timeout);
@@ -3249,7 +3316,7 @@ async fn e2e_rewind_n_restores_the_guarded_write_and_refuses_a_changed_file_with
     let timeout = Duration::from_secs(20);
     let file = layout.cwd.join("rewound.txt");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"write one file\r").expect("send prompt");
     run.wait_for_history_row("one file written", timeout);
     wait_until_quiet(&run, Duration::from_millis(300), timeout);
@@ -3283,7 +3350,7 @@ async fn e2e_rewind_turn_after_a_model_switch_still_takes_the_last_turn() {
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     let timeout = Duration::from_secs(20);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"remember the OKAPI-REWIND prompt\r").expect("send prompt");
     run.wait_for_history_row("handoff fixture answer", timeout);
     wait_until_quiet(&run, Duration::from_millis(300), timeout);
@@ -3342,7 +3409,7 @@ async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Delegate the survey\r").expect("send spawn prompt");
     // The delegation cell's detail, the one needle this screen paints without
     // an escape sequence through the middle of it.
@@ -3662,7 +3729,7 @@ fn first_tool_frame_shows_both_live_helpers(service: &ScriptedAnthropicService) 
     );
     let timeout = WORKFLOW_HELPER_WAIT;
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the two-helper workflow\r")
         .expect("send workflow prompt");
     run.wait_for_screen("agents 2 · running 2 · done 0", 40, timeout);
@@ -3707,7 +3774,7 @@ async fn e2e_a_large_turn_is_pre_analysed_by_the_host_before_the_model_turn() {
     .expect("start prelude script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send("레포 전체를 훑어서 parser/lexer 모듈을 모두 마이그레이션해줘. 여러 단계에 걸쳐 진행해야 한다.\r".as_bytes())
         .expect("send the large prompt");
     run.wait_for("pre-analysis fan-out", TEST_TIMEOUT);
@@ -3755,7 +3822,7 @@ async fn e2e_a_line_typed_during_a_running_tool_reaches_the_model() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     // The tool is now running for ~3s. Type into it, the way a person does.
     run.wait_for("sleep 3", TEST_TIMEOUT);
@@ -3773,7 +3840,7 @@ async fn e2e_a_line_typed_during_a_running_tool_reaches_the_model() {
     );
     run.wait_for("yes, still running", TEST_TIMEOUT);
     run.wait_for_history_row("yes, still running", TEST_TIMEOUT);
-    run.wait_for_history_row("/find", TEST_TIMEOUT);
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
     let capture = run.finish();
 
     let requests = service.request_bodies().await;
@@ -3816,7 +3883,7 @@ async fn e2e_tab_queues_a_follow_up_turn_without_optimistic_history() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"R34_QUEUED_FOLLOW_UP\t")
@@ -3863,7 +3930,7 @@ async fn e2e_alt_up_edits_the_latest_queued_message() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"R34_QUEUED_DRAFT\t")
@@ -3902,7 +3969,7 @@ async fn e2e_esc_with_pending_steer_resubmits_it_as_a_fresh_turn() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"R34_SEND_NOW\r").expect("submit pending steer");
@@ -3962,7 +4029,7 @@ fn last_message(row: &e2e::measure::Recorded) -> String {
 /// the run and the screen offset of that reply.
 fn talk_session(layout: &Layout, service: &e2e::measure::MeasureService) -> (PtyRun, usize) {
     let mut run = pty(layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{} build the board\r", e2e::measure::TALK_DELEGATE).as_bytes())
         .expect("send the task");
     let promised = run.wait_for(e2e::measure::TALK_PROMISE, TEST_TIMEOUT);
@@ -4198,7 +4265,7 @@ async fn e2e_esc_on_a_blocking_agent_call_keeps_the_helper_working_and_its_resul
         .await
         .expect("start the talk provider");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    let ready = run.wait_for("directory:", TEST_TIMEOUT);
+    let ready = run.wait_for(READY, TEST_TIMEOUT);
     // The person asks for the delegation in words: a small task handed to a
     // helper without that is refused and done inline.
     run.send(format!("{} delegate the board and wait for it\r", e2e::measure::TALK_WAIT).as_bytes())
@@ -4442,7 +4509,7 @@ async fn stop_session(layout: &Layout, base_url: &str) -> StopSession {
         &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
     let session = info["id"].as_str().expect("the channel names its session").to_string();
@@ -4703,11 +4770,11 @@ async fn e2e_table_answer_is_held_until_the_final_commit() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Print the deterministic table exactly\r")
         .expect("send table prompt");
     run.wait_for_history_row("4444", TEST_TIMEOUT);
-    run.wait_for_history_row("/find", TEST_TIMEOUT);
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
     let capture = run.finish();
 
     assert_history_golden(&capture, "table", "table answer", &layout);
@@ -4788,7 +4855,7 @@ async fn repaint_cost() {
     let (service, prompt, marker) = repaint_scenario(&which).await;
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut line = prompt.as_bytes().to_vec();
     line.push(b'\r');
     run.send(&line).expect("send");
@@ -4898,7 +4965,7 @@ async fn long_session_rss() {
         .expect("table script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let mut samples = Vec::new();
     for turn in 1..=12u32 {
@@ -4923,6 +4990,16 @@ async fn long_session_rss() {
     let _ = run.finish();
 }
 
+/// The model menu speaks the language the environment names
+/// (`ModelMenu::new`); a scenario that reads its words pins English.
+const ENGLISH_MENU: (&str, &str) = ("LC_ALL", "en_US.UTF-8");
+/// The model menu's title as `/model` opens it on the lead role
+/// (`ModelMenu::refresh`); the scope that follows it depends on the session.
+const MODEL_MENU_TITLE: &str = "Lead  ·  Save:";
+/// The words the menu's footer ends on at the suite's 120 columns
+/// (`ModelMenu::resize`).
+const MODEL_MENU_FOOTER_END: &str = "Esc cancel";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_model_picker_opens_and_esc_returns_to_the_composer() {
     let layout = Layout::new();
@@ -4930,23 +5007,28 @@ async fn e2e_model_picker_opens_and_esc_returns_to_the_composer() {
         .await
         .expect("start picker provider");
     let args = interactive_args();
-    let mut run = pty(&layout, service.base_url(), &args);
+    let mut run = pty_with_env(&layout, service.base_url(), &args, &[ENGLISH_MENU]);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
+    let painted = Instant::now();
     run.send(b"/model\r").expect("open model picker");
-    run.wait_for("Select Model and Effort", TEST_TIMEOUT);
-    run.wait_for("Press enter to confirm or esc to go back", TEST_TIMEOUT);
+    run.wait_for_screen(MODEL_MENU_TITLE, 40, TEST_TIMEOUT);
+    run.wait_for_screen("(current)", 40, TEST_TIMEOUT);
+    run.wait_for(MODEL_MENU_FOOTER_END, TEST_TIMEOUT);
+    let capture = run.snapshot_output();
+    std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
+    let close_at = run.output_len();
     run.send(b"\x1b").expect("close model picker");
-    run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
-    let capture = run.finish();
+    run.wait_for_after(READY, close_at, TEST_TIMEOUT);
+    let _ = run.finish();
 
     assert_block_golden(
         &capture,
         "model-picker",
         "model picker",
         &layout,
-        b"Select Model and Effort",
-        b"Press enter to confirm or esc to go back",
+        MODEL_MENU_TITLE.as_bytes(),
+        MODEL_MENU_FOOTER_END.as_bytes(),
     );
     assert_eq!(service.request_bodies().await.len(), 0);
 }
@@ -5018,7 +5100,7 @@ async fn e2e_grow_during_a_live_spinner_pins_the_footer_to_the_last_row() {
         .await
         .expect("start slow-tool provider");
     let mut run = growing_pty(&layout, service.base_url(), 18);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
 
@@ -5057,26 +5139,26 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
         &[],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     let at = run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"also check the tests").expect("type a draft mid-turn");
     run.wait_for_after("enter to add to this turn · tab to queue next turn", at, TEST_TIMEOUT);
     let live = settled_screen(&run.snapshot_output(), ROWS).visible();
     let last = live.len() - 1;
-    assert_eq!(live[last].trim_end(), format!("  {TRANSCRIPT_KEYS_ROW} · native copy & scroll"), "{live:#?}");
     assert_eq!(
-        live[last - 1].trim_end(),
+        live[last].trim_end(),
         "  enter to add to this turn · tab to queue next turn",
         "{live:#?}"
     );
+    assert!(live[last - 1].contains('\u{2570}'), "the hint takes the one row under the field: {live:#?}");
 
     run.wait_for_history_row("slow work settled", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
     let idle = settled_screen(&run.snapshot_output(), ROWS).visible();
     let _ = run.finish();
     assert!(
-        !idle.iter().any(|row| row.contains(TRANSCRIPT_KEYS_ROW) || row.contains("enter to add")),
+        !idle.iter().any(|row| row.contains("enter to add")),
         "the running rows end with the turn: {idle:#?}"
     );
     assert!(idle.iter().any(|row| row.contains("also check the tests")), "the draft waits: {idle:#?}");
@@ -5089,7 +5171,7 @@ async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
         .await
         .expect("start context-trim provider");
     let mut run = growing_pty(&layout, service.base_url(), 12);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Trim old context\r").expect("send trim prompt");
     run.wait_for_history_row("Context trim", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
@@ -5112,11 +5194,12 @@ async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_late_silent_size_poll_pins_the_footer_to_the_last_row() {
     let layout = Layout::new();
+    layout.set_preference("startScreen", serde_json::json!("line"));
     let service = ScriptedAnthropicService::text("unused\n")
         .await
         .expect("start idle provider");
     let mut run = growing_pty(&layout, service.base_url(), 18);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let grow_at = run.output_len();
     run.resize_silently(60, 120).expect("grow PTY without SIGWINCH");
@@ -5135,18 +5218,6 @@ fn settled_screen(capture: &[u8], rows: u16) -> Screen {
     let mut screen = Screen::new(usize::from(rows));
     screen.feed(capture);
     screen
-}
-
-/// The quiet row a running turn adds under the hints (t-95970 C1): the
-/// transcript keys. Idle, the hint row is the footer's last.
-const TRANSCRIPT_KEYS_ROW: &str = "ctrl + t transcript · [ / ] previous / next turn";
-
-/// The footer's last row: the transcript keys while a turn runs, else the
-/// hint row.
-fn footer_last_row(visible: &[String]) -> Option<usize> {
-    visible
-        .iter()
-        .rposition(|row| row.contains("? for shortcuts") || row.contains(TRANSCRIPT_KEYS_ROW))
 }
 
 /// The row the footer stands on — it must be the last one.
@@ -5191,6 +5262,7 @@ fn longest_blank_run(rows: &[String]) -> usize {
 /// so a red run still yields the bytes for a terminal-emulator replay.
 async fn a_fresh_session_fills_the_pane_from_the_top(rows: u16, scenario: &str) {
     let layout = Layout::new();
+    layout.set_preference("startScreen", serde_json::json!("line"));
     let service = ScriptedAnthropicService::text("Settled.\n")
         .await
         .expect("start provider");
@@ -5210,7 +5282,7 @@ async fn a_fresh_session_fills_the_pane_from_the_top(rows: u16, scenario: &str) 
     // A fresh pane: the cursor on the first row, as the window's own pane
     // hands it over.
     run.send(b"\x1b[1;1R").expect("answer cursor position query");
-    run.wait_for("? for shortcuts", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
     let fresh = run.snapshot_output();
     let dump = std::env::var("ZO_E2E_DUMP").ok();
@@ -5237,7 +5309,7 @@ async fn a_fresh_session_fills_the_pane_from_the_top(rows: u16, scenario: &str) 
     // the band starts under the cursor.
     let card = visible
         .iter()
-        .position(|row| row.contains(">_ zo"))
+        .position(|row| row.trim_start().starts_with(&format!("{} zo ", style::glyphs().working)))
         .unwrap_or_else(|| panic!("{scenario}: no boot card on the fresh screen: {visible:#?}"));
     assert!(
         card <= 2,
@@ -5305,25 +5377,28 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
 
     // The control: the same command, run in the foreground.
     let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
     let service = ScriptedAnthropicService::bash(COMMAND, "### Done\n\n- foreground settled\n")
         .await
         .expect("start foreground bash script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the command\r").expect("send foreground prompt");
     run.wait_for_history_row("foreground settled", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
     let capture = run.finish();
     dump_capture(&capture, "background-bash-foreground-control");
     let foreground = settled_screen(&capture, 40).transcript();
-    let control = command_cell(&foreground, "Run sh -c")
+    let control = command_cell(&foreground, "Run(sh -c")
         .unwrap_or_else(|| panic!("no foreground Run row: {foreground:#?}"));
-    assert_eq!(control[1], "  └ x", "the control cell is not the one expected: {control:#?}");
+    let glyphs = style::glyphs();
+    assert_eq!(control[1], format!("{}x", glyphs.result_first), "{control:#?}");
 
     // The same command in the background: the start call answers at once,
     // the turn settles, and the task's completion re-enters as its own cell.
     let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
     let service = ScriptedAnthropicService::background_bash(
         COMMAND,
         "### Done\n\n- background settled\n",
@@ -5331,7 +5406,7 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
     .await
     .expect("start background bash script");
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the command in the background\r").expect("send background prompt");
     run.wait_for(BACKGROUND_WORD, TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5355,33 +5430,30 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
     // Each row wears its own call's outcome: the start succeeded,
     // the task exited 1. So the completion is the foreground row's verb and
     // command, the one dim word, and its own result at the edge.
-    let command = control[0]
-        .split_once("Run ")
-        .and_then(|(_, rest)| rest.split("  ").next())
-        .unwrap_or_else(|| panic!("the foreground row names its command: {:?}", control[0]));
+    let command = format!("{}({COMMAND})", strings::TOOL_RUN);
     // The control failed too, and says so: until the result formatter read
     // the exit the bash tool words, a failed foreground command was drawn as
     // one that passed, and this row was the start row's twin by accident.
     assert!(
-        control[0].starts_with(&format!("✗ Run {command}")) && control[0].trim_end().ends_with("exit 1"),
+        control[0].starts_with(&format!("{} {command}", glyphs.tool_failed)) && control[0].trim_end().ends_with("exit 1"),
         "the foreground cell says its command failed: {control:#?}"
     );
     assert!(
-        transcript[completion_at].starts_with(&format!("✗ Run {command} {BACKGROUND_WORD}")),
+        transcript[completion_at].starts_with(&format!("{} {}({COMMAND} {BACKGROUND_WORD})", glyphs.tool_failed, strings::TOOL_RUN)),
         "the row is the foreground row's command plus one dim word: {transcript:#?}"
     );
     assert!(
         transcript[completion_at].trim_end().ends_with("exit 1"),
         "the completion carries its own exit: {transcript:#?}"
     );
-    let completion = command_cell(&transcript[completion_at..], "Run sh -c")
+    let completion = command_cell(&transcript[completion_at..], "Run(sh -c")
         .unwrap_or_else(|| panic!("no completion cell: {transcript:#?}"));
     assert!(completion.iter().any(|row| row.trim() == "x"), "original command output remains: {completion:?}");
     assert_eq!(completion.iter().filter(|row| row.contains("background task") && row.contains("exited (code 1)")).count(), 1);
     // The start is a call of its own, and it went through.
     let started_at = transcript
         .iter()
-        .position(|row| row.starts_with(&format!("✓ Run {command}")))
+        .position(|row| row.starts_with(&format!("{} {command}", glyphs.tool_done)))
         .unwrap_or_else(|| panic!("the call that started the task has no cell: {transcript:#?}"));
     assert!(
         started_at < completion_at,
@@ -5472,7 +5544,7 @@ async fn e2e_a_context_trim_stands_on_the_status_row_and_never_in_the_transcript
         &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", WINDOW)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the payload command many times\r").expect("send prompt");
 
     // The trim is painted while the next request is held: on the status row.
@@ -5521,7 +5593,7 @@ async fn e2e_a_context_trim_stands_on_the_status_row_and_never_in_the_transcript
         );
     }
     assert!(
-        screen.transcript().iter().filter(|row| row.contains(" Run seq -f")).count() >= 1,
+        screen.transcript().iter().filter(|row| row.contains("Run(seq -f")).count() >= 1,
         "the commands themselves are still in the transcript: {:#?}",
         screen.transcript()
     );
@@ -5630,7 +5702,7 @@ async fn e2e_a_trim_that_cannot_pay_back_is_declined_for_its_price_and_never_dra
         &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", WINDOW)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the payload command many times\r").expect("send prompt");
     run.wait_for_history_row("the ladder ran", Duration::from_secs(60));
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5699,6 +5771,7 @@ fn frames(capture: &[u8]) -> Vec<&[u8]> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_writes_announced_beside_a_bash_are_edited_files_never_a_failed_patch() {
     let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
     let service = ScriptedAnthropicService::writes_then_bash(
         vec![
             ("alpha.txt".to_string(), "alpha one\nalpha two\n".to_string()),
@@ -5712,7 +5785,7 @@ async fn e2e_writes_announced_beside_a_bash_are_edited_files_never_a_failed_patc
     .expect("start writes/bash script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Write two files, then run a command\r").expect("send prompt");
     run.wait_for_history_row("both files written", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5732,9 +5805,10 @@ async fn e2e_writes_announced_beside_a_bash_are_edited_files_never_a_failed_patc
             .position(|row| row.starts_with(lead))
             .unwrap_or_else(|| panic!("no {lead:?} row: {transcript:#?}"))
     };
-    let alpha = row("✓ Create alpha.txt");
-    let beta = row("✓ Create beta.txt");
-    let ran = row("✓ Run printf");
+    let mark = style::glyphs().tool_done;
+    let alpha = row(&format!("{mark} Create(alpha.txt)"));
+    let beta = row(&format!("{mark} Create(beta.txt)"));
+    let ran = row(&format!("{mark} Run(printf"));
     assert!(
         alpha < beta && beta < ran,
         "the command stands before the writes it followed: {transcript:#?}"
@@ -5743,7 +5817,7 @@ async fn e2e_writes_announced_beside_a_bash_are_edited_files_never_a_failed_patc
     assert!(transcript[beta].trim_end().ends_with("+1 -0"), "{transcript:#?}");
     let beta_diff = &transcript[beta + 1..ran];
     assert!(
-        beta_diff.iter().any(|row| row.trim() == "1 + beta one")
+        beta_diff.iter().any(|row| row == &format!("{}1 + beta one", style::glyphs().result_first))
             && !beta_diff.iter().any(|row| row.contains("alpha")),
         "beta.txt hangs a diff other than its own: {transcript:#?}"
     );
@@ -5763,8 +5837,9 @@ async fn e2e_writes_announced_beside_a_bash_are_edited_files_never_a_failed_patc
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_tall_edit_cell_keeps_the_composer_on_the_floor() {
     const ROWS: u16 = 24;
-    const FIRST_ROW: &str = "✓ Create file1.txt";
+    let first_row = format!("{} Create(file1.txt)", style::glyphs().tool_done);
     let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
     let files: Vec<(String, String)> = (1..=5)
         .map(|file| {
             use std::fmt::Write as _;
@@ -5796,13 +5871,13 @@ async fn e2e_a_tall_edit_cell_keeps_the_composer_on_the_floor() {
         &[],
     )
     .expect("spawn zo in a short PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Write five files\r").expect("send prompt");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         settled_screen(bytes, ROWS)
             .visible()
             .iter()
-            .any(|row| row.starts_with(FIRST_ROW))
+            .any(|row| row.starts_with(&first_row))
     });
     wait_for_request_count(&service, 2).await;
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
@@ -5816,7 +5891,7 @@ async fn e2e_a_tall_edit_cell_keeps_the_composer_on_the_floor() {
         "tall-cell (live): the composer is off the pane: {visible:#?}"
     );
     assert!(
-        visible.iter().any(|row| row.starts_with(FIRST_ROW)),
+        visible.iter().any(|row| row.starts_with(&first_row)),
         "tall-cell (live): the cell's first row is not on screen: {visible:#?}"
     );
     let folded = visible
@@ -5872,7 +5947,7 @@ async fn e2e_a_draft_taller_than_the_pane_keeps_what_is_typed_at_its_end_on_scre
         &[],
     )
     .expect("spawn zo in a short PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let draft = (1..=60)
         .map(|number| format!("row {number:02} of the draft"))
         .collect::<Vec<_>>()
@@ -5895,21 +5970,12 @@ async fn e2e_a_fresh_session_at_twenty_four_rows_keeps_the_composer_on_the_floor
     a_fresh_session_fills_the_pane_from_the_top(24, "twenty-four-rows").await;
 }
 
-fn longest_blank_run_after_content(rows: &[bool]) -> usize {
-    let Some(first_content) = rows.iter().position(|occupied| *occupied) else {
-        return rows.len();
-    };
-    let mut longest = 0;
-    let mut current = 0;
-    for occupied in &rows[first_content..] {
-        if *occupied {
-            current = 0;
-        } else {
-            current += 1;
-            longest = longest.max(current);
-        }
-    }
-    longest
+/// Blank rows inside the transcript/composer and the empty tail below the footer.
+fn menu_gaps(rows: &[bool]) -> (usize, usize) {
+    let first = rows.iter().position(|used| *used).expect("a visible session");
+    let last = rows.iter().rposition(|used| *used).expect("a visible footer");
+    let inside = rows[first..=last].split(|used| *used).map(<[bool]>::len).max().unwrap_or(0);
+    (inside, rows.len() - last - 1)
 }
 
 /// SIGTERM — a pane closing, a supervisor giving up, a person's `kill` —
@@ -5934,7 +6000,7 @@ async fn e2e_sigterm_ends_the_session_and_hands_the_terminal_back() {
     )
     .expect("spawn zo in PTY");
     run.send(b"\x1b[35;1R").expect("answer cursor position query");
-    run.wait_for("? for shortcuts", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let signalled_at = run.output_len();
     let pid = nix::unistd::Pid::from_raw(i32::try_from(run.pid()).expect("pid fits"));
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("send SIGTERM");
@@ -6022,35 +6088,35 @@ async fn e2e_model_picker_keeps_the_selected_model_its_source_stopped_listing() 
         &layout.state,
         service.base_url(),
         &args,
-        &[("OPENAI_API_KEY", "openai-picker-test-key")],
+        &[("OPENAI_API_KEY", "openai-picker-test-key"), ENGLISH_MENU],
     )
     .expect("spawn zo in PTY");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let picker_at = run.output_len();
     run.send(b"/model\r").expect("open model picker");
-    run.wait_for_after("Select Model and Effort", picker_at, TEST_TIMEOUT);
+    run.wait_for_screen_after(MODEL_MENU_TITLE, 40, picker_at, TEST_TIMEOUT);
     run.wait_for_after("gpt-6-astra (current)", picker_at, TEST_TIMEOUT);
-    run.wait_for_after("공급자 목록에서 빠짐 · 09-0", picker_at, TEST_TIMEOUT);
-    run.wait_for_after("Press enter to confirm or esc to go back", picker_at, TEST_TIMEOUT);
+    run.wait_for_after("gpt-6-astra · 공급자 목록에서 빠짐 · 09-0", picker_at, TEST_TIMEOUT);
+    // The selection wears the menu's focus band; one row down, the unlisted
+    // row is drawn as every other unselected row is.
+    let moved_at = run.output_len();
+    run.send(b"\x1b[B").expect("move off the unlisted row");
+    run.wait_for_after("gpt-6-astra (current)", moved_at, TEST_TIMEOUT);
     run.send(b"\x1b").expect("close model picker");
-    run.wait_for_after("Ask zo to do anything", picker_at, TEST_TIMEOUT);
+    run.wait_for_after("Ask zo to do anything", moved_at, TEST_TIMEOUT);
     let capture = run.finish();
 
     // The picker paints one row per cursor move (`ESC[<row>;1H`) and closes
     // its styling with `ESC[0m`; that pair bounds the row's own bytes.
-    let screen = String::from_utf8_lossy(&capture[picker_at..]);
+    let screen = String::from_utf8_lossy(&capture[moved_at..]);
     let label_at = screen.find("gpt-6-astra (current)").expect("the unlisted row is offered");
     let row_start = screen[..label_at].rfind(";1H").map_or(0, |at| at + 3);
     let row_end = screen[label_at..].find("\x1b[0m").map_or(screen.len(), |at| label_at + at);
     let row = &screen[row_start..row_end];
     assert!(
-        row.contains("공급자 목록에서 빠짐"),
-        "the reason sits on the row itself: {row:?}"
-    );
-    assert!(
         row.contains("\x1b[2m") && !row.contains("\x1b[1m"),
-        "the selected unlisted row is dim, not bold: {row:?}"
+        "the unlisted row is dim, not bold: {row:?}"
     );
     assert_eq!(service.request_bodies().await.len(), 0);
 }
@@ -6058,6 +6124,7 @@ async fn e2e_model_picker_keeps_the_selected_model_its_source_stopped_listing() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_model_picker_does_not_leave_a_vertical_void_after_it_closes() {
     let layout = Layout::new();
+    layout.set_preference("startScreen", serde_json::json!("line"));
     let service = ScriptedAnthropicService::text("unused\n")
         .await
         .expect("start picker provider");
@@ -6074,6 +6141,7 @@ async fn e2e_model_picker_does_not_leave_a_vertical_void_after_it_closes() {
             ("GOOGLE_API_KEY", "google-picker-test-key"),
             ("XAI_API_KEY", "xai-picker-test-key"),
             ("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            ENGLISH_MENU,
         ],
     )
     .expect("spawn zo in PTY");
@@ -6082,21 +6150,32 @@ async fn e2e_model_picker_does_not_leave_a_vertical_void_after_it_closes() {
     // of exercising the harness's two-second no-terminal fallback at row zero.
     run.send(b"\x1b[35;1R").expect("answer cursor position query");
 
-    run.wait_for("? for shortcuts", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
+    let painted = Instant::now();
+    wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
     let before = run.snapshot_output();
-    let before_blank = longest_blank_run_after_content(&visible_row_occupancy(&before, 40));
+    let (before_gap, before_tail) = menu_gaps(&visible_row_occupancy(&before, 40));
 
     let picker_at = run.output_len();
     run.send(b"/model\r").expect("open model picker");
-    run.wait_for_after("Press enter to confirm or esc to go back", picker_at, TEST_TIMEOUT);
+    run.wait_for_after(MODEL_MENU_FOOTER_END, picker_at, TEST_TIMEOUT);
+    std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
     let close_at = run.output_len();
     run.send(b"\x1b").expect("close model picker");
-    run.wait_for_after("? for shortcuts", close_at, TEST_TIMEOUT);
+    run.wait_for_after(READY, close_at, TEST_TIMEOUT);
+    run.wait_for_after("Full Access", close_at, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
     let after = run.snapshot_output();
     let after_rows = visible_row_occupancy(&after, 40);
-    let after_blank = longest_blank_run_after_content(&after_rows);
+    let (after_gap, after_tail) = menu_gaps(&after_rows);
     let _ = run.finish();
-    eprintln!("model picker blank-run rows: before={before_blank}, after={after_blank}");
+    // The slash suggestions and model menu can scroll rows the history ring cannot
+    // restore. Painter::settle_on_the_floor leaves that room *below* the footer.
+    // The /model history cell fills as many of those rows as it commits.
+    let scrolled = settled_screen(&after, 40).transcript().len() - settled_screen(&before, 40).transcript().len();
+    let committed = history_rows_raw(&after[before.len()..]).len();
+    assert_eq!(after_tail + committed, before_tail + scrolled, "the popup's scroll is fully accounted for");
+
     // The raw bytes, for replaying through a terminal emulator when the
     // occupancy alone does not say what went where.
     if let Ok(path) = std::env::var("ZO_E2E_DUMP") {
@@ -6104,9 +6183,8 @@ async fn e2e_model_picker_does_not_leave_a_vertical_void_after_it_closes() {
     }
 
     assert!(
-        before_blank <= MAX_INLINE_BLANK_ROWS && after_blank <= MAX_INLINE_BLANK_ROWS,
-        "the 40-row PTY grew a vertical void: before={before_blank}, after={after_blank}, \
-         occupied-after={after_rows:?}"
+        before_gap <= MAX_INLINE_BLANK_ROWS && after_gap <= MAX_INLINE_BLANK_ROWS,
+        "the transcript has an internal gap: before={before_gap}, after={after_gap}, occupied-after={after_rows:?}"
     );
 }
 
@@ -6119,7 +6197,7 @@ async fn e2e_continue_replays_two_completed_turns_from_the_same_session() {
     let args = interactive_args();
 
     let mut first = pty(&layout, &service.base_url(), &args);
-    first.wait_for("directory:", TEST_TIMEOUT);
+    first.wait_for(READY, TEST_TIMEOUT);
     let first_turn_start = first.output_len();
     first
         .send(b"PARITY_SCENARIO:streaming_text first deterministic turn\r")
@@ -6184,7 +6262,7 @@ async fn e2e_resume_after_a_tool_turn_died_mid_flight_sends_a_valid_request() {
     let args = interactive_args();
 
     let mut doomed = pty(&layout, service.base_url(), &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     doomed
         .send(b"Run the long command and tell me when it lands\r")
         .expect("send the doomed tool prompt");
@@ -6255,7 +6333,7 @@ async fn e2e_resume_after_the_answer_died_mid_stream_sends_a_valid_request() {
     let args = interactive_args();
 
     let mut doomed = pty(&layout, service.base_url(), &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     doomed
         .send(b"Answer at length so the restart can catch you talking\r")
         .expect("send the doomed text prompt");
@@ -6315,7 +6393,7 @@ async fn e2e_continue_after_a_tool_turn_died_mid_flight_sends_a_valid_request() 
     let args = interactive_args();
 
     let mut doomed = pty(&layout, service.base_url(), &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     doomed
         .send(b"Run the long command and tell me when it lands\r")
         .expect("send the doomed tool prompt");
@@ -6433,7 +6511,7 @@ async fn e2e_compaction_after_a_tool_turn_died_sends_a_valid_summary_request() {
 fn r26_kill_a_session_mid_tool(layout: &Layout, base_url: &str) -> String {
     let args = interactive_args();
     let mut doomed = pty(layout, base_url, &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     // `measured_turn` waits for the turn AND for the screen to go quiet: a
     // prompt sent before that lands as a steer inside the running turn instead
     // of starting a new one, and the scenario needs a turn of its own to kill.
@@ -7467,7 +7545,7 @@ async fn r23_turn_cpu() {
         .expect("start r23 provider");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     // One warm-up turn first: allocator arenas, the lazily built caches, and
     // the first provider connection all land on turn 1, and folding them into
@@ -7604,7 +7682,7 @@ async fn r23_long_session() {
         &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window_text.as_str())],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let turn_timeout = Duration::from_secs(60);
     let mut samples = Vec::new();
@@ -7849,7 +7927,7 @@ async fn r23_concurrent_children() {
         .expect("start r23 provider");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let idle_rss = run.rss_kib().expect("alive");
     let idle_threads = run.thread_count().unwrap_or_default();
@@ -7971,7 +8049,7 @@ async fn e2e_a_tool_that_takes_the_terminal_does_not_take_the_pane_input() {
     )
     .expect("spawn zo on its own terminal");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the thief once, then say it is gone\r")
         .expect("send tool prompt");
     run.wait_for("the thief is gone", TEST_TIMEOUT);
@@ -8017,7 +8095,7 @@ async fn e2e_a_terminal_taken_while_zo_idles_is_taken_back_within_the_idle_bound
     )
     .expect("spawn zo on its own terminal");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Start the thief in the background, then say it is gone\r")
         .expect("send tool prompt");
     run.wait_for("the thief is gone", TEST_TIMEOUT);
@@ -8058,7 +8136,7 @@ async fn e2e_a_pane_closed_under_zo_ends_without_a_panic() {
     )
     .expect("spawn zo on its own terminal");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"answer once\r").expect("send prompt");
     run.wait_for("the summary is owed", TEST_TIMEOUT);
     // A written transcript is what puts a summary on the way out; a session
@@ -8094,7 +8172,7 @@ async fn e2e_a_pane_closed_mid_turn_ends_zo_without_a_hang_up_signal() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the held command and tell me when it lands\r")
         .expect("send the tool prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
@@ -8164,7 +8242,7 @@ async fn e2e_marks_counted_reads_keep_their_row_through_turn_end() {
         &layout.state,
         service.base_url(),
         &args,
-        &[(zo_ide::tui::style::STYLE_ENV, "marks")],
+        &[],
     )
     .expect("spawn zo in PTY");
     let screen_of = |bytes: &[u8]| {
@@ -8237,7 +8315,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
         &layout.state,
         service.base_url(),
         &args,
-        &[(zo_ide::tui::style::STYLE_ENV, "marks")],
+        &[],
     )
     .expect("spawn zo in PTY");
     let screen_of = |bytes: &[u8]| {
@@ -8328,7 +8406,7 @@ async fn e2e_marks_a_turn_that_only_answers_ends_on_its_done_row_and_korean_emph
         &layout.state,
         service.base_url(),
         &args,
-        &[(zo_ide::tui::style::STYLE_ENV, "marks")],
+        &[],
     )
     .expect("spawn zo in PTY");
     let screen_of = |bytes: &[u8]| {
@@ -8363,6 +8441,32 @@ async fn e2e_marks_a_turn_that_only_answers_ends_on_its_done_row_and_korean_emph
     let _ = run.finish();
 }
 
+/// A retired setting must not discard other settings in the same file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_legacy_codex_settings_open_the_marks_header() {
+    let layout = Layout::new();
+    layout.set_preference("tuiStyle", serde_json::json!("codex"));
+    layout.set_preference("turnHintsInDivider", serde_json::json!(true));
+    layout.set_preference("startScreen", serde_json::json!("line"));
+    let head = format!("{}zo {PACKAGE_VERSION}", style::glyphs().thinking);
+    assert_legacy_marks_turn(&layout, &[], &head).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_legacy_codex_environment_opens_the_marks_start_page() {
+    assert_legacy_marks_turn(&Layout::new(), &[("ZO_TUI_STYLE", "codex")], strings::START_HEADING).await;
+}
+
+async fn assert_legacy_marks_turn(layout: &Layout, env: &[(&str, &str)], opening: &str) {
+    let service = ScriptedAnthropicService::text("the one look").await.expect("start text script");
+    let mut run = pty_with_env(layout, service.base_url(), &interactive_args(), env);
+    run.wait_for_screen(opening, 40, TEST_TIMEOUT);
+    run.send(b"say it\r").expect("send the prompt");
+    run.wait_for_screen(&format!("{}the one look", style::glyphs().answer), 40, TEST_TIMEOUT);
+    let _ = run.finish();
+    assert_eq!(service.request_bodies().await.len(), 1);
+}
+
 /// The same pane closed while zo idles. An idle zo's loop wakes for nothing
 /// but its tend, `IDLE_TEND` (thirty seconds) after the last, so the terminal
 /// stream has to look on its own: zo ends inside the same bound as mid-turn.
@@ -8386,7 +8490,7 @@ async fn e2e_a_pane_closed_while_zo_idles_ends_zo_without_a_hang_up_signal() {
         &[("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
     let session = info["id"].as_str().expect("the channel names its session").to_string();
@@ -8437,7 +8541,7 @@ async fn e2e_a_usage_frame_names_the_window_the_session_status_names() {
         &[("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
     let session = info["id"].as_str().expect("the channel names its session").to_string();
@@ -8538,7 +8642,7 @@ async fn e2e_capabilities_report_real_build_and_keep_launch_immutable_across_ses
     let layout = Layout::new();
     let seed_service = ScriptedAnthropicService::text("saved capability fixture").await.unwrap();
     let mut seed = pty(&layout, seed_service.base_url(), &interactive_args());
-    seed.wait_for("directory:", TEST_TIMEOUT);
+    seed.wait_for(READY, TEST_TIMEOUT);
     seed.send(b"save the capability resume fixture\r").unwrap();
     seed.wait_for("saved capability fixture", TEST_TIMEOUT);
     let transcript = wait_for_transcript(&layout, "saved capability fixture", TEST_TIMEOUT);
@@ -8549,8 +8653,8 @@ async fn e2e_capabilities_report_real_build_and_keep_launch_immutable_across_ses
     let address_text = address.to_string_lossy().into_owned();
     let mut run = PtyRun::spawn_with_env(&layout.cwd,&layout.home,&layout.sessions,&layout.state,
         service.base_url(), &["--model","claude-fable-5-1","--effort","high","--permission-mode","danger-full-access"],
-        &[("ZO_EVENTS_ADDR_FILE",&address_text),("ZO_SERVE_TOKEN","capability-canary-token")]).unwrap();
-    run.wait_for("directory:", TEST_TIMEOUT);
+        &[("ZO_EVENTS_ADDR_FILE",&address_text),("ZO_SERVE_TOKEN","capability-canary-token"),ENGLISH_MENU]).unwrap();
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address,"capability-canary-token").await;
     let initial = client.call("session.capabilities",serde_json::json!({})).await.unwrap();
     assert_eq!(initial["process"]["pid"],run.pid());
@@ -8579,10 +8683,9 @@ async fn e2e_capabilities_report_real_build_and_keep_launch_immutable_across_ses
     let hydrated = client.subscribe(endpoint,true).await.unwrap();
     assert_eq!(hydrated["history"].as_array().unwrap().last().unwrap()["revision"],initial["revision"]);
     run.send(b"/model\r").unwrap();
-    run.wait_for("Select Model and Effort",TEST_TIMEOUT);
-    run.send(b"\r").unwrap();
-    run.wait_for("Select Reasoning Effort",TEST_TIMEOUT);
-    run.send(b"\x1b[A\r").unwrap();
+    run.wait_for_screen(MODEL_MENU_TITLE,40,TEST_TIMEOUT);
+    // One rung down from `high` on the current model, and apply.
+    run.send(b"\x1b[D\r").unwrap();
     let deadline = Instant::now()+TEST_TIMEOUT;
     let changed = loop {
         let value = client.call("session.capabilities",serde_json::json!({})).await.unwrap();
@@ -8743,7 +8846,7 @@ async fn e2e_launch_contract_accepts_an_exact_selection_and_reports_it_before_th
         service.base_url(),
         &["--launch-contract", "1", "--model", &model, "--effort", &accepted, "--permission-mode", "danger-full-access"],
         &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", "accepted-canary-token")]).unwrap();
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, "accepted-canary-token").await;
     let cap = client.call("session.capabilities", serde_json::json!({})).await.unwrap();
     assert_eq!(cap["launch"]["policy"], "exact", "{cap}");
@@ -9667,7 +9770,7 @@ async fn e2e_a_fork_answers_from_the_parents_context_while_a_plain_agent_reads_a
     .expect("start fork script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Read fixture.txt, then delegate the marker question twice\r")
         .expect("send fork prompt");
     run.wait_for("both children answered", Duration::from_secs(45));
@@ -9838,7 +9941,7 @@ async fn e2e_cron_aimed_at_the_next_minute_fires_within_five_seconds() {
     let layout = Layout::new();
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"register the cron\r").expect("send prompt");
     // A schedule zo asks for is a person's to approve, in full access too
     // (`runtime::schedule_guard`): the card stands with no row chosen, and the
@@ -9964,7 +10067,7 @@ async fn e2e_schedule_wakeup_fires_once_inside_ninety_seconds() {
         &args,
         &[("ZO_AUTONOMY_MIN_MODEL_WAKEUP_SECS", "1")],
     );
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let asked = Instant::now();
     run.send(b"check back on the build later\r").expect("send prompt");
     run.wait_for("wakeup scheduled", TEST_TIMEOUT);
@@ -10029,7 +10132,7 @@ async fn e2e_stopped_wakeup_never_fires() {
         &args,
         &[("ZO_AUTONOMY_MIN_MODEL_WAKEUP_SECS", "1")],
     );
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"schedule then cancel\r").expect("send prompt");
     run.wait_for("wakeup cancelled", TEST_TIMEOUT);
 
@@ -10125,7 +10228,7 @@ async fn e2e_push_notification_is_skipped_while_the_person_is_at_the_keyboard() 
     let layout = Layout::new();
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"tell me when the build is done\r").expect("send prompt");
     run.wait_for("push handled", TEST_TIMEOUT);
     let capture = run.finish();
@@ -10158,7 +10261,7 @@ async fn e2e_push_notification_rings_the_bare_terminal_when_nobody_is_at_the_key
         &args,
         &[("ZO_PUSH_ATTENDED_WINDOW_MS", "0")],
     );
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"tell me when the build is done\r").expect("send prompt");
     run.wait_for("push handled", TEST_TIMEOUT);
     let capture = run.finish();
@@ -10206,7 +10309,7 @@ async fn e2e_reserved_implementation_refusal_is_followed_by_inline_work() {
         ("bash", serde_json::json!({"command":"python3 - <<'PY'\nfrom pathlib import Path\nassert Path('inline-result.txt').read_text().strip()\nPY"})),
     ], "implementation-finished-marker").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     // Authorizes delegation, but never names or authorizes a model exception.
     run.send(b"Use one specialist to implement the copy.\r").unwrap();
     run.wait_for_history_row("implementation-finished-marker", TEST_TIMEOUT);
@@ -10231,7 +10334,7 @@ async fn e2e_background_exit_reaches_next_boundary_and_persisted_task_output() {
         ("bash", serde_json::json!({"command":"sleep 1; printf boundary-ready"})),
     ], "background-boundary-finished-marker").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the server in background and check it.\r").unwrap();
     run.wait_for_history_row("background-boundary-finished-marker", TEST_TIMEOUT);
     let capture = run.finish();
@@ -10307,7 +10410,7 @@ async fn terminal_background_group_ends_when_zo_exits(
     } else {
         pty(&layout, service.base_url(), &args)
     };
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Start a background server.\r").unwrap();
     run.wait_for_history_row("terminal-background-started", TEST_TIMEOUT);
     let (mut socket, _) = tokio::time::timeout(TEST_TIMEOUT, listener.accept())
@@ -10761,7 +10864,7 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
     let squashed = |text: &str| strip_ansi(text).split_whitespace().collect::<String>();
 
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.wait_for("zo narrowed", TEST_TIMEOUT);
     let first = squashed(&history_text(&run.finish()));
     let folder = fs::read_dir(layout.state.join("projects"))
@@ -10782,7 +10885,7 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
     assert!(!folder.join("notice.json").exists(), "the notice is taken once said");
 
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let second = squashed(&history_text(&run.finish()));
     assert!(!second.contains("zonarrowed"), "the second start says nothing:\n{second}");
 }
@@ -10914,7 +11017,7 @@ async fn e2e_a_turn_files_one_plan_shadow_row_beside_what_it_ran() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Give me the deterministic heading and two bullets\r")
         .expect("send direct prompt");
     run.wait_for_history_row("second item", TEST_TIMEOUT);
@@ -11103,7 +11206,7 @@ async fn e2e_at_popup_lists_files_and_tab_inserts_the_selected_path() {
     )
     .expect("spawn zo on a controlling pty");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"look at @comp").expect("type a mention");
     // Both files match `comp` at the same place and score alike; codex
     // `filter.rs::sort_rows` then orders by name, so `compose_tests.rs` is
@@ -11119,7 +11222,7 @@ async fn e2e_at_popup_lists_files_and_tab_inserts_the_selected_path() {
         screen
             .visible()
             .iter()
-            .any(|row| row.starts_with("  composer.rs       src/"))
+            .any(|row| row.trim_start().starts_with("composer.rs       src/"))
     });
     run.send(b"\x1b[B").expect("move the selection down");
     let popup_seen = run.wait_for_screen("> composer.rs       src/", 40, TEST_TIMEOUT);
@@ -11186,9 +11289,9 @@ async fn e2e_at_popup_offers_vault_pages_and_the_submitted_mention_carries_the_p
     )
     .expect("spawn zo with a vault");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"@alpha-n").expect("type a page mention");
-    let row_seen = run.wait_for("> alpha-notes.md  wiki/", TEST_TIMEOUT);
+    run.wait_for("> alpha-notes.md  wiki/", TEST_TIMEOUT);
     // The popup is drawn over the rows above the composer and given back
     // when it closes, so the tag is read while the popup stands.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
@@ -11197,10 +11300,10 @@ async fn e2e_at_popup_offers_vault_pages_and_the_submitted_mention_carries_the_p
         screen
             .visible()
             .iter()
-            .any(|row| row.starts_with("> alpha-notes.md  wiki/") && row.ends_with("Vault"))
+            .any(|row| row.trim_start().starts_with("> alpha-notes.md  wiki/") && row.ends_with("Vault"))
     });
     run.send(b"\t").expect("accept the page");
-    run.wait_for_after("@wiki/alpha-notes.md", row_seen, TEST_TIMEOUT);
+    run.wait_for_screen("@wiki/alpha-notes.md", 40, TEST_TIMEOUT);
     run.send(b"\r").expect("submit");
     run.wait_for_history_row("the page arrived", TEST_TIMEOUT);
     let _ = run.finish();
@@ -11228,7 +11331,7 @@ async fn e2e_a_file_the_turn_read_stands_first_in_the_at_popup() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for_history_row("fixture read", TEST_TIMEOUT);
@@ -11252,8 +11355,7 @@ async fn e2e_a_file_the_turn_read_stands_first_in_the_at_popup() {
     assert_eq!(service.request_bodies().await.len(), 2, "the tool turn only");
 }
 
-/// Codex 0.157.1's footer keys in a real pane (t-10232): row two reads
-/// `← for agents · ? for shortcuts`; `?` on the empty prompt opens the card
+/// With the model row below the empty composer, `?` opens the shortcuts card
 /// above the composer and the row says `? / esc close`; esc closes it and
 /// nothing reaches the model; F2 opens the warnings page and esc closes it;
 /// ← opens the agents overview.
@@ -11265,6 +11367,7 @@ const LATE_OSC_WINDOW: Duration = Duration::from_secs(3);
 
 async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     let layout = Layout::new();
+    layout.set_preference("startScreen", serde_json::json!("line"));
     let service = ScriptedAnthropicService::text("unused\n")
         .await
         .expect("start provider");
@@ -11282,7 +11385,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     )
     .expect("spawn zo in PTY");
     run.send(b"\x1b[1;1R").expect("answer cursor position query");
-    run.wait_for("? for shortcuts", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     // The guard is armed before the first paint, so it lapses at most this
     // long after the first footer was seen.
     let painted = std::time::Instant::now();
@@ -11299,8 +11402,9 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
 
     let idle = screen(&run, "idle");
     let last = idle.len() - 1;
-    assert_eq!(idle[last].trim_end(), "  ← for agents · ? for shortcuts", "{idle:#?}");
-    assert!(idle[last - 1].starts_with("  "), "row one above it: {idle:#?}");
+    let mode = format!("{} Full Access", style::glyphs().permission_mark);
+    assert!(idle[last].trim_start().starts_with(&mode), "{idle:#?}");
+    assert!(idle[last - 1].trim_start().starts_with('╰'), "the footer is directly under the field: {idle:#?}");
 
     let at = run.output_len();
     run.send(b"?").expect("open the card");
@@ -11316,7 +11420,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
     let at = run.output_len();
     run.send(b"\x1b").expect("close the card");
-    run.wait_for_after("? for shortcuts", at, TEST_TIMEOUT);
+    run.wait_for_after("Full Access", at, TEST_TIMEOUT);
 
     // `?` then Enter: the card opens and closes, and no "?" is sent.
     let at = run.output_len();
@@ -11324,7 +11428,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     run.wait_for_after("? / esc close", at, TEST_TIMEOUT);
     let at = run.output_len();
     run.send(b"\r").expect("enter closes the card");
-    run.wait_for_after("? for shortcuts", at, TEST_TIMEOUT);
+    run.wait_for_after("Full Access", at, TEST_TIMEOUT);
 
     let at = run.output_len();
     run.send(b"\x1bOQ").expect("press F2");
@@ -11335,7 +11439,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     assert!(page.iter().any(|row| row.contains("esc back")), "{page:#?}");
     let at = run.output_len();
     run.send(b"\x1b").expect("close the warnings page");
-    run.wait_for_after("? for shortcuts", at, TEST_TIMEOUT);
+    run.wait_for_after("Full Access", at, TEST_TIMEOUT);
 
     let at = run.output_len();
     run.send(b"\x1b[D").expect("press left on the empty prompt");
@@ -11344,7 +11448,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     let _ = screen(&run, "agents");
     let at = run.output_len();
     run.send(b"\x1b").expect("close the agents overview");
-    run.wait_for_after("? for shortcuts", at, TEST_TIMEOUT);
+    run.wait_for_after("Full Access", at, TEST_TIMEOUT);
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty(), "no key reached the model");
 }
@@ -11543,7 +11647,7 @@ async fn e2e_a_rule_naming_no_zo_tool_is_warned_at_start_in_the_tui() {
         .await
         .expect("start mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.wait_for("'Edti(x)'", TEST_TIMEOUT);
     let capture = run.finish();
     let rows = history_text(&capture);
@@ -11639,7 +11743,7 @@ async fn e2e_a_full_access_tui_refuses_a_kill_question_without_putting_it() {
         &[("ZEROCODE_WINDOW_PID", window.as_str())],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Stop the stray sleep.\r").expect("send the prompt");
     run.wait_for_history_row("kill-refused-unasked", TEST_TIMEOUT);
     let capture = run.finish();
@@ -11756,7 +11860,6 @@ async fn e2e_theme_draws_the_conversation_again_in_the_theme_chosen() {
         service.base_url(),
         &args,
         &[
-            (zo_ide::tui::style::STYLE_ENV, "marks"),
             ("COLORTERM", "truecolor"),
         ],
     )
@@ -11817,7 +11920,6 @@ async fn e2e_theme_command_draws_dracula_and_saves_to_settings() {
         service.base_url(),
         &args,
         &[
-            (zo_ide::tui::style::STYLE_ENV, "marks"),
             ("COLORTERM", "truecolor"),
         ],
     )
@@ -11897,7 +11999,6 @@ async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_b
         service.base_url(),
         &args,
         &[
-            (zo_ide::tui::style::STYLE_ENV, "marks"),
             ("COLORTERM", "truecolor"),
             (zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV, "light"),
         ],
@@ -11942,7 +12043,7 @@ async fn configured_helper_is_the_model_on_the_child_request() {
     fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
     let service = ScriptedAnthropicService::spawn_agent("delegation completed").await.unwrap();
     let mut live = pty_with_env(&layout, service.base_url(), &interactive_args(), &[("ZO_SUBAGENT_MODE","inline")]);
-    live.wait_for("directory:", TEST_TIMEOUT);
+    live.wait_for(READY, TEST_TIMEOUT);
     assert!(service.request_bodies().await.is_empty());
     live.send(b"Delegate the survey\r").unwrap();
     live.wait_for("delegation completed", TEST_TIMEOUT);
@@ -11977,13 +12078,13 @@ async fn configured_helper_is_the_model_on_the_child_request() {
 async fn marks_helper_choice_is_resumable_without_overwriting_defaults() {
     let layout = Layout::new();
     let service = ScriptedAnthropicService::text("unused").await.expect("provider");
-    let env = [("ZO_TUI_STYLE", "marks"), ("LC_ALL", "en_US.UTF-8")];
+    let env = [ENGLISH_MENU];
     let mut live = pty_with_env(&layout, service.base_url(), &interactive_args(), &env);
     live.wait_for("Ask zo to do anything", TEST_TIMEOUT);
     let settings = layout.home.join("settings.json");
     let defaults = fs::read(&settings).expect("initial defaults");
     live.send(b"/model\r").expect("picker");
-    live.wait_for_screen("Lead  ·  Save:", 40, TEST_TIMEOUT);
+    live.wait_for_screen(MODEL_MENU_TITLE, 40, TEST_TIMEOUT);
     live.send(b"\t").expect("helper role");
     live.wait_for_screen("Automatic delegation", 40, TEST_TIMEOUT);
     live.send(b"\x1b[B\x1b[C\x13").expect("helper, effort, current chat");
@@ -12027,7 +12128,7 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     let path = layout.home.join("settings.json");
     fs::write(&path, br#"{"model":"opus","reasoningEffort":"high","smart":{"autoClassifier":"off"}}"#).unwrap();
     let service = ScriptedAnthropicService::text("unused").await.unwrap();
-    let env = [("ZO_TUI_STYLE", "marks"), ("LC_ALL", "en_US.UTF-8")];
+    let env = [ENGLISH_MENU];
     let mut run = pty_with_env(&layout, service.base_url(), &interactive_args(), &env);
     run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
     run.send(b"/model\r").unwrap();
@@ -12038,6 +12139,13 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     let sonnet = api::resolve_catalog_alias("sonnet");
     run.wait_for_screen(&format!("Lead        {sonnet} high"), 40, TEST_TIMEOUT);
 
+    run.wait_for_screen("/harness all", 40, TEST_TIMEOUT);
+    run.send(b"\x1b").expect("close the setup panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
+    run.send(b"/harness all\r").unwrap();
+    run.wait_for_screen("Catalog     prompt", 40, TEST_TIMEOUT);
+    run.send(b"\x1b").expect("close the detailed panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
     let picker_at = run.output_len();
     run.send(b"/model\r").unwrap();
     run.wait_for_after("type to search", picker_at, TEST_TIMEOUT);
@@ -12049,10 +12157,13 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(persisted["model"], "opus");
     assert_eq!(persisted["helperModel"]["model"], haiku);
-    let at = run.output_len();
-    run.send(b"/new\r/harness\r").unwrap();
+    run.send(b"\x1b").expect("close the setup panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
+    run.send(b"/new\r").unwrap();
+    run.wait_for_screen("What should we do?", 40, TEST_TIMEOUT);
+    run.send(b"/harness\r").unwrap();
     let opus = api::resolve_catalog_alias("opus");
-    run.wait_for_after(&format!("Lead        {opus} high"), at, TEST_TIMEOUT);
+    run.wait_for_screen(&format!("Lead        {opus} high"), 40, TEST_TIMEOUT);
     run.wait_for_screen(&format!("{haiku} auto (when delegated)"), 40, TEST_TIMEOUT);
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty());

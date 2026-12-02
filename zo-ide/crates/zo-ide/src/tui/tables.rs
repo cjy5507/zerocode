@@ -262,15 +262,6 @@ pub(crate) fn header_style_with_level(
     terminal_palette: Option<palette::TerminalPalette>,
     color_level: palette::ColorLevel,
 ) -> Style {
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return super::highlight::foreground_style_for_scopes(&[
-            "entity.name.type",
-            "support.type",
-            "variable",
-        ])
-        .unwrap_or_else(|| Style::new().fg(palette::TABLE_HEADER))
-        .bold();
-    }
     let style = Style::new().bold();
     let named_theme_active =
         !super::theme::is_terminal() && color_level != palette::ColorLevel::Ansi16;
@@ -297,15 +288,7 @@ pub(crate) fn separator_style_for_palette(
     if terminal_palette.color_level() == palette::ColorLevel::Ansi16 {
         return Style::new().dim();
     }
-    let (red, green, blue) = if super::style::current().style == super::style::TuiStyle::Marks {
-        terminal_palette.muted_foreground_for_contrast(palette::MIN_MUTED_CONTRAST)
-    } else {
-        palette::blend_rgb(
-            terminal_palette.foreground(),
-            terminal_palette.background(),
-            0.20,
-        )
-    };
+    let (red, green, blue) = terminal_palette.muted_foreground_for_contrast(palette::MIN_MUTED_CONTRAST);
     Style::new().fg(super::ansi::Color::Rgb(red, green, blue))
 }
 
@@ -973,7 +956,7 @@ mod palette_tests {
     use crate::tui::palette::{ColorLevel, TerminalPalette};
 
     #[test]
-    fn separator_blends_twenty_percent_foreground_when_colour_is_available() {
+    fn separator_uses_the_muted_foreground_on_a_measured_palette() {
         let palette = TerminalPalette::new(
             (240, 240, 240),
             (20, 20, 20),
@@ -981,7 +964,7 @@ mod palette_tests {
         );
         assert_eq!(
             separator_style_for_palette(Some(palette)),
-            Style::new().fg(Color::Rgb(64, 64, 64))
+            Style::new().fg(Color::Rgb(108, 108, 108))
         );
     }
 

@@ -20,7 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use e2e::harness::{find_bytes, history_rows_raw, PtyRun, Screen, SYNC_END};
+use e2e::harness::{find_bytes, footer_last_row, history_rows_raw, PtyRun, Screen, READY, SYNC_END};
 use e2e::scripted::ScriptedAnthropicService;
 use tempfile::TempDir;
 
@@ -80,6 +80,15 @@ impl Layout {
             state,
         }
     }
+    fn with_uncapped_prose() -> Self {
+        let layout = Self::new();
+        let path = layout.home.join("settings.json");
+        let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["maxProseWidth"] = serde_json::json!(0);
+        fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        layout
+    }
+
 }
 
 fn strip_ansi(bytes: &[u8]) -> String {
@@ -134,7 +143,7 @@ async fn korean_table_body_and_following_sections_reach_the_screen() {
     )
     .expect("spawn zo in PTY");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r")
         .expect("send prompt");
@@ -187,7 +196,7 @@ async fn korean_table_after_a_tool_turn_in_an_ide_pane_uses_bare_tui_bytes() {
     )
     .expect("spawn zo in PTY");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r")
         .expect("send prompt");
@@ -247,7 +256,7 @@ async fn korean_table_streamed_in_eighty_pieces() {
         &["--permission-mode", "danger-full-access"],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("send prompt");
     let last_line_seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -277,7 +286,7 @@ async fn korean_table_streamed_in_eighty_pieces() {
 /// ONE row at 176, and the viewport must be painted at the bottom of 44 rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pane_resized_under_a_running_zo_is_laid_out_for_the_new_size() {
-    let layout = Layout::new();
+    let layout = Layout::with_uncapped_prose();
     let service = ScriptedAnthropicService::text(KOREAN_TABLE_ANSWER)
         .await
         .expect("start script");
@@ -293,7 +302,7 @@ async fn a_pane_resized_under_a_running_zo_is_laid_out_for_the_new_size() {
         &[("ZEROCODE_PANE_KEY", "e2e-pane")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("send prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -337,7 +346,7 @@ async fn a_pane_resized_under_a_running_zo_is_laid_out_for_the_new_size() {
 /// must move to the new floor without dropping the stream tail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_streaming_pane_reflows_when_it_grows() {
-    let layout = Layout::new();
+    let layout = Layout::with_uncapped_prose();
     let service = ScriptedAnthropicService::dribbled_text(
         KOREAN_TABLE_ANSWER,
         80,
@@ -357,7 +366,7 @@ async fn a_streaming_pane_reflows_when_it_grows() {
         &[("ZEROCODE_PANE_KEY", "e2e-pane")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let prompt_at = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r")
         .expect("send prompt");
@@ -411,14 +420,7 @@ async fn a_streaming_pane_reflows_when_it_grows() {
     // the head's first are the band the next turn fills (the head sits on the
     // floor like Claude Code, not inline after the transcript like codex:
     // user decision 2026-09-06), so they are not counted.
-    // A turn still running adds a quiet row of transcript keys under the
-    // hints (t-95970 C1); that row is then the footer's last.
-    let footer = visible
-        .iter()
-        .rposition(|row| {
-            row.contains("? for shortcuts") || row.contains("ctrl + t transcript · [ / ] previous / next turn")
-        })
-        .expect("the footer is on screen");
+    let footer = footer_last_row(&visible).expect("the footer is on screen");
     assert_eq!(footer, visible.len() - 1, "the footer is not on the last row: {visible:#?}");
     let head_top = visible
         .iter()
@@ -506,7 +508,7 @@ async fn a_pane_grown_without_sigwinch_is_noticed_by_the_size_poll() {
         .await
         .expect("start script");
     let mut run = spawn_pane(&layout, service.base_url(), 24, 133);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -607,7 +609,7 @@ async fn a_pane_grown_without_sigwinch_is_put_right_by_the_next_key_and_not_by_a
         .await
         .expect("start script");
     let mut run = spawn_pane_without_signal(&layout, service.base_url(), 24, 133);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -656,7 +658,7 @@ async fn a_pane_grown_without_sigwinch_and_without_a_key_is_put_right_within_the
         .await
         .expect("start script");
     let mut run = spawn_pane_without_signal(&layout, service.base_url(), 24, 133);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -731,12 +733,12 @@ fn assert_second_turn_at_the_floor(second: &[u8]) {
 /// answer reaches the screen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pane_shrunk_with_sigwinch_loses_no_rows() {
-    let layout = Layout::new();
+    let layout = Layout::with_uncapped_prose();
     let service = ScriptedAnthropicService::text(KOREAN_TABLE_ANSWER)
         .await
         .expect("start script");
     let mut run = spawn_pane(&layout, service.base_url(), 44, 176);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -765,12 +767,12 @@ async fn a_pane_shrunk_with_sigwinch_loses_no_rows() {
 /// turn must then wrap at 133 columns and lose no row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pane_shrunk_without_sigwinch_loses_no_rows() {
-    let layout = Layout::new();
+    let layout = Layout::with_uncapped_prose();
     let service = ScriptedAnthropicService::text(KOREAN_TABLE_ANSWER)
         .await
         .expect("start script");
     let mut run = spawn_pane_without_signal(&layout, service.base_url(), 44, 176);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -822,7 +824,7 @@ async fn a_tool_cell_that_fills_the_pane_leaves_no_blank_band_before_the_answer(
         &[("ZEROCODE_PANE_KEY", "e2e-pane")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let prompt_at = run.output_len();
     run.send(b"run the loop\r").expect("send prompt");
     run.wait_for_after("closes the turn", prompt_at, TEST_TIMEOUT);

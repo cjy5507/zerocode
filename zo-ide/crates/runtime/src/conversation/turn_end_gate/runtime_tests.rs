@@ -36,11 +36,6 @@ const EVALUATION_THEN_PROMISE: &str = "설계 문서를 평가했습니다.\n\n\
      ## 약점\n1. 2단계의 롤백 절차가 빠져 있습니다.\n2. 성능 목표에 숫자가 없습니다.\n\n\
      다음으로 시험을 실행하겠습니다.";
 
-/// A promise after a clause that tells what happened, not what the person
-/// should do first (ZO review of t-58176).
-const TIME_CLAUSE_THEN_PROMISE: &str =
-    "The tests ran.\n\nWhen you ran it the build broke, so I'll fix it.";
-
 const QUESTION_ENDING: &str = "The migration is ready.\n\nShould I also update the staging config?";
 
 /// Answers with `replies` in order, then repeats the last one — a model that
@@ -106,10 +101,8 @@ struct Seen {
 
 fn seen(session: &Session) -> Seen {
     let issues = [
-        TurnEndingIssue::Promise,
         TurnEndingIssue::Question,
         TurnEndingIssue::TextualToolCall,
-        TurnEndingIssue::UnverifiedCompletion,
     ];
     let reprompts = session
         .messages
@@ -185,47 +178,28 @@ fn the_evaluation_handed_back_is_printed_once() {
     assert_eq!(autonomous_turn(&[EVALUATION_HANDED_BACK]), expected);
 }
 
-/// A real promise is still asked about — once a turn: a model that answers
-/// the reminder with the same promise is not asked again.
+/// A promise of future work is returned to the person once on either surface.
 #[test]
-fn an_unconditional_promise_is_asked_about_once_a_turn() {
-    let expected = Seen {
-        reprompts: vec![TurnEndingIssue::Promise],
-        replies: 2,
-    };
+fn a_promise_ending_does_not_repeat_the_answer() {
+    let expected = Seen { reprompts: Vec::new(), replies: 1 };
     assert_eq!(streaming_turn(&[EVALUATION_THEN_PROMISE]), expected);
     assert_eq!(autonomous_turn(&[EVALUATION_THEN_PROMISE]), expected);
 }
 
-/// "When you …" that tells what happened leaves the promise a promise: it
-/// is asked about once, like any other.
+/// An unattended main session can return a question without another request.
 #[test]
-fn a_promise_after_a_time_clause_is_asked_about_once() {
-    let expected = Seen {
-        reprompts: vec![TurnEndingIssue::Promise],
-        replies: 2,
-    };
-    assert_eq!(streaming_turn(&[TIME_CLAUSE_THEN_PROMISE]), expected);
-    assert_eq!(autonomous_turn(&[TIME_CLAUSE_THEN_PROMISE]), expected);
+fn a_default_autonomous_turn_can_end_on_a_question() {
+    assert_eq!(autonomous_turn(&[QUESTION_ENDING]), Seen { reprompts: Vec::new(), replies: 1 });
 }
 
-/// The other issues keep the shared cap of two: a question asked twice is
-/// re-prompted twice, and a promise's one re-prompt leaves a later question
-/// its own.
+/// Textual tool calls still share the correction limit on both paths.
 #[test]
-fn the_other_issues_keep_their_cap() {
-    assert_eq!(
-        autonomous_turn(&[QUESTION_ENDING]),
-        Seen {
-            reprompts: vec![TurnEndingIssue::Question, TurnEndingIssue::Question],
-            replies: 3,
-        }
-    );
-    assert_eq!(
-        autonomous_turn(&[EVALUATION_THEN_PROMISE, QUESTION_ENDING]),
-        Seen {
-            reprompts: vec![TurnEndingIssue::Promise, TurnEndingIssue::Question],
-            replies: 3,
-        }
-    );
+fn a_repeated_textual_tool_call_stops_at_the_gate_limit() {
+    let expected = Seen {
+        reprompts: vec![TurnEndingIssue::TextualToolCall, TurnEndingIssue::TextualToolCall],
+        replies: 3,
+    };
+    let ending = ["call:default_api:read_file{path:fixture.txt}"];
+    assert_eq!(streaming_turn(&ending), expected);
+    assert_eq!(autonomous_turn(&ending), expected);
 }

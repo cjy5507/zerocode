@@ -103,15 +103,6 @@ pub(crate) fn heading_style_with_level(
         | HeadingLevel::H5
         | HeadingLevel::H6 => Style::new().bold(),
     };
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return match level {
-            HeadingLevel::H1 | HeadingLevel::H2 => base,
-            HeadingLevel::H3
-            | HeadingLevel::H4
-            | HeadingLevel::H5
-            | HeadingLevel::H6 => base.italic(),
-        };
-    }
     let named_theme_active =
         !super::theme::is_terminal() && color_level != super::palette::ColorLevel::Ansi16;
     match (level, terminal_palette.is_some() || named_theme_active) {
@@ -139,29 +130,6 @@ const LINK_STYLE: Style = Style {
     sgr_dim: false,
     italic: false,
     underline: true,
-    strike: false,
-    reverse: false,
-};
-const BLOCKQUOTE_STYLE: Style = Style {
-    fg: Some(Color::GREEN),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
-    strike: false,
-    reverse: false,
-};
-/// 번호 마커 색 — codex의 `.light_blue()`와 같은 SGR 94.
-const ORDERED_MARKER_STYLE: Style = Style {
-    fg: Some(Color::LIGHT_BLUE),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
     strike: false,
     reverse: false,
 };
@@ -679,12 +647,7 @@ impl Writer<'_> {
                     self.push_blank();
                     self.needs_newline = false;
                 }
-                let marks = super::style::current().style == super::style::TuiStyle::Marks;
-                let (bar_text, bar_style, body_style) = if marks {
-                    ("│ ", Style::new().dim(), Style::new())
-                } else {
-                    ("> ", BLOCKQUOTE_STYLE, BLOCKQUOTE_STYLE)
-                };
+                let (bar_text, bar_style, body_style) = ("│ ", Style::new().dim(), Style::new());
                 self.indent.push(Indent {
                     prefix: vec![Span::new(bar_text, bar_style)],
                     marker: None,
@@ -791,19 +754,11 @@ impl Writer<'_> {
         let depth = self.list_indices.len();
         let width = depth.saturating_mul(4).saturating_sub(3).max(1);
         let ordered = self.list_indices.last().copied().flatten().is_some();
-        let ordered_style = if super::style::current().style == super::style::TuiStyle::Marks {
-            Style::new()
-        } else {
-            ORDERED_MARKER_STYLE
-        };
         let marker = match self.list_indices.last_mut() {
             Some(Some(index)) => {
                 let shown = *index;
                 *index += 1;
-                Some(vec![Span::new(
-                    format!("{shown:width$}. "),
-                    ordered_style,
-                )])
+                Some(vec![Span::raw(format!("{shown:width$}. "))])
             }
             Some(None) => Some(vec![Span::raw(format!(
                 "{}• ",
@@ -1323,25 +1278,6 @@ mod tests {
         render(source).iter().map(Line::plain).collect()
     }
 
-    /// 캡처(`codex-tui-v0.149.1-turn.bin`)의 답변 첫 줄 `### 자기소개`: 해시 없이
-    /// 제목만 남고 h3 의 bold+italic 을 입는다(t-48216).
-    #[test]
-    fn headings_drop_their_hashes_and_take_the_level_style() {
-        let lines = render("### 자기소개");
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].plain(), "자기소개");
-        assert!(lines[0].spans.iter().all(|span| span.style.bold && span.style.italic));
-    }
-
-    #[test]
-    fn heading_levels_follow_codex_styles() {
-        assert!(render("# a")[0].spans[0].style.underline);
-        assert!(render("## a")[0].spans[0].style.bold);
-        assert!(!render("## a")[0].spans[0].style.italic);
-        assert!(render("#### a")[0].spans[0].style.italic);
-        assert!(render("#### a")[0].spans[0].style.bold, "every heading is a bold title");
-    }
-
     #[test]
     fn bullets_use_the_measured_marker_and_indent() {
         assert_eq!(plain("- one\n- two"), vec!["• one", "• two"]);
@@ -1354,18 +1290,6 @@ mod tests {
     #[test]
     fn ordered_lists_number_from_the_source() {
         assert_eq!(plain("1. one\n2. two"), vec!["1. one", "2. two"]);
-    }
-
-    #[test]
-    fn ordered_list_markers_use_the_light_blue_sgr_vocabulary() {
-        let line = &render("1. one")[0];
-        let mut rendered = String::new();
-        crate::tui::ansi::write_spans(line, &mut rendered);
-
-        assert!(
-            rendered.starts_with("\u{1b}[94;49m1. "),
-            "ordered marker should start with SGR 94, got {rendered:?}"
-        );
     }
 
     #[test]
@@ -1474,13 +1398,6 @@ mod tests {
             "{rendered:?}"
         );
         assert_eq!(rendered.matches("\u{1b}]8;;").count(), 2, "one link opened and closed: {rendered:?}");
-    }
-
-    #[test]
-    fn blockquotes_get_the_green_marker() {
-        let lines = render("> quoted");
-        assert_eq!(lines[0].plain(), "> quoted");
-        assert_eq!(lines[0].spans[0].style.fg, Some(crate::tui::ansi::Color::GREEN));
     }
 
     /// codex 는 담장의 언어 이름을 화면에 안 찍는다(`start_codeblock`) —
@@ -1600,10 +1517,7 @@ mod tests {
     fn the_header_row_carries_the_line_style() {
         let source = concat!("| A | B |\n", "| --- | --- |\n", "| 1 | 2 |\n");
         let lines = render_wrapped(source, Some(60));
-        assert_eq!(
-            lines[0].style.fg,
-            Some(crate::tui::ansi::Role::Heading.terminal_color())
-        );
+        assert_eq!(lines[0].style.fg, None);
         assert!(lines[0].style.bold);
         assert_eq!(lines[1].style, crate::tui::ansi::Style::new());
         assert_eq!(lines[2].style, crate::tui::ansi::Style::new());

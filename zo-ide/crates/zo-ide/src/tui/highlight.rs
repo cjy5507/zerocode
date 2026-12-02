@@ -88,9 +88,7 @@ fn syntax_set() -> &'static SyntaxSet {
 }
 
 fn use_named_syntax_theme(color_level: super::palette::ColorLevel) -> bool {
-    !super::theme::is_terminal()
-        && super::style::current().style == super::style::TuiStyle::Marks
-        && color_level != super::palette::ColorLevel::Ansi16
+    !super::theme::is_terminal() && color_level != super::palette::ColorLevel::Ansi16
 }
 
 fn production_color_level(palette: Option<super::palette::TerminalPalette>) -> super::palette::ColorLevel {
@@ -110,10 +108,9 @@ fn test_seam_color_level(palette: Option<super::palette::TerminalPalette>) -> su
 
 /// Catppuccin Mocha, or Latte on a terminal whose ground is light — measured,
 /// or only said ([`Ground::Lightness`]) — or the active named theme's syntax
-/// theme when running in marks look at 256-colour or truecolour depth. The
-/// scope colours the footer and the table head borrow
-/// ([`foreground_style_for_scopes`]) are asked of it; code, of
-/// [`code_theme_for`].
+/// theme at 256-colour or truecolour depth. The
+/// scope colours the footer borrows ([`foreground_style_for_scopes_with_level`])
+/// are asked of it; code, of [`code_theme_for`].
 fn theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'static Theme {
     let light = ground.is_light();
     let embedded = if use_named_syntax_theme(color_level) {
@@ -127,14 +124,13 @@ fn theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'stati
 }
 
 /// The syntax theme code is drawn in. A named theme that shows draws it in
-/// its own ([`theme_for`]). In the marks look everything else — `terminal`,
-/// and a named theme a 16-colour terminal cannot draw — draws it in ANSI,
-/// whose inks are the terminal's own sixteen colour slots: the code follows
-/// the terminal's theme as the rest of the screen does, so changing the
-/// window's theme changes zo's code too (the person, 2026-11-18: 「창 테마를
-/// 기준으로」). The codex look keeps codex's Catppuccin.
+/// its own ([`theme_for`]). Everything else — `terminal`, and a named theme a
+/// 16-colour terminal cannot draw — draws it in ANSI, whose inks are the
+/// terminal's own sixteen colour slots: the code follows the terminal's theme
+/// as the rest of the screen does, so changing the window's theme changes
+/// zo's code too (the person, 2026-11-18: 「창 테마를 기준으로」).
 fn code_theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'static Theme {
-    if super::style::current().style == super::style::TuiStyle::Marks && !use_named_syntax_theme(color_level) {
+    if !use_named_syntax_theme(color_level) {
         return ansi_theme();
     }
     theme_for(ground, color_level)
@@ -206,17 +202,12 @@ fn convert_style(
 }
 
 /// Query the active syntax theme for the first foreground supplied by these
-/// `TextMate` scopes. Table headers and footer accents share this resolver with
-/// syntax highlighting instead of freezing one theme's RGB values at call sites.
+/// `TextMate` scopes. Footer accents share this resolver with syntax
+/// highlighting instead of freezing one theme's RGB values at call sites.
 ///
 /// The footer asks on every paint, and a `Highlighter` is built from the whole
 /// theme, so each scope list's answer is kept for the theme revision it was
 /// asked under (t-48216); a miss drops the answers an earlier revision left.
-pub(crate) fn foreground_style_for_scopes(scope_names: &[&str]) -> Option<Style> {
-    let palette = super::palette::terminal_palette();
-    foreground_style_for_scopes_with_level(scope_names, palette, production_color_level(palette))
-}
-
 pub(crate) fn foreground_style_for_scopes_with_level(
     scope_names: &[&str],
     palette: Option<super::palette::TerminalPalette>,
@@ -271,7 +262,7 @@ pub(crate) fn cached_scope_answers() -> usize {
 
 #[cfg(test)]
 thread_local! {
-    /// How many highlighters [`foreground_style_for_scopes`] built on this thread.
+    /// How many highlighters [`foreground_style_for_scopes_with_level`] built on this thread.
     static HIGHLIGHTERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -402,7 +393,7 @@ pub(crate) fn highlight_command_to_lines(command: &str) -> Option<Vec<Line>> {
         return None;
     }
     let ground = super::ground::current();
-    let key = (super::theme::revision(), ground, super::style::current().style);
+    let key = (super::theme::revision(), ground);
     let kept = COLOURED_COMMANDS.with(|kept| {
         let mut kept = kept.borrow_mut();
         let at = kept.iter().position(|(on, text, _)| *on == key && text == command)?;
@@ -444,9 +435,9 @@ pub(crate) fn kept_commands() -> usize {
 /// the runs its fold names, or the calls of the full view's one open cell.
 const COMMANDS_SHOWN: usize = super::tools::MAX_GROUPED_CALLS;
 
-/// What a command was parsed into, for the theme revision, the ground and the
-/// look it was parsed under.
-type ColouredCommand = ((u64, Ground, super::style::TuiStyle), String, Vec<Line>);
+/// What a command was parsed into, for the theme revision and the ground it
+/// was parsed under.
+type ColouredCommand = ((u64, Ground), String, Vec<Line>);
 
 thread_local! {
     /// The commands drawn last and what they were parsed into, the one drawn
@@ -644,7 +635,7 @@ pub(crate) fn highlight_code_to_lines_with_level(
 
 #[cfg(test)]
 mod tests {
-    use super::{foreground_style_for_scopes, highlight_code_to_lines, Color};
+    use super::{foreground_style_for_scopes_with_level, highlight_code_to_lines, production_color_level, Color};
 
     fn plain(lines: &[super::Line]) -> Vec<String> {
         lines.iter().map(super::Line::plain).collect()
@@ -664,15 +655,16 @@ mod tests {
 
     /// mocha 는 RGB 테마다 — 팔레트 번호가 아니라 트루컬러가 나가야 한다.
     #[test]
-    fn the_theme_is_true_colour() {
+    fn the_terminal_syntax_theme_draws_in_ansi_slots() {
         let lines = highlight_code_to_lines("fn main() {}\n", "rust");
+        assert!(lines[0].spans.iter().any(|span| span.style.fg.is_some()));
         assert!(
             lines[0]
                 .spans
                 .iter()
                 .filter_map(|span| span.style.fg)
-                .all(|color| matches!(color, Color::Rgb(..))),
-            "catppuccin-mocha is an RGB theme: {:?}",
+                .all(|color| matches!(color, Color::Base(0..=7) | Color::Indexed(0..=15))),
+            "the terminal theme uses terminal slots: {:?}",
             lines[0].spans
         );
     }
@@ -680,13 +672,21 @@ mod tests {
     #[test]
     fn the_active_theme_exposes_table_model_and_path_foregrounds() {
         assert_eq!(
-            foreground_style_for_scopes(&["entity.name.type", "support.type", "variable"])
-                .and_then(|style| style.fg),
+            foreground_style_for_scopes_with_level(
+                &["entity.name.type", "support.type", "variable"],
+                None,
+                production_color_level(None)
+            )
+            .and_then(|style| style.fg),
             Some(Color::Rgb(249, 226, 175))
         );
         assert_eq!(
-            foreground_style_for_scopes(&["string", "markup.underline.link"])
-                .and_then(|style| style.fg),
+            foreground_style_for_scopes_with_level(
+                &["string", "markup.underline.link"],
+                None,
+                production_color_level(None)
+            )
+            .and_then(|style| style.fg),
             Some(Color::Rgb(166, 227, 161))
         );
     }
@@ -716,12 +716,18 @@ mod tests {
     /// 별칭 표 — 원본이 손으로 기운 것들.
     #[test]
     fn patched_aliases_resolve() {
-        for lang in ["golang", "python3", "shell", "csharp", "c-sharp", "cu", "ixx"] {
-            let lines = highlight_code_to_lines("x\n", lang);
-            assert!(
-                lines[0].spans.iter().any(|span| span.style.fg.is_some()),
-                "{lang} should resolve to a syntax"
-            );
+        for (alias, canonical, source) in [
+            ("golang", "go", "package main"),
+            ("python3", "python", "def name():"),
+            ("shell", "bash", "if true; then echo ok; fi"),
+            ("csharp", "c#", "class Example {}"),
+            ("c-sharp", "c#", "class Example {}"),
+            ("cu", "cpp", "int value = 0;"),
+            ("ixx", "cpp", "int value = 0;"),
+        ] {
+            let expected = highlight_code_to_lines(source, canonical);
+            assert!(expected[0].spans.iter().any(|span| span.style.fg.is_some()), "{canonical}");
+            assert_eq!(highlight_code_to_lines(source, alias), expected, "{alias}");
         }
     }
 
@@ -761,36 +767,20 @@ mod tests {
 /// answers a scope list once.
 #[cfg(test)]
 mod scope_style_tests {
-    use super::{foreground_style_for_scopes, HIGHLIGHTERS_BUILT};
+    use super::{foreground_style_for_scopes_with_level, production_color_level, HIGHLIGHTERS_BUILT};
 
     #[test]
     fn a_scope_list_asks_the_theme_once() {
         let scopes = ["markup.heading.scope-style-test", "keyword"];
         let before = HIGHLIGHTERS_BUILT.with(std::cell::Cell::get);
-        let first = foreground_style_for_scopes(&scopes);
+        let level = production_color_level(None);
+        let first = foreground_style_for_scopes_with_level(&scopes, None, level);
         for _ in 0..8 {
-            assert_eq!(foreground_style_for_scopes(&scopes), first);
+            assert_eq!(foreground_style_for_scopes_with_level(&scopes, None, level), first);
         }
         let built = HIGHLIGHTERS_BUILT.with(std::cell::Cell::get) - before;
         assert!(built <= 1, "{built} highlighters were built for one scope list");
     }
 
-    #[test]
-    fn codex_look_leaves_light_theme_syntax_colours_unadjusted() {
-        use crate::tui::palette::{ColorLevel, TerminalPalette};
 
-        let light = TerminalPalette::new((46, 52, 52), (255, 255, 255), ColorLevel::TrueColor);
-        let with_palette = super::highlight_code_to_lines_for_palette(
-            "fn main() {\n    let x = \"hi\";\n}\n",
-            "rust",
-            Some(light),
-        );
-        let ansi16 = TerminalPalette::new((46, 52, 52), (255, 255, 255), ColorLevel::Ansi16);
-        let with_ansi16 = super::highlight_code_to_lines_for_palette(
-            "fn main() {\n    let x = \"hi\";\n}\n",
-            "rust",
-            Some(ansi16),
-        );
-        assert_eq!(with_palette, with_ansi16);
-    }
 }

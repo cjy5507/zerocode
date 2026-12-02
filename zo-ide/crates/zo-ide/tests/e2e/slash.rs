@@ -22,7 +22,7 @@ async fn e2e_context_in_the_tui_shows_what_fills_the_window() {
     let layout = Layout::new();
     let service = ScriptedAnthropicService::text("unused").await.expect("start text script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     run.send(b"/context\r").expect("send /context");
     run.wait_for_history_row("Auto compact", Duration::from_secs(20));
@@ -79,15 +79,15 @@ async fn e2e_plan_off_approves_the_plan_the_card_shows() {
     .await
     .expect("start plan script");
     let mut run = pty(&layout, service.base_url(), &["--permission-mode", "read-only"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Plan the change\r").expect("send prompt");
     run.wait_for("to approve", TEST_TIMEOUT);
     run.wait_for_history_row("Plan submitted for approval.", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
     let footer_row_one = |run: &PtyRun| {
         let visible = settled_screen(&run.snapshot_output(), ROWS).visible();
-        let hints = footer_last_row(&visible).expect("the footer is on screen");
-        visible[hints - 1].clone()
+        let footer = footer_last_row(&visible).expect("the footer is on screen");
+        visible[footer].clone()
     };
     assert!(footer_row_one(&run).contains("Plan mode"), "read-only shows plan mode");
 

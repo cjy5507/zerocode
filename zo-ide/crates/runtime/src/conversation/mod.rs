@@ -126,7 +126,7 @@ use reminders::{
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
 use reminders::{
-    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX, RECALL_HINT_REMINDER_PREFIX,
+    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX,
     USER_PROMPT_HOOK_CONTEXT_MAX_CHARS, USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
 };
 // Spec-literal-gate seams the `#[cfg(test)] mod tests` reaches through `super::`.
@@ -576,24 +576,12 @@ fn permission_denial_notice(
 ) -> Option<(SystemLevel, String)> {
     let tool_name = core_types::tool_names::wire_tool_name(tool_name);
     let mode_notice = (|| {
-        let audit = denial_audit_class(reason)?;
-        let modes = audit.strip_prefix("Permission audit: active mode is ")?;
-        let (active, required) = modes.split_once("; required mode is ")?;
-        let active = active.trim();
-        let required = required.trim().trim_end_matches('.');
-        let prelude = reason.split("Permission audit:").next()?.trim();
-        if active.is_empty()
-            || required.is_empty()
-            || !prelude.contains(&format!("current mode is {active}"))
-            || !prelude.contains(&format!("requires {required} permission"))
-        {
-            return None;
-        }
+        let (active, required) = denial_modes(reason)?;
         if crate::permissions::PhaseRefusal::named_in(reason).is_some() {
             return Some(crate::permissions::PhaseRefusal::skipped_line(tool_name, required));
         }
         Some(crate::permissions::ReadOnlyHold::named_in(reason).map_or_else(
-            || format!("{active} mode skipped '{tool_name}' (needs {required}) \u{00b7} /permissions"),
+            || mode_skip_notice(tool_name, active, required),
             |hold| hold.skipped_line(tool_name, required),
         ))
     })();
@@ -603,6 +591,39 @@ fn permission_denial_notice(
         Some(text) => Some((SystemLevel::Info, text)),
         None => Some((SystemLevel::Warn, denial_banner(tool_name, reason))),
     }
+}
+
+fn denial_modes(reason: &str) -> Option<(&str, &str)> {
+    let audit = denial_audit_class(reason)?;
+    let modes = audit.strip_prefix("Permission audit: active mode is ")?;
+    let (active, required) = modes.split_once("; required mode is ")?;
+    let active = active.trim();
+    let required = required.trim().trim_end_matches('.');
+    let prelude = reason.split("Permission audit:").next()?.trim();
+    if active.is_empty()
+        || required.is_empty()
+        || !prelude.contains(&format!("current mode is {active}"))
+        || !prelude.contains(&format!("requires {required} permission"))
+    {
+        return None;
+    }
+    Some((active, required))
+}
+
+fn mode_skip_notice(tool: &str, active: &str, required: &str) -> String {
+    format!("{active} mode skipped '{tool}' (needs {required}) · /permissions")
+}
+
+/// A session-mode refusal that the interactive permission switch can change.
+/// Holds and phase restrictions keep their own explanation.
+#[must_use]
+pub fn adjustable_mode_skip<'a>(tool: &str, reason: &'a str) -> Option<(&'a str, &'a str, String)> {
+    let (active, required) = denial_modes(reason)?;
+    if crate::permissions::PhaseRefusal::named_in(reason).is_some() || crate::permissions::ReadOnlyHold::named_in(reason).is_some() {
+        return None;
+    }
+    let notice = mode_skip_notice(core_types::tool_names::wire_tool_name(tool), active, required);
+    Some((active, required, notice))
 }
 
 /// Model-visible body for a denied tool call (never the on-screen banner).
@@ -717,14 +738,11 @@ pub struct ConversationRuntime<C, T> {
     /// request, not one per turn. First-party models never land here.
     recall_withheld_gateways: HashSet<String>,
     /// Session-lifetime record of the check-shaped bash commands this session
-    /// observed exiting 0 and the files edited after each of them, rendered
-    /// into a turn-start observation by
-    /// [`Self::inject_verified_state_reminder`] (see
+    /// observed exiting 0 and the files edited after each of them (see
     /// `conversation::verified_state`).
     ///
-    /// Owned by the runtime rather than the tool context because the seam that
-    /// CONSUMES it is a turn-start reminder, and because both recording seams
-    /// (`record_turn_completed`) already sit here. Bound to a session sidecar
+    /// Owned by the runtime rather than the tool context because both
+    /// recording seams (`record_turn_completed`) already sit here. Bound to a session sidecar
     /// by [`Self::reset_verified_state_session`], which the hosts call from the
     /// same places they bind the file-read registry — including inside
     /// `build_runtime`, since headless rebuilds a runtime every turn and an
@@ -884,9 +902,6 @@ pub struct ConversationRuntime<C, T> {
     /// max-updates value of 0 disables injection even when this is true.
     team_inbox_digest_enabled: bool,
     team_inbox_digest_max_updates: usize,
-    /// User-facing gate for the input-triggered recall hint. Defaults on; when
-    /// off, a past-reference cue never injects [`RECALL_HINT_REMINDER`].
-    recall_hint_enabled: bool,
     /// Settings `specLiteralAutopatchEnabled`: whether a finished turn runs the
     /// spec-literal gate ([`turn_end::spec_literal_autopatch`]). Defaults off.
     spec_literal_autopatch_enabled: bool,
@@ -939,15 +954,8 @@ pub struct ConversationRuntime<C, T> {
     /// [`ConversationRuntime::agent_notification_inbox`] and re-queues
     /// whatever the turn never folded as follow-up turns.
     agent_notifications: AgentNotificationInbox,
-    /// How much of this session's background work is still out — see
-    /// [`BackgroundWorkProbe`]. `None` on every host that brings no result
-    /// back as a message.
-    background_work: Option<BackgroundWorkProbe>,
-    /// True when nobody can answer a mid-run question on this surface
-    /// (headless one-shots). Turns the turn-end gate's question lint on; the
-    /// promise lint runs regardless. Set by the host via
-    /// [`Self::set_autonomous_surface`]; sub-agents never run the gate (it
-    /// lives in the streaming loop only).
+    /// The host marks headless runs here. The sync loop uses this to decide
+    /// which question policy applies, and the host uses it to set attendance.
     autonomous_surface: bool,
     /// How many deep-lane sub-turns (PLAN/EXEC/VERIFY legs) are open on this
     /// runtime. Non-zero while a leg runs; the completion-receipt screen of
@@ -1805,14 +1813,6 @@ pub struct AgentNotification {
 /// the two drain points never run concurrently.
 pub type AgentNotificationInbox = Arc<Mutex<Vec<AgentNotification>>>;
 
-/// How many of this session's background jobs — agents, background shell
-/// tasks — are still out and will come back as a message when they finish.
-/// Installed by the one host that brings them back (the interactive session
-/// that owns the completion pump), read at a turn's natural end: a turn whose
-/// remaining work is only those results may end on "when they land, I'll …",
-/// the way a Claude Code turn ends while its agents run (t-11354).
-pub type BackgroundWorkProbe = Arc<dyn Fn() -> usize + Send + Sync>;
-
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -1945,7 +1945,6 @@ where
             auto_compaction_enabled: feature_config.auto_compact_enabled(),
             team_inbox_digest_enabled: feature_config.team_inbox_digest_enabled(),
             team_inbox_digest_max_updates: feature_config.team_inbox_digest_max_updates(),
-            recall_hint_enabled: feature_config.recall_hint_enabled(),
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
             state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
@@ -1956,7 +1955,6 @@ where
             steering_observer: None,
             switch_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),
-            background_work: None,
             autonomous_surface: false,
             deep_subturn_depth: 0,
             long_running_tool_names: BTreeSet::new(),
@@ -2320,12 +2318,7 @@ where
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
                 self.inject_team_inbox_digest_reminder();
-                self.inject_recall_hint_reminder(user_input);
                 self.inject_goal_clarify_reminder(user_input);
-                // Every streaming entry point — TUI and all three headless
-                // output formats — funnels through here, so this one call
-                // covers the whole streaming dispatcher.
-                self.inject_verified_state_reminder();
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
                 self.ask_skill_suggestion(user_input);
@@ -2482,15 +2475,7 @@ where
             }
         }
         self.inject_team_inbox_digest_reminder();
-        self.inject_recall_hint_reminder(&user_input);
         self.inject_goal_clarify_reminder(&user_input);
-        // The sync loop gets the observation too. It is the deep-gate-less
-        // path, so it was eligible to be deferred — but the injection is one
-        // call on a seam that already exists here, and a session that mixes
-        // both loops (a sub-agent turn, `zo -p` with `--output-format text`
-        // on the sync fallback) would otherwise record facts it can never
-        // report.
-        self.inject_verified_state_reminder();
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {
             self.inject_skill_suggestion(&user_input);
@@ -3153,28 +3138,14 @@ where
                     &mut truncation_continuations,
                 );
                 if steers.is_empty() && !truncated {
-                    // Turn-end gate, sync-loop mirror of the streaming seam.
-                    // An autonomous surface (a headless one-shot) takes the
-                    // whole gate; a sub-agent shares this loop but carries its
-                    // own completion contract, so it takes only the
-                    // malformed-reply half — a tool call written as text is
-                    // not a reply anywhere, and a helper that ends on one
-                    // hands its parent nothing.
-                    let issue = if self.autonomous_surface {
-                        self.take_turn_end_gate_issue(
-                            &final_visible_text,
-                            &mut turn_end_gate_reprompts,
-                        )
-                    } else {
-                        turn_end_gate::take_textual_tool_call_issue(
-                            &final_visible_text,
-                            &mut turn_end_gate_reprompts,
-                        )
-                    };
-                    if let Some(issue) = issue {
+                    if let Some(issue) = turn_end_gate::take_turn_end_gate_issue(
+                        &final_visible_text,
+                        &mut turn_end_gate_reprompts,
+                        self.autonomous_surface,
+                    ) {
                         eprintln!("[zo] {}", turn_end_gate::turn_end_gate_banner(issue));
                         self.session
-                            .push_user_text(self.turn_end_gate_reminder_text(issue))
+                            .push_user_text(turn_end_gate::turn_end_gate_reminder(issue))
                             .map_err(|error| RuntimeError::new(error.to_string()))?;
                         continue;
                     }

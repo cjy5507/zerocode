@@ -163,7 +163,7 @@ impl ToolKind {
     #[must_use]
     pub fn from_preview(preview: &ToolPreview, summary: &str) -> Self {
         match preview {
-            ToolPreview::Bash { command } => Self::Command {
+            ToolPreview::Bash { command, .. } => Self::Command {
                 command: sanitize_lines(command, summary),
                 background: false,
             },
@@ -528,8 +528,8 @@ fn change_body(change: &Change, drawn: Vec<Line>) -> Vec<Line> {
     head
 }
 
-pub(super) fn change_count_spans(added: usize, removed: usize) -> Vec<Span> {
-    vec![
+pub(super) fn change_count_spans(added: usize, removed: usize) -> [Span; 3] {
+    [
         Span::new(format!("+{added}"), Style::new().fg(palette::CHANGE_ADDED)),
         Span::raw(" "),
         Span::new(format!("-{removed}"), Style::new().fg(palette::CHANGE_REMOVED)),
@@ -795,6 +795,7 @@ struct KeptCall {
 #[derive(Debug, Clone, Default)]
 struct CommandPreview {
     rows: Vec<String>,
+    skipped: bool,
     pinned: [usize; 2],
     latest: [String; 2],
 }
@@ -816,12 +817,17 @@ impl CommandPreview {
             self.pinned[stream] += 1;
             fixed += 1;
         }
-        if let Some(last) = lines.last().filter(|line| *line != self.latest[stream]) {
+        let Some(next) = lines.next() else { return };
+        let newer = lines.last();
+        self.skipped |= newer.is_some();
+        let last = newer.unwrap_or(next);
+        if last != self.latest[stream] {
             last.clone_into(&mut self.latest[stream]);
-            if self.rows.len() == fixed {
-                self.rows.push(last.to_owned());
+            if let Some(row) = self.rows.get_mut(fixed) {
+                self.skipped = true;
+                last.clone_into(row);
             } else {
-                last.clone_into(&mut self.rows[fixed]);
+                self.rows.push(last.to_owned());
             }
         }
     }
@@ -1008,9 +1014,24 @@ impl ToolGroup {
                 call.update_preview();
             }
             if let Some(preview) = call.preview.borrow().as_deref() {
-                rows.extend(preview.rows.iter().map(|text| {
-                    Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(LIVE_TAIL_BAR), Span::dim(text.as_str())]).truncated(width)
+                rows.extend(preview.rows.iter().enumerate().map(|(at, text)| {
+                    let bar = if preview.skipped && at + 1 == preview.rows.len() { "⋮ " } else { LIVE_TAIL_BAR };
+                    Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(bar), Span::dim(text.as_str())]).truncated(width)
                 }));
+            }
+        }
+        rows
+    }
+
+    /// Compact edits have one cell each and retire as soon as the result
+    /// arrives. Render the preview here once as it enters terminal history.
+    pub(super) fn turns_committed_rows(&self, width: usize, hangs: bool) -> Vec<Line> {
+        let mut rows = self.turns_live_rows(width, Duration::ZERO, hangs);
+        let [call] = self.calls.as_slice() else { return rows };
+        if let Some(change) = call.done.as_ref().filter(|done| done.ok).and_then(|done| done.change.as_ref()) {
+            let inner = width.saturating_sub(DIFF_INDENT).max(1);
+            for line in super::diff::compact_preview(&change.view, inner) {
+                rows.push(line.prefixed(Span::raw(super::style::glyphs().result_rest)).truncated(width));
             }
         }
         rows
@@ -1125,6 +1146,7 @@ impl ToolGroup {
             verb: verb.to_string(),
             target,
             change: None,
+            exit_code: done.exit_code,
             ok: done.ok,
             declined: done.declined,
             outcome: Some(outcome_kind),
@@ -1511,11 +1533,9 @@ impl ToolGroup {
         whole: bool,
     ) -> Vec<Line> {
         let mut result = call.done.as_ref().map(command_result).unwrap_or_default();
-        // The marks look says how long a command took, once that is a second
-        // or more: `3.0s · 10 lines`.
-        if let Some(took) = call.took.filter(|took| {
-            took.as_secs() > 0 && super::style::current().style == super::style::TuiStyle::Marks
-        }) {
+        // How long a command took, once that is a second or more:
+        // `3.0s · 10 lines`.
+        if let Some(took) = call.took.filter(|took| took.as_secs() > 0) {
             let seconds = format!("{:.1}s", took.as_secs_f32());
             result.insert(0, Span::dim(if result.is_empty() { seconds } else { format!("{seconds} · ") }));
         }
@@ -1564,7 +1584,7 @@ impl ToolGroup {
         let target = file_name(path_span(target, path));
         let result = match (done, change) {
             (Some(done), _) if !done.ok => failure_result(done),
-            (_, Some(change)) => change_count_spans(change.added, change.removed),
+            (_, Some(change)) => change_count_spans(change.added, change.removed).into(),
             _ => Vec::new(),
         };
         let mut out = vec![tool_row(self.row_glyph(call, elapsed), verb, vec![target], result, width)];
@@ -1582,12 +1602,11 @@ impl ToolGroup {
                 &change.view,
                 width.saturating_sub(DIFF_INDENT).max(1),
             );
-            // The diff hangs under its row as every result does: the look's
-            // hung mark on its first row (the marks look's `  ⎿ `), blank
-            // columns of the same width on the rest.
-            let hung_first = super::style::current().style == super::style::TuiStyle::Marks;
+            // The diff hangs under its row as every result does: the hung
+            // mark (`  ⎿ `) on its first row, blank columns of the same width
+            // on the rest.
             out.extend(change_body(change, drawn).into_iter().enumerate().map(|(index, mut line)| {
-                let lead = if hung_first && index == 0 {
+                let lead = if index == 0 {
                     Span::dim(super::style::glyphs().result_first)
                 } else {
                     Span::raw(" ".repeat(DIFF_INDENT))
@@ -1602,7 +1621,7 @@ impl ToolGroup {
     /// A running call's spinner frame, or how its call ended.
     fn row_glyph(&self, call: &ToolCall, elapsed: Duration) -> Span {
         let look = super::style::current();
-        let glyphs = look.style.glyphs();
+        let glyphs = super::style::glyphs();
         match call.done.as_ref() {
             None => {
                 // A still working line (`reduceMotion`) shows the spinner's
@@ -1620,14 +1639,10 @@ impl ToolGroup {
                     Span::new(glyphs.tool_done, Style::new().fg(palette::TOOL_OK).bold())
                 }
                 ToolOutcomeKind::NotRun if done.declined => Span::dim(glyphs.tool_failed),
-                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted
-                    if look.style == super::style::TuiStyle::Marks =>
-                {
+                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted => {
                     Span::new(glyphs.tool_failed, Style::new().fg(palette::NOTICE_WARN).bold())
                 }
-                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted | ToolOutcomeKind::Failed => {
-                    Span::new(glyphs.tool_failed, Style::new().fg(palette::TOOL_FAIL).bold())
-                }
+                ToolOutcomeKind::Failed => Span::new(glyphs.tool_failed, Style::new().fg(palette::TOOL_FAIL).bold()),
             },
         }
     }
@@ -1879,14 +1894,12 @@ const SPINNER_FRAME_MILLIS: u128 = 80;
 const LIVE_TAIL_BYTES: usize = 4096;
 const LIVE_TAIL_ROWS: usize = 4;
 
-/// `<glyph> <Verb> <target>   <result>` — the target follows its verb after
-/// one space, the result ends on the last column, and the target gives way
-/// to it when the row is short. The marks look writes the call as a call,
-/// `<glyph> <Verb>(<target>)`, the result still on the last column.
+/// `<glyph> <Verb>(<target>)   <result>` — the call written as a call, the
+/// result on the last column, and the target giving way to it when the row
+/// is short.
 fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
     let look = super::style::current();
-    let marks = look.style == super::style::TuiStyle::Marks;
-    let closing = usize::from(marks);
+    let closing = CALL_CLOSE.len();
     // The result ends where prose ends, not at the far edge of a wide pane —
     // unless the target does not fit there: then the row takes what the pane
     // has, and gives up its column before it gives up its words.
@@ -1896,13 +1909,13 @@ fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width
     let width = width.min(column + short);
     // A call with nothing to say about its argument is its verb alone.
     let bare = wanted == 0;
-    let opened = if bare { verb.to_string() } else { call_opening(verb) };
+    let opened = if bare { verb.to_string() } else { format!("{verb}{CALL_OPEN}") };
     let mut spans = vec![glyph, Span::raw(" "), Span::bold(opened)];
     let result_width: usize = result.iter().map(Span::width).sum();
     let target = Line::new(target).truncated(target_budget(verb, &result, width).saturating_sub(closing));
     spans.extend(target.spans);
-    if marks && !bare {
-        spans.push(Span::bold(call_closing()));
+    if !bare {
+        spans.push(Span::bold(CALL_CLOSE));
     }
     let used: usize = spans.iter().map(Span::width).sum();
     if result_width > 0 {
@@ -2064,25 +2077,9 @@ fn plain_text(spans: &[Span]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
 
-/// How a call's name and argument stand together on a row: the marks look
-/// writes a call (`Search(…)`), the codex look a phrase (`Search …`). The
-/// running row ([`tool_row`]) and the finished step the `turns` view shows
-/// ([`super::turns`]) both take it from here, so one call reads the same
-/// while it runs and after.
-#[must_use]
-pub(super) fn call_opening(verb: &str) -> String {
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        format!("{verb}(")
-    } else {
-        format!("{verb} ")
-    }
-}
-
-/// What closes a call written by [`call_opening`].
-#[must_use]
-pub(super) fn call_closing() -> &'static str {
-    if super::style::current().style == super::style::TuiStyle::Marks { ")" } else { "" }
-}
+/// Delimiters shared by the compact and full tool rows.
+pub(super) const CALL_OPEN: &str = "(";
+pub(super) const CALL_CLOSE: &str = ")";
 
 /// What a look around does, as the `turns` view counts it — running and done.
 fn explored_kind(item: &Explored) -> super::turns::StepKind {
@@ -2109,18 +2106,14 @@ fn explored_target(item: &Explored) -> (&'static str, Vec<Span>) {
     }
 }
 
-/// The file a row reads or changes, in the marks look in [`palette::FILE_NAME`]
-/// — as the `turns` view draws it; a path a search looks in stays as it is in
-/// both views.
+/// The file a row reads or changes, in [`palette::FILE_NAME`] — as the
+/// `turns` view draws it; a path a search looks in stays as it is in both
+/// views.
 fn file_name(span: Span) -> Span {
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return span;
-    }
     Span { style: span.style.fg(palette::FILE_NAME), ..span }
 }
 
-/// A file's name as its row shows it (`shown`), which in the marks look also
-/// opens the file — an OSC 8 `file://` address, so a terminal that knows
+/// A file's name as its row shows it (`shown`), which also opens the file — an OSC 8 `file://` address, so a terminal that knows
 /// links makes it clickable and one that does not draws the same text.
 /// `path` may carry a read's `:start-end`, which the address leaves off.
 ///
@@ -2133,9 +2126,6 @@ fn file_name(span: Span) -> Span {
 /// rules cannot spell is drawn as the same text with no link.
 fn path_span(shown: String, path: &str) -> Span {
     let span = Span::raw(shown);
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return span;
-    }
     let file = match path.rsplit_once(':') {
         Some((file, range)) if !range.is_empty() && range.chars().all(|ch| ch.is_ascii_digit() || ch == '-') => file,
         _ => path,
@@ -2193,27 +2183,22 @@ fn kept_lines(output: &str) -> String {
 }
 
 /// `declined`, `not run`, `interrupted`, `exit 101`, or `failed` when there
-/// is no exit code to name. The codex look keeps its pinned words unchanged.
+/// is no exit code to name.
 fn failure_result(done: &Outcome) -> Vec<Span> {
     if done.declined {
         return vec![Span::dim(super::strings::TOOL_DECLINED_RESULT)];
     }
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        match done.kind() {
-            ToolOutcomeKind::NotRun => {
-                return vec![Span::new(
-                    super::strings::TOOL_NOT_RUN_RESULT,
-                    Style::new().fg(palette::NOTICE_WARN),
-                )];
-            }
-            ToolOutcomeKind::Interrupted => {
-                return vec![Span::new(
-                    super::strings::TOOL_INTERRUPTED_RESULT,
-                    Style::new().fg(palette::NOTICE_WARN),
-                )];
-            }
-            ToolOutcomeKind::Succeeded | ToolOutcomeKind::Failed => {}
+    match done.kind() {
+        ToolOutcomeKind::NotRun => {
+            return vec![Span::new(super::strings::TOOL_NOT_RUN_RESULT, Style::new().fg(palette::NOTICE_WARN))];
         }
+        ToolOutcomeKind::Interrupted => {
+            return vec![Span::new(
+                super::strings::TOOL_INTERRUPTED_RESULT,
+                Style::new().fg(palette::NOTICE_WARN),
+            )];
+        }
+        ToolOutcomeKind::Succeeded | ToolOutcomeKind::Failed => {}
     }
     let text = done
         .exit_code
@@ -2773,6 +2758,18 @@ mod tests {
     use runtime::message_stream::AgentResultStatus;
     use crate::tui::ansi::Line;
 
+    pub(super) fn done(call: &str) -> String {
+        format!("{} {call}", crate::tui::style::glyphs().tool_done)
+    }
+
+    pub(super) fn failed_call(call: &str) -> String {
+        format!("{} {call}", crate::tui::style::glyphs().tool_failed)
+    }
+
+    pub(super) fn result(text: &str) -> String {
+        format!("{}{text}", crate::tui::style::glyphs().result_first)
+    }
+
     fn bash(id: &str, command: &str) -> ToolCall {
         ToolCall::new(
             id.to_string(),
@@ -2815,16 +2812,16 @@ mod tests {
     }
 
     #[test]
-    fn a_running_command_spins_and_a_finished_one_wears_a_check() {
+    fn a_running_command_spins_and_a_finished_one_wears_the_success_mark() {
         let mut group = ToolGroup::new(bash("a", "ls -la"));
-        assert_eq!(plain(&group.lines(60, Duration::ZERO))[0], "⠋ Run ls -la");
+        assert_eq!(plain(&group.lines(60, Duration::ZERO))[0], "⠋ Run(ls -la)");
         assert!(group.complete("a", ok("total 16\nsrc")));
         let lines = group.lines(60, Duration::ZERO);
         assert_eq!(
             plain(&lines),
             vec![
-                edge("✓ Run ls -la", "2 lines", 60),
-                "  └ total 16".to_string(),
+                edge(&done("Run(ls -la)"), "2 lines", 60),
+                result("total 16"),
                 "    src".to_string(),
             ]
         );
@@ -2834,7 +2831,7 @@ mod tests {
     fn an_empty_output_says_no_output_like_codex() {
         let mut group = ToolGroup::new(bash("a", "true"));
         assert!(group.complete("a", ok("")));
-        assert_eq!(plain(&group.lines(60, Duration::ZERO))[1], "  └ (no output)");
+        assert_eq!(plain(&group.lines(60, Duration::ZERO))[1], result("(no output)"));
     }
 
     #[test]
@@ -2846,8 +2843,8 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                edge("✓ Run seq 20", "20 lines", 60),
-                "  └ 1".to_string(),
+                edge(&done("Run(seq 20)"), "20 lines", 60),
+                result("1"),
                 "    2".to_string(),
                 "    … +16 lines".to_string(),
                 "    19".to_string(),
@@ -2859,7 +2856,7 @@ mod tests {
     #[test]
     fn a_live_read_is_one_spinning_row() {
         let group = ToolGroup::new(read("a", "README.md"));
-        assert_eq!(plain(&group.lines(60, Duration::ZERO)), vec!["⠋ Read README.md".to_string()]);
+        assert_eq!(plain(&group.lines(60, Duration::ZERO)), vec!["⠋ Read(README.md)".to_string()]);
     }
 
     #[test]
@@ -2874,9 +2871,9 @@ mod tests {
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
             vec![
-                "⠋ Read a.rs".to_string(),
-                "⠋ Read b.rs".to_string(),
-                "⠋ Read a.rs".to_string(),
+                "⠋ Read(a.rs)".to_string(),
+                "⠋ Read(b.rs)".to_string(),
+                "⠋ Read(a.rs)".to_string(),
             ]
         );
     }
@@ -2889,7 +2886,7 @@ mod tests {
         assert!(group.complete("b", ok("")));
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
-            vec![edge("✓ Read a.rs", "0 lines", 60), edge("✓ Read b.rs", "0 lines", 60)]
+            vec![edge(&done("Read(a.rs)"), "0 lines", 60), edge(&done("Read(b.rs)"), "0 lines", 60)]
         );
     }
 
@@ -2899,7 +2896,7 @@ mod tests {
         assert!(group.complete("a", ok("")));
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
-            vec![edge("✓ Read README.md", "0 lines", 60)]
+            vec![edge(&done("Read(README.md)"), "0 lines", 60)]
         );
     }
 
@@ -2916,10 +2913,10 @@ mod tests {
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
             vec![
-                edge("✓ Run ls -la", "1 line", 60),
-                "  └ x".to_string(),
-                edge("✓ Run pwd", "1 line", 60),
-                "  └ /tmp".to_string(),
+                edge(&done("Run(ls -la)"), "1 line", 60),
+                result("x"),
+                edge(&done("Run(pwd)"), "1 line", 60),
+                result("/tmp"),
             ]
         );
     }
@@ -2938,9 +2935,9 @@ mod tests {
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
             vec![
-                edge("✓ Run ls -la", "1 line", 60),
-                "  └ total 8".to_string(),
-                edge("✓ Read README.md", "1 line", 60),
+                edge(&done("Run(ls -la)"), "1 line", 60),
+                result("total 8"),
+                edge(&done("Read(README.md)"), "1 line", 60),
             ]
         );
     }
@@ -3053,7 +3050,7 @@ mod tests {
         ));
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO))[0],
-            "⠋ Edit a.rs"
+            "⠋ Edit(a.rs)"
         );
         assert!(group.complete(
             "a",
@@ -3061,7 +3058,7 @@ mod tests {
         ));
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO))[0],
-            edge("✓ Edit a.rs", "+2 -1", 60)
+            edge(&done("Edit(a.rs)"), "+2 -1", 60)
         );
     }
 
@@ -3078,7 +3075,7 @@ mod tests {
         // the invocation as its target while it runs and once it is done.
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO))[0],
-            "⠋ TodoWrite 3 items"
+            "⠋ TodoWrite(3 items)"
         );
         assert!(group.complete(
             "a",
@@ -3094,8 +3091,8 @@ mod tests {
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
             vec![
-                "✓ TodoWrite 3 items".to_string(),
-                "  └ done".to_string()
+                done("TodoWrite(3 items)"),
+                result("done")
             ]
         );
     }
@@ -3137,7 +3134,7 @@ mod tests {
 
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
-            vec!["⠋ Read src/lib.rs".to_string()]
+            vec!["⠋ Read(src/lib.rs)".to_string()]
         );
     }
 
@@ -3174,7 +3171,7 @@ mod tests {
             plain(&group.lines(60, Duration::ZERO)),
             vec![
                 "• Updated Plan".to_string(),
-                "  └ ✔ Step 1".to_string(),
+                result("✔ Step 1"),
                 "    ✔ Step 2".to_string(),
                 "    □ Step 3".to_string(),
                 "    □ Step 4".to_string(),
@@ -3196,7 +3193,7 @@ mod tests {
 
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
-            vec!["✓ Sleep".to_string()]
+            vec![done("Sleep")]
         );
     }
 
@@ -3228,7 +3225,7 @@ mod tests {
         assert!(group.complete("a", Outcome::from_result(false, &body, "")));
         let rows = plain(&group.lines(24, Duration::ZERO));
 
-        assert!(rows[0].starts_with("✓ Lookup "), "rows were {rows:?}");
+        assert!(rows[0].starts_with(&done("Lookup(")), "rows were {rows:?}");
         assert!(rows.len() >= 3, "rows were {rows:?}");
         assert!(
             rows[1..rows.len() - 1].iter().all(|row| row.starts_with("    ")),
@@ -3236,7 +3233,7 @@ mod tests {
         );
         assert!(rows.iter().all(|row| !row.contains('…')), "rows were {rows:?}");
         assert!(rows.iter().any(|row| row.contains("epsilon")), "rows were {rows:?}");
-        assert_eq!(rows.last().expect("output row"), "  └ ok");
+        assert_eq!(rows.last().expect("output row"), &result("ok"));
     }
 
     /// zo offers the web tools through `CapabilityInvoke`, whose block names
@@ -3258,13 +3255,13 @@ mod tests {
             (running, plain(&group.lines(60, Duration::ZERO)))
         };
         let direct = rows("WebFetch", &page);
-        assert_eq!(direct.0, vec!["⠋ Fetch example.com/models/zq".to_string()]);
+        assert_eq!(direct.0, vec!["⠋ Fetch(example.com/models/zq)".to_string()]);
         assert_eq!(rows("CapabilityInvoke", &wrapped), direct);
         let search = json!({ "name": "WebSearch", "input": { "query": "rust async" } });
         let preview = preview_tool_input("CapabilityInvoke", &search);
         let kind = ToolKind::from_preview(&preview, &preview_summary(&preview));
         let group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
-        assert_eq!(plain(&group.lines(60, Duration::ZERO)), vec!["⠋ Search \"rust async\" on the web".to_string()]);
+        assert_eq!(plain(&group.lines(60, Duration::ZERO)), vec!["⠋ Search(\"rust async\" on the web)".to_string()]);
     }
 
     #[test]
@@ -3276,13 +3273,13 @@ mod tests {
 
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
-            vec!["⠋ Search \"rust async\" on the web".to_string()]
+            vec!["⠋ Search(\"rust async\" on the web)".to_string()]
         );
 
         let body = format_tool_result_from_raw("WebSearch", "raw search result", false);
         assert!(group.complete("a", Outcome::from_result(false, &body, "")));
         let lines = group.lines(60, Duration::ZERO);
-        assert_eq!(plain(&lines), vec!["✓ Search \"rust async\" on the web".to_string()]);
+        assert_eq!(plain(&lines), vec![done("Search(\"rust async\" on the web)")]);
         assert_eq!(lines[0].spans[0].style.fg, Some(super::palette::TOOL_OK));
     }
 
@@ -3297,7 +3294,7 @@ mod tests {
         let lines = group.lines(100, Duration::ZERO);
         let rows = plain(&lines);
         let text = rows.join("\n");
-        assert!(rows[0].starts_with("✗ Spawn "), "{text}");
+        assert!(rows[0].starts_with(&failed_call("Spawn(")), "{text}");
         assert!(rows[0].ends_with("declined — kept inline") && text.contains(reason), "{text}");
         // A policy verdict is not a failure: it does not say so, and its ✗ is
         // dimmed rather than red.
@@ -3309,7 +3306,7 @@ mod tests {
         let body = format_tool_result_from_raw("Agent", "execution error: child died", true);
         failed.complete("b", Outcome::from_result(true, &body, "child died"));
         let rows = plain(&failed.lines(100, Duration::ZERO));
-        assert!(rows[0].starts_with("✗ Spawn ") && rows[0].ends_with("failed"), "{rows:?}");
+        assert!(rows[0].starts_with(&failed_call("Spawn(")) && rows[0].ends_with("failed"), "{rows:?}");
     }
 
     #[test]
@@ -3332,7 +3329,7 @@ mod tests {
         // names the helper and, once the poller has a manifest, its live row.
         assert_eq!(
             plain(&group.lines(100, Duration::ZERO)),
-            vec!["⠋ Spawn robie [worker] (gpt-5.1 high)".to_string()]
+            vec!["⠋ Spawn(robie [worker] (gpt-5.1 high))".to_string()]
         );
         assert!(group.set_spawn_progress(&[(
             "a".to_string(),
@@ -3341,8 +3338,8 @@ mod tests {
         assert_eq!(
             plain(&group.lines(100, Duration::ZERO)),
             vec![
-                "⠋ Spawn robie [worker] (gpt-5.1 high)".to_string(),
-                "  └ 12 tool uses · 1m 20s · Read · src/main.rs".to_string(),
+                "⠋ Spawn(robie [worker] (gpt-5.1 high))".to_string(),
+                result("12 tool uses · 1m 20s · Read · src/main.rs"),
             ]
         );
         // The same row again must not rewrite anything: the cell repaints
@@ -3361,8 +3358,8 @@ mod tests {
         assert_eq!(
             plain(&group.lines(100, Duration::ZERO)),
             vec![
-                "✓ Spawn robie [worker] (gpt-5.1 high)".to_string(),
-                "  └ Investigate the flaky orchestration test".to_string(),
+                done("Spawn(robie [worker] (gpt-5.1 high))"),
+                result("Investigate the flaky orchestration test"),
             ]
         );
     }
@@ -3424,10 +3421,10 @@ mod tests {
         assert_eq!(
             plain(&group.lines(100, Duration::ZERO)),
             vec![
-                "⠋ Spawn scout".to_string(),
-                "  └ 3 tool uses · 9s · reading".to_string(),
-                "⠋ Spawn verifier".to_string(),
-                "  └ 1 tool use · 4s · thinking".to_string(),
+                "⠋ Spawn(scout)".to_string(),
+                result("3 tool uses · 9s · reading"),
+                "⠋ Spawn(verifier)".to_string(),
+                result("1 tool use · 4s · thinking"),
             ]
         );
 
@@ -3440,9 +3437,9 @@ mod tests {
         assert_eq!(
             plain(&group.lines(100, Duration::ZERO)),
             vec![
-                "⠋ Spawn scout".to_string(),
-                "  └ 3 tool uses · 9s · reading".to_string(),
-                "⠋ Spawn verifier".to_string(),
+                "⠋ Spawn(scout)".to_string(),
+                result("3 tool uses · 9s · reading"),
+                "⠋ Spawn(verifier)".to_string(),
             ]
         );
     }
@@ -3587,7 +3584,7 @@ mod tests {
             plain(&failed.lines(80, Duration::ZERO)),
             vec![
                 "• Failed background bash".to_string(),
-                "  └ [exit 1]".to_string(),
+                result("[exit 1]"),
                 "    traceback line".to_string(),
             ]
         );
@@ -3639,13 +3636,13 @@ mod tests {
         group.mark_failed();
 
         let lines = plain(&group.lines(140, Duration::ZERO));
-        let why = format!("  └ {}", super::super::strings::TOOL_CALL_INTERRUPTED);
+        let why = result(super::super::strings::TOOL_CALL_INTERRUPTED);
         assert_eq!(
             lines,
             vec![
-                edge("✗ Edit src/a.rs", "failed", 140),
+                edge(&failed_call("Edit(src/a.rs)"), crate::tui::strings::TOOL_INTERRUPTED_RESULT, 140),
                 why.clone(),
-                edge("✗ Edit src/b.rs", "failed", 140),
+                edge(&failed_call("Edit(src/b.rs)"), crate::tui::strings::TOOL_INTERRUPTED_RESULT, 140),
                 why,
             ],
             "each interrupted edit says why"
@@ -3681,15 +3678,15 @@ mod tests {
         assert!(group.complete("w2", Outcome::from_result(true, &refused, "src/b.ts")));
 
         let lines = plain(&group.lines(140, Duration::ZERO));
-        assert_eq!(lines[0], edge("✓ Create src/a.ts", "+2 -0", 140), "{lines:?}");
-        let failed_row = edge("✗ Edit src/b.ts", "failed", 140);
+        assert_eq!(lines[0], edge(&done("Create(src/a.ts)"), "+2 -0", 140), "{lines:?}");
+        let failed_row = edge(&failed_call("Edit(src/b.ts)"), "failed", 140);
         let at = lines
             .iter()
             .position(|line| *line == failed_row)
             .expect("the refused write stands as a failure");
         let failed = &lines[at + 1];
         assert!(
-            failed.starts_with("  └ exists but has not been read in this conversation"),
+            failed.starts_with(&result("exists but has not been read in this conversation")),
             "the reason hangs under the path, not the path again: {failed}"
         );
         assert!(!failed.contains("invalid input") && !failed.contains("/Users/dev"), "{failed}");
@@ -3713,7 +3710,7 @@ mod tests {
         let ok = format_tool_result_from_raw("write_file", &created.to_string(), false);
         assert!(group.complete("w1", Outcome::from_result(false, &ok, "src/big.ts")));
         let lines = plain(&group.lines(120, Duration::ZERO));
-        assert_eq!(lines[0], edge("✓ Create src/big.ts", "+60 -0", 120), "{lines:?}");
+        assert_eq!(lines[0], edge(&done("Create(src/big.ts)"), "+60 -0", 120), "{lines:?}");
         assert!(
             lines.len() < 30,
             "a 60-line create is a head and a count, not 60 rows: {} rows",
@@ -3762,18 +3759,18 @@ mod tests {
         assert!(group.complete("m2", Outcome::from_result(true, &failed, "ui/shell.css")));
 
         let lines = plain(&group.lines(100, Duration::ZERO));
-        assert_eq!(lines[0], edge("✓ Edit ui/tokens.css", "+2 -1", 100), "the edited file keeps its counts");
-        let failed_row = edge("✗ Edit ui/shell.css", "failed", 100);
+        assert_eq!(lines[0], edge(&done("Edit(ui/tokens.css)"), "+2 -1", 100), "the edited file keeps its counts");
+        let failed_row = edge(&failed_call("Edit(ui/shell.css)"), "failed", 100);
         let at = lines.iter().position(|line| *line == failed_row).expect("the failed file stands");
         assert_eq!(
-            lines[at + 1], "  └ io error: edit[5] failed: old_string not found in file",
+            lines[at + 1], result("io error: edit[5] failed: old_string not found in file"),
             "the failed file stands with its reason: {lines:?}"
         );
         assert!(!lines.iter().any(|line| line.contains("+0 -0")), "{lines:?}");
     }
 
     #[test]
-    fn a_failed_edit_wears_a_cross_and_keeps_its_reason() {
+    fn a_failed_edit_uses_the_failure_mark_and_keeps_its_reason() {
         let preview = preview_tool_input(
             "Edit",
             &json!({
@@ -3790,8 +3787,8 @@ mod tests {
         assert_eq!(
             plain(&group.lines(80, Duration::ZERO)),
             vec![
-                edge("✗ Edit src/lib.rs", "failed", 80),
-                "  └ context mismatch".to_string(),
+                edge(&failed_call("Edit(src/lib.rs)"), "failed", 80),
+                result("context mismatch"),
                 "    try again".to_string(),
             ]
         );
@@ -3824,8 +3821,8 @@ mod tests {
         assert!(group.complete("a", Outcome::from_result(false, &a_body, "a.rs")));
 
         let rows = plain(&group.lines(80, Duration::ZERO));
-        assert_eq!(rows[0], edge("✓ Edit b.rs", "+2 -0", 80));
-        let a_row = rows.iter().position(|row| *row == edge("✓ Edit a.rs", "+1 -1", 80)).expect("a row");
+        assert_eq!(rows[0], edge(&done("Edit(b.rs)"), "+2 -0", 80));
+        let a_row = rows.iter().position(|row| *row == edge(&done("Edit(a.rs)"), "+1 -1", 80)).expect("a row");
         assert!(a_row > 0, "each edit is its own row, in the order the calls ran: {rows:?}");
     }
 
@@ -3850,12 +3847,17 @@ mod tests {
 
         assert_eq!(
             plain(&group.lines(80, Duration::ZERO))[0],
-            edge("✓ Edit old.rs → new.rs", "+0 -0", 80)
+            edge(&done("Edit(old.rs → new.rs)"), "+0 -0", 80)
         );
     }
 
     #[test]
     fn bash_command_text_uses_syntax_highlight_colors() {
+        let case = module_path!().split_once("::").expect("test module").1;
+        if !crate::tui::style::in_fresh_run(&format!("{case}::bash_command_text_uses_syntax_highlight_colors")) {
+            return;
+        }
+
         let preview = preview_tool_input(
             "Bash",
             &json!({ "command": "echo \"hello\" && cargo test --lib" }),
@@ -3866,7 +3868,7 @@ mod tests {
         let lines = group.lines(100, Duration::ZERO);
 
         assert!(
-            lines[0].spans.iter().skip(4).any(|span| span.style.fg.is_some()),
+            lines[0].spans.iter().any(|span| span.text.contains("cargo") && span.style.fg.is_some()),
             "command spans were {:?}",
             lines[0].spans
         );
@@ -3882,9 +3884,9 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                "✓ Run alpha beta gamma delta".to_string(),
+                done("Run(alpha beta gamma delta)"),
                 "    epsilon zeta eta theta".to_string(),
-                "  └ (no output)".to_string(),
+                result("(no output)"),
             ]
         );
     }
@@ -3897,17 +3899,17 @@ mod tests {
     fn a_multi_line_command_keeps_every_line_under_its_row() {
         let script = "python3 - <<'EOF'\nimport sys\n\nprint(sys.version)\nEOF";
         let mut group = ToolGroup::new(bash("a", script));
-        assert_eq!(plain(&group.lines(60, Duration::ZERO)), vec!["⠋ Run python3 - <<'EOF'".to_string()]);
+        assert_eq!(plain(&group.lines(60, Duration::ZERO)), vec!["⠋ Run(python3 - <<'EOF')".to_string()]);
         assert!(group.complete("a", ok("3.12.1")));
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
             vec![
-                edge("✓ Run python3 - <<'EOF'", "1 line", 60),
+                edge(&done("Run(python3 - <<'EOF')"), "1 line", 60),
                 "    import sys".to_string(),
                 String::new(),
                 "    print(sys.version)".to_string(),
                 "    EOF".to_string(),
-                "  └ 3.12.1".to_string(),
+                result("3.12.1"),
             ]
         );
     }
@@ -3927,12 +3929,12 @@ mod tests {
         };
         assert_eq!(command, "python3 - <<'EOF'\nimport sys\n print(sys.version)\nEOF");
         let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
-        assert_eq!(plain(&group.lines(200, Duration::ZERO)), vec!["⠋ Run python3 - <<'EOF'".to_string()]);
+        assert_eq!(plain(&group.lines(200, Duration::ZERO)), vec!["⠋ Run(python3 - <<'EOF')".to_string()]);
         assert!(group.complete("a", ok("3.12.1")));
         assert_eq!(group.steps()[0].target, "python3 - <<'EOF'");
         let finished = plain(&group.lines(200, Duration::ZERO));
         assert!(
-            finished[0].starts_with("✓ Run python3 - <<'EOF'") && !finished[0].contains("import sys"),
+            finished[0].starts_with(&done("Run(python3 - <<'EOF')")) && !finished[0].contains("import sys"),
             "{finished:?}"
         );
         assert_eq!(finished[1], "    import sys");
@@ -3943,16 +3945,16 @@ mod tests {
     /// still on the last column — and what hangs under a row starts on one
     /// column whatever the verb, the column the output's text starts on.
     #[test]
-    fn the_target_follows_its_verb_after_one_space() {
+    fn the_target_is_inside_the_call_parentheses() {
         let mut group = ToolGroup::new(bash("a", "cargo test"));
         assert!(group.complete("a", ok("ok")));
         group.push(read("b", "src/lib.rs"));
         assert_eq!(
             plain(&group.lines(40, Duration::ZERO)),
             vec![
-                edge("✓ Run cargo test", "1 line", 40),
-                "  └ ok".to_string(),
-                "⠋ Read src/lib.rs".to_string(),
+                edge(&done("Run(cargo test)"), "1 line", 40),
+                result("ok"),
+                "⠋ Read(src/lib.rs)".to_string(),
             ]
         );
         let finished = |kind: ToolKind| {
@@ -3966,9 +3968,9 @@ mod tests {
                 background: false,
             }),
             vec![
-                "✓ Run alpha beta gamma".to_string(),
+                done("Run(alpha beta gamma)"),
                 "    delta epsilon".to_string(),
-                "  └ (no output)".to_string(),
+                result("(no output)"),
             ]
         );
         assert_eq!(
@@ -3977,7 +3979,7 @@ mod tests {
                 detail: "alpha beta gamma delta".to_string(),
             }),
             vec![
-                "✓ Lookup alpha beta".to_string(),
+                done("Lookup(alpha beta)"),
                 "    gamma delta".to_string(),
             ]
         );
@@ -4000,13 +4002,13 @@ mod tests {
         assert_eq!(
             live,
             vec![
-                edge("✓ Run python3 - <<'PY'", "1 line", 60),
+                edge(&done("Run(python3 - <<'PY')"), "1 line", 60),
                 "    print(1)".to_string(),
                 "    print(2)".to_string(),
                 "    print(3)".to_string(),
                 "    print(4)".to_string(),
                 "    … +37 lines".to_string(),
-                "  └ 40".to_string(),
+                result("40"),
             ]
         );
         let bare = plain(&group.committed(60, &mut FoldIds::default(), FoldMode::Bare));
@@ -4014,7 +4016,7 @@ mod tests {
         assert_eq!(bare[1..], live[..], "a bare terminal commits what the live cell drew");
 
         let marked = plain(&group.committed(60, &mut FoldIds::default(), FoldMode::Markers));
-        assert_eq!(marked[2], "  └ … +42 lines", "the fold hides every row under the row");
+        assert_eq!(marked[2], result("… +42 lines"), "the fold hides every row under the row");
         assert!(
             marked.contains(&"    print(40)".to_string()) && marked.contains(&"    PY".to_string()),
             "the opened fold has the whole command: {marked:#?}"
@@ -4044,15 +4046,15 @@ mod tests {
                 r####"{"content":[{"type":"text","text":"### Result\nTook the viewport screenshot and saved it as page-1.png"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"structuredContent":null}"####,
             ),
             vec![
-                "✓ playwright · browser_take_screenshot".to_string(),
-                "  └ ### Result".to_string(),
+                done("playwright · browser_take_screenshot"),
+                result("### Result"),
                 "    Took the viewport screenshot and saved it as page-1.png".to_string(),
                 "    [image]".to_string(),
             ]
         );
         assert_eq!(
             call("mcp__playwright__browser_resize", r#"{"content":[],"structuredContent":null}"#),
-            vec!["✓ playwright · browser_resize".to_string()]
+            vec![done("playwright · browser_resize")]
         );
         let snapshot = (1..=300)
             .map(|n| format!("- generic [ref=e{n}]: row {n}"))
@@ -4063,7 +4065,7 @@ mod tests {
             "structuredContent": null,
         });
         let rows = call("mcp__playwright__browser_navigate", &page.to_string());
-        assert_eq!(rows[1], "  └ ### Page state", "{rows:#?}");
+        assert_eq!(rows[1], result("### Page state"), "{rows:#?}");
         assert_eq!(rows[2], "    - generic [ref=e1]: row 1", "{rows:#?}");
         assert!(rows[3].starts_with("    … +"), "{rows:#?}");
         assert!(rows.iter().all(|row| !row.contains("\"content\"")), "{rows:#?}");
@@ -4084,8 +4086,8 @@ mod tests {
         assert_eq!(
             plain(&group.lines(80, Duration::ZERO)),
             vec![
-                "✓ playwright · browser_navigate".to_string(),
-                "  └ ### Page state".to_string(),
+                done("playwright · browser_navigate"),
+                result("### Page state"),
                 "    - generic [ref=e1]: row 1".to_string(),
                 "    - generic [ref=e2]: ro".to_string(),
                 "    … +1 lines".to_string(),
@@ -4105,16 +4107,16 @@ mod tests {
             plain(&rows),
             vec![
                 String::new(),
-                edge("✓ Run ls -la", "1 line", 60),
-                "  └ … +1 lines".to_string(),
-                "  └ total 16".to_string(),
+                edge(&done("Run(ls -la)"), "1 line", 60),
+                result("… +1 lines"),
+                result("total 16"),
             ]
         );
         // 앞 빈 줄은 구간 밖이다.
         assert_eq!(rows[0].lead, None);
         assert_eq!(
             rows[1].lead.as_deref(),
-            Some("\u{1b}]7788;begin;0;collapsed,teaser=1;✓ Run ls -la 1 line\u{1b}\\")
+            Some(format!("\u{1b}]7788;begin;0;collapsed,teaser=1;{} 1 line\u{1b}\\", done("Run(ls -la)")).as_str())
         );
         assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
     }
@@ -4133,10 +4135,10 @@ mod tests {
             plain(&rows),
             vec![
                 String::new(),
-                edge("✓ Run ls", "1 line", 60),
-                "  └ x".to_string(),
-                edge("✓ Run pwd", "1 line", 60),
-                "  └ /tmp".to_string(),
+                edge(&done("Run(ls)"), "1 line", 60),
+                result("x"),
+                edge(&done("Run(pwd)"), "1 line", 60),
+                result("/tmp"),
             ]
         );
         assert!(rows.iter().all(|row| row.lead.is_none() && row.trail.is_none()));
@@ -4157,12 +4159,12 @@ mod tests {
             plain(&rows),
             vec![
                 String::new(),
-                edge("✓ Run ls", "1 line", 60),
-                "  └ … +1 lines".to_string(),
-                "  └ x".to_string(),
-                edge("✓ Run pwd", "1 line", 60),
-                "  └ … +1 lines".to_string(),
-                "  └ /tmp".to_string(),
+                edge(&done("Run(ls)"), "1 line", 60),
+                result("… +1 lines"),
+                result("x"),
+                edge(&done("Run(pwd)"), "1 line", 60),
+                result("… +1 lines"),
+                result("/tmp"),
             ]
         );
         // 호출마다 제 줄이 begin 을 물고(접힌 동안 보이는 밀도 줄 하나를 teaser 로
@@ -4170,12 +4172,12 @@ mod tests {
         assert_eq!(rows[0].lead, None);
         assert_eq!(
             rows[1].lead.as_deref(),
-            Some("\u{1b}]7788;begin;0;collapsed,teaser=1;✓ Run ls 1 line\u{1b}\\")
+            Some(format!("\u{1b}]7788;begin;0;collapsed,teaser=1;{} 1 line\u{1b}\\", done("Run(ls)")).as_str())
         );
         assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
         assert_eq!(
             rows[4].lead.as_deref(),
-            Some("\u{1b}]7788;begin;1;collapsed,teaser=1;✓ Run pwd 1 line\u{1b}\\")
+            Some(format!("\u{1b}]7788;begin;1;collapsed,teaser=1;{} 1 line\u{1b}\\", done("Run(pwd)")).as_str())
         );
         assert_eq!(rows[6].trail.as_deref(), Some("\u{1b}]7788;end;1\u{1b}\\"));
     }
@@ -4194,10 +4196,10 @@ mod tests {
             plain(&rows),
             vec![
                 String::new(),
-                edge("✓ Read README.md", "1 line", 60),
-                edge("✓ Run pwd", "1 line", 60),
-                "  └ … +1 lines".to_string(),
-                "  └ /tmp".to_string(),
+                edge(&done("Read(README.md)"), "1 line", 60),
+                edge(&done("Run(pwd)"), "1 line", 60),
+                result("… +1 lines"),
+                result("/tmp"),
             ]
         );
     }
@@ -4218,16 +4220,16 @@ mod tests {
             plain(&rows),
             vec![
                 String::new(),
-                edge("✓ Run seq", "9 lines", 60),
-                "  └ … +5 lines".to_string(),
-                "  └ line1".to_string(),
+                edge(&done("Run(seq)"), "9 lines", 60),
+                result("… +5 lines"),
+                result("line1"),
                 "    line2".to_string(),
                 "    … +5 lines".to_string(),
                 "    line8".to_string(),
                 "    line9".to_string(),
-                edge("✓ Run pwd", "1 line", 60),
-                "  └ … +1 lines".to_string(),
-                "  └ /tmp".to_string(),
+                edge(&done("Run(pwd)"), "1 line", 60),
+                result("… +1 lines"),
+                result("/tmp"),
             ]
         );
     }
@@ -4245,10 +4247,10 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                edge("✓ Run ls", "1 line", 60),
-                "  └ x".to_string(),
-                edge("✓ Run pwd", "1 line", 60),
-                "  └ /tmp".to_string(),
+                edge(&done("Run(ls)"), "1 line", 60),
+                result("x"),
+                edge(&done("Run(pwd)"), "1 line", 60),
+                result("/tmp"),
             ]
         );
     }
@@ -4298,8 +4300,8 @@ mod tests {
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
             vec![
-                edge("✓ Run seq 8", "8+ lines", 60),
-                "  └ line1".to_string(),
+                edge(&done("Run(seq 8)"), "8+ lines", 60),
+                result("line1"),
                 "    line2".to_string(),
                 "    … +5 lines".to_string(),
                 "    line7".to_string(),
@@ -4313,6 +4315,7 @@ mod tests {
 /// call's result at the right edge — never folded into `Ran N commands`.
 #[cfg(test)]
 mod row_tests {
+    use super::tests::{done, failed_call, result};
     use std::time::Duration;
 
     use runtime::message_stream::{
@@ -4419,8 +4422,8 @@ mod row_tests {
         assert_eq!(
             plain(&group.lines(WIDTH, Duration::ZERO)),
             vec![
-                edge("✓ Read src/app.py", "12 lines", WIDTH),
-                edge("✓ Search \"do_(GET|POST)\" in src", "1 match", WIDTH),
+                edge(&done("Read(src/app.py)"), "12 lines", WIDTH),
+                edge(&done("Search(\"do_(GET|POST)\" in src)"), "1 match", WIDTH),
             ]
         );
     }
@@ -4436,16 +4439,16 @@ mod row_tests {
         assert_eq!(
             rows,
             vec![
-                edge("✓ Run echo one", "1 line", WIDTH),
-                "  └ one".to_string(),
-                edge("✓ Run echo two", "1 line", WIDTH),
-                "  └ two".to_string(),
+                edge(&done("Run(echo one)"), "1 line", WIDTH),
+                result("one"),
+                edge(&done("Run(echo two)"), "1 line", WIDTH),
+                result("two"),
             ]
         );
     }
 
     #[test]
-    fn a_failed_command_wears_a_cross_and_names_its_exit_code() {
+    fn a_failed_command_uses_the_failure_mark_and_names_its_exit_code() {
         let mut group = ToolGroup::new(command("a", "cargo test"));
         let body = ToolResultBody::Bash(BashResult {
             exit_code: 101,
@@ -4455,8 +4458,8 @@ mod row_tests {
         });
         assert!(group.complete("a", Outcome::from_result(false, &body, "")));
         let rows = plain(&group.lines(WIDTH, Duration::ZERO));
-        assert_eq!(rows[0], edge("✗ Run cargo test", "exit 101", WIDTH));
-        assert_eq!(rows[1], "  └ error: test failed");
+        assert_eq!(rows[0], edge(&failed_call("Run(cargo test)"), "exit 101", WIDTH));
+        assert_eq!(rows[1], result("error: test failed"));
     }
 
     #[test]
@@ -4470,7 +4473,7 @@ mod row_tests {
             ('\u{2800}'..='\u{28ff}').contains(&glyph),
             "a running call spins a braille frame, got {glyph:?}"
         );
-        assert_eq!(chars.as_str().trim_end(), " Read README.md");
+        assert_eq!(chars.as_str().trim_end(), " Read(README.md)");
     }
 
     #[test]
@@ -4523,9 +4526,9 @@ mod row_tests {
         assert_eq!(
             plain(&lines),
             vec![
-                edge("✓ Edit src/app.py", "+1 -0", WIDTH),
-                "       1 + import json".to_string(),
-                "    1  2   TODOS = []".to_string(),
+                edge(&done("Edit(src/app.py)"), "+1 -0", WIDTH),
+                result("1 + import json"),
+                "    2   TODOS = []".to_string(),
             ]
         );
         let added = lines[0]
@@ -4576,11 +4579,11 @@ mod row_tests {
         assert_eq!(
             plain(&group.lines(WIDTH, Duration::ZERO)),
             vec![
-                edge("✓ Edit alpha.txt", "+2 -0", WIDTH),
-                "       1 + alpha one".to_string(),
-                "       2 + alpha two".to_string(),
-                edge("✓ Edit beta.txt", "+1 -0", WIDTH),
-                "       1 + beta one".to_string(),
+                edge(&done("Edit(alpha.txt)"), "+2 -0", WIDTH),
+                result("1 + alpha one"),
+                "    2 + alpha two".to_string(),
+                edge(&done("Edit(beta.txt)"), "+1 -0", WIDTH),
+                result("1 + beta one"),
             ]
         );
     }
@@ -4596,7 +4599,7 @@ mod row_tests {
         let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(
             plain(&group.lines(WIDTH, Duration::ZERO))[0],
-            edge(&format!("✓ Read src{sep}app.py"), "1 line", WIDTH)
+            edge(&done(&format!("Read(src{sep}app.py)")), "1 line", WIDTH)
         );
     }
 

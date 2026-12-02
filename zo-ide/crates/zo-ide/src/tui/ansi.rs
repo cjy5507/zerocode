@@ -39,8 +39,8 @@ pub enum Role {
 }
 
 impl Role {
-    /// This role's concrete colour in the default `terminal` theme, as the
-    /// codex look writes it. The marks look writes [`Self::terminal_ink`].
+    /// This role's fixed colour in the default `terminal` theme. The screen
+    /// writes [`Self::terminal_ink`], which keeps it outside the window.
     #[must_use]
     pub const fn terminal_color(self) -> Color {
         match self {
@@ -53,21 +53,17 @@ impl Role {
         }
     }
 
-    /// This role's colour in the default `terminal` theme in the look this
-    /// process draws — every road from a role to a terminal colour takes it
-    /// ([`Self::terminal_ink_in`]). `None` is the terminal's own ink (`39`).
+    /// This role's colour in the default `terminal` theme — every road from a
+    /// role to a terminal colour takes it ([`Self::terminal_ink_in`]). `None`
+    /// is the terminal's own ink (`39`).
     #[must_use]
     pub fn terminal_ink(self) -> Option<Color> {
-        self.terminal_ink_in(
-            super::style::current().style == super::style::TuiStyle::Marks,
-            super::palette::window_lifts_slot_colours(),
-        )
+        self.terminal_ink_in(super::palette::window_lifts_slot_colours())
     }
 
-    /// This role's colour under `terminal` in the marks look (`marks`) or the
-    /// codex look, in the ZeroCode window (`window`) or another terminal;
-    /// `None` is the terminal's own ink. Inline code is the blue slot in the
-    /// marks look: a theme's own inline-code colour, else its blue, which is
+    /// This role's colour under `terminal`, in the ZeroCode window (`window`)
+    /// or another terminal; `None` is the terminal's own ink. Inline code is
+    /// the blue slot: a theme's own inline-code colour, else its blue, which is
     /// also where the window puts Claude Code's inline code — a slot, so a
     /// change of the terminal's theme recolours it in place, and not the cyan
     /// of links. In the window the heading, the caret, the model's name and
@@ -77,14 +73,13 @@ impl Role {
     /// footer's mode marks (`Full Access`, `Plan mode`, a goal, a loop) are
     /// the only colour beside the model and the folder, and the heading and
     /// the caret are told by their weight, never by the colour of a caution.
-    /// Another terminal keeps their fixed colours; the codex look keeps
-    /// codex's, whose bytes it writes.
+    /// Another terminal keeps their fixed colours.
     #[must_use]
-    pub const fn terminal_ink_in(self, marks: bool, window: bool) -> Option<Color> {
+    pub const fn terminal_ink_in(self, window: bool) -> Option<Color> {
         match self {
-            Self::Code if marks => Some(Color::BLUE),
-            Self::Heading | Self::Caret | Self::Model | Self::Cwd if marks && window => None,
-            Self::Warning if marks && window => Some(super::palette::NOTICE_WARN),
+            Self::Code => Some(Color::BLUE),
+            Self::Heading | Self::Caret | Self::Model | Self::Cwd if window => None,
+            Self::Warning if window => Some(super::palette::NOTICE_WARN),
             other => Some(other.terminal_color()),
         }
     }
@@ -264,9 +259,7 @@ impl Style {
     fn resolved_for_level(mut self, ground: Ground, color_level: ColorLevel) -> Self {
         let keep_sgr_dim = self.sgr_dim;
         self.sgr_dim = false;
-        let use_named_theme = !super::theme::is_terminal()
-            && super::style::current().style == super::style::TuiStyle::Marks
-            && color_level != ColorLevel::Ansi16;
+        let use_named_theme = !super::theme::is_terminal() && color_level != ColorLevel::Ansi16;
         if !use_named_theme {
             self.fg = self.fg.and_then(lower_role_to_terminal);
             self.bg = self.bg.and_then(lower_role_to_terminal);
@@ -299,9 +292,7 @@ impl Style {
 
     fn resolve_terminal_fg(&mut self, palette: TerminalPalette, keep_sgr_dim: bool) {
         let explicit_bg = explicit_rgb(self.bg);
-        let marks_truecolor = !keep_sgr_dim
-            && palette.color_level() != ColorLevel::Ansi16
-            && super::style::current().style == super::style::TuiStyle::Marks;
+        let marks_truecolor = !keep_sgr_dim && palette.color_level() != ColorLevel::Ansi16;
         if marks_truecolor {
             if self.dim && self.fg.is_none() {
                 let ink = match explicit_bg {
@@ -1091,23 +1082,6 @@ mod tests {
         assert!(bytes.contains("\x1b[27m") && writer.leaves_blank());
     }
 
-    /// The codex look writes codex's bytes: inline code in cyan, as codex
-    /// writes it, under every theme. The blue slot is the marks look's
-    /// ([`super::Role::terminal_ink`]). A test process draws the codex look.
-    #[test]
-    fn inline_code_keeps_codex_cyan_in_the_codex_look() {
-        use super::super::style::{current, TuiStyle};
-        assert_eq!(current().style, TuiStyle::Codex);
-        let mut out = String::new();
-        write_spans(
-            &Line::new(vec![Span::new("x", Style::new().fg(Color::Role(super::Role::Code)))]),
-            &mut out,
-        );
-        assert_eq!(out, "\u{1b}[36;49mx");
-        assert_eq!(super::Role::Code.terminal_ink(), Some(Color::CYAN));
-        assert_eq!(super::Role::Link.terminal_ink(), Some(Color::CYAN));
-    }
-
     #[test]
     fn plain_spans_emit_no_escapes() {
         let mut out = String::new();
@@ -1300,35 +1274,5 @@ mod background_tests {
         let mut out = String::new();
         write_spans_for_palette(&line, None, &mut out);
         assert_eq!(out, "\u{1b}[32;48;2;48;48;48mx");
-    }
-
-    #[test]
-    fn codex_look_keeps_sgr_dim_even_with_a_palette() {
-        use crate::tui::palette::{ColorLevel, TerminalPalette};
-
-        let horizon = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::TrueColor);
-        let line = Line::new(vec![Span::dim("12 lines")]);
-        let mut out = String::new();
-        write_spans_for_palette(&line, Some(horizon), &mut out);
-        assert_eq!(out, "\u{1b}[2m12 lines");
-    }
-
-    #[test]
-    fn codex_look_keeps_ansi_slot_bytes_even_with_sixteen_colours() {
-        use crate::tui::palette::{ColorLevel, TerminalPalette};
-
-        let mut slots = [None; 16];
-        slots[6] = Some((42, 161, 152));
-        let solarized = TerminalPalette::new((101, 123, 131), (253, 246, 227), ColorLevel::TrueColor)
-            .with_ansi16(slots);
-
-        for style in [Style::new().fg(Color::CYAN), Style::new().fg(Color::CYAN).dim()] {
-            let line = Line::new(vec![Span::new("x", style)]);
-            let mut with_palette = String::new();
-            let mut without_palette = String::new();
-            write_spans_for_palette(&line, Some(solarized), &mut with_palette);
-            write_spans_for_palette(&line, None, &mut without_palette);
-            assert_eq!(with_palette, without_palette);
-        }
     }
 }

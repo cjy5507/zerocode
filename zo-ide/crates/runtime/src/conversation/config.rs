@@ -477,9 +477,7 @@ where
         self.max_stop_loops = max_stop_loops;
     }
 
-    /// Mark this runtime as an autonomous surface: nobody is present to answer
-    /// a mid-run question, so the turn-end gate also lints question endings.
-    /// Hosts set it for headless one-shots; interactive sessions leave it off.
+    /// Mark a main session's autonomous turn for the host and the sync loop.
     pub fn set_autonomous_surface(&mut self, autonomous: bool) {
         self.autonomous_surface = autonomous;
     }
@@ -498,26 +496,6 @@ where
     /// starts over as unattended, which is the safe default.
     pub fn set_attendance(&mut self, attendance: Attendance) {
         self.attendance = attendance;
-    }
-
-    /// Install (or clear) the count of this session's background work still
-    /// out — [`super::BackgroundWorkProbe`]. Set by the host every turn beside
-    /// the attendance, for the same reason: a rebuilt runtime starts without
-    /// one, which reads as "nothing will come back".
-    pub fn set_background_work_probe(&mut self, probe: Option<super::BackgroundWorkProbe>) {
-        self.background_work = probe;
-    }
-
-    /// A person is at the keyboard and this session has background work out
-    /// that the host will bring back as a message: all that is left of the
-    /// turn may be those results, and waiting for them in-turn only keeps the
-    /// person from talking (t-11354).
-    pub(super) fn waits_on_background_work(&self) -> bool {
-        self.attendance == Attendance::Attended
-            && self
-                .background_work
-                .as_ref()
-                .is_some_and(|probe| probe() > 0)
     }
 
     /// The refusal ladder's switching mode for the turns this runtime runs

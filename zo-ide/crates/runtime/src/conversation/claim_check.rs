@@ -1,6 +1,5 @@
-//! Completion claims beside the tool results of the same turn. The existing
-//! r43 gate owns the turn-end seam; this reader only prepares a bounded,
-//! provenance-preserving question for the Jev seat.
+//! Read completion claims alongside tool results from the same turn for Jev.
+//! Replay and project rules can also reconstruct the retired completion check.
 //!
 //! What a claim is, what code settles before a question and what the one
 //! request carries live in the core since t-11349 (`zerocode_core::jev::claim`),
@@ -61,8 +60,9 @@ pub fn scan(turn: &[ConversationMessage], final_text: &str) -> Vec<ClaimCandidat
     zerocode_core::jev::claim::scan(&evidence, final_text)
 }
 
-/// r43's existing completion screen over this turn's exact observed edits
-/// and green checks, for a replay to count its false asks on the same turns.
+/// r43's completion screen over this turn's exact observed edits and green
+/// checks, for a replay to count its false asks on the same turns. The
+/// turn-end gate no longer asks on it; the screen stays for this count.
 #[must_use]
 pub fn r43_would_reprompt(turn: &[ConversationMessage], final_text: &str) -> bool {
     let mut inputs: HashMap<&str, &str> = HashMap::new();

@@ -42,7 +42,7 @@ use super::agents;
 use super::bell;
 use super::transcript;
 use super::tty;
-use super::ansi::{char_width, Line, Style};
+use super::ansi::{Line, Style};
 use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::chunking::COMMIT_TICK;
@@ -52,7 +52,7 @@ use super::fast;
 use super::folds::{FoldIds, FoldMode};
 use super::input::TerminalEvents;
 use super::footer_hints::{EnterKey, FooterHints, HintMode, SHORTCUTS_CHAR, WARNINGS_FUNCTION_KEY};
-use super::models::{self, ModelChoice};
+use super::models;
 use super::model_menu::{self, ModelMenu};
 use crate::session::model_setup::{ModelSetup, SelectionScope};
 use super::painter::{Painter, MIN_ROWS};
@@ -68,7 +68,7 @@ use super::slash;
 use super::start;
 use super::summary::{self, SessionSummary};
 use super::thinking;
-use super::tools::{Explored, Outcome, RetryKey, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind};
+use super::tools::{Outcome, RetryKey, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind};
 use super::view::{
     self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
     STATUS_DETAILS_DEFAULT_MAX_LINES,
@@ -85,7 +85,7 @@ use crate::ide::events::{self, PromptKind};
 use crate::ide::prompt::PendingPrompt;
 use crate::ide::reporter::HookReporter;
 use crate::ide::run_loop::ExitReason;
-use crate::session::plain_session::{LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem};
+use crate::session::plain_session::{HarnessDisplay, LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem};
 use crate::session::route_fact::{RouteFact, RouteFactReceiver};
 use crate::session::file_search::{FileSearchManager, FileSearchResult};
 use tools::{MentionAnswer, MentionAsk, MentionCandidate, MentionRerank, MentionSurface};
@@ -169,15 +169,14 @@ fn worktree_context_of(cwd: &Path, branch: &str) -> Option<String> {
 
 /// The footer's location for the session in `cwd_path`, shown as `cwd`: the
 /// folder with `ZeroCode`'s worktree identity before it when the checkout has
-/// one, and — in the marks look — an ordinary checkout's branch after it,
+/// one, and an ordinary checkout's branch after it,
 /// `~/work/acme-api (fix/blank-lines)`. Measured where a session is attached
 /// and where a turn ends, never from paint.
 fn session_location(cwd_path: &Path, cwd: &str) -> String {
     let branch = checked_out_branch(cwd_path);
     let context = branch.as_deref().and_then(|branch| worktree_context_of(cwd_path, branch));
     let location = view::footer_location(cwd, context.as_deref());
-    let marks = super::style::current().style == super::style::TuiStyle::Marks;
-    match branch.filter(|_| marks && context.is_none()) {
+    match branch.filter(|_| context.is_none()) {
         Some(branch) => format!("{location} ({branch})"),
         None => location,
     }
@@ -224,12 +223,6 @@ fn run_due_commit_ticks(
 /// 두 실행의 화면 타이밍을 같은 방식으로 비교하기 위해서다.
 const PROFILE_TOOL_RESULTS_ENV: &str = "ZO_PROFILE_TOOL_RESULTS";
 static PROFILE_TOOL_RESULTS: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-
-/// `/model` 피커 2단계의 사다리 — forge `Effort::ALL` 을 순서 그대로 전부.
-///
-/// codex 는 이 두 단계(`Select Model and Effort`)가 effort 를 고르는 **유일한**
-/// 자리다. zo 도 그렇다 — `/effort` 는 이 라운드에서 없앴다.
-const PICKER_EFFORTS: &[Effort] = Effort::ALL;
 
 /// TUI 가 열릴 수 있는 화면인지. 아니면 호출자가 파이프 경로로 되돌린다.
 #[must_use]
@@ -424,34 +417,6 @@ enum ParkedScreen {
     Question(view::Question),
 }
 
-/// `/model` 피커의 단계. 캡처의 제목이 "Select Model **and Effort**" 이므로
-/// 모델을 고른 뒤 같은 문법으로 effort 를 잇는다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Model,
-    Effort,
-}
-
-/// 떠 있는 `/model` 피커 — 목록·화면·단계.
-enum ModelPicker {
-    Codex(Box<ClassicModelPicker>),
-    Marks(Box<ModelMenu>),
-}
-
-impl ModelPicker {
-    fn view(&self) -> &Picker {
-        match self { Self::Codex(picker) => &picker.view, Self::Marks(menu) => &menu.view }
-    }
-}
-
-struct ClassicModelPicker {
-    models: Vec<ModelChoice>,
-    view: Picker,
-    stage: Stage,
-    /// 1단계에서 고른 모델. 2단계에서 effort 와 함께 확정된다.
-    chosen: Option<String>,
-}
-
 /// 떠 있는 `/permissions` 피커 — codex의 approval preset 행을 기존 zo 권한
 /// 모드로 되돌릴 매핑을 함께 든다.
 struct PermissionPicker {
@@ -587,7 +552,7 @@ enum KeyOutcome {
 /// the composer's place. One at a time.
 enum FooterView {
     Shortcuts,
-    Warnings(warnings::Viewer),
+    Page(warnings::Viewer),
 }
 
 /// 화면 쪽 상태 전부.
@@ -695,8 +660,10 @@ struct Ui {
     /// from live progress rows: a fast child may finish between watcher polls.
     turn_agent_count: usize,
     turn_tally: TurnTally,
+    /// The matching runtime notice immediately after a compact permission result.
+    displayed_mode_notice: Option<(u64, String)>,
     /// The checks the harness saw pass after this turn's last edit, for the
-    /// row the turn ends on (the marks look; codex's look commits a row each).
+    /// row the turn ends on.
     turn_checks: Vec<String>,
     /// The rows this conversation's turns ended on, oldest first ([`EndRow`]).
     end_rows: Vec<EndRow>,
@@ -714,10 +681,6 @@ struct Ui {
     /// 턴이 끝나면 풀 일.
     deferred: Vec<Deferred>,
     status: Option<Status>,
-    /// Ordinary foreground-tool context, used whenever no sub-agent rows are
-    /// active. Kept outside [`Status`] so a watcher snapshot can temporarily
-    /// take over the detail area without losing the tool text beneath it.
-    tool_status_detail: Option<String>,
     /// Latest owned snapshot from the asynchronous manifest/transcript watcher.
     /// Paint code only formats these values; it never performs I/O.
     subagent_progress: Vec<SubagentProgress>,
@@ -747,7 +710,9 @@ struct Ui {
     /// moves the wire, cleared when the turn ends.
     route_fact: Option<RouteFact>,
     parked: Option<Parked>,
-    picker: Option<ModelPicker>,
+    /// 떠 있는 `/model` 메뉴.
+    picker: Option<Box<ModelMenu>>,
+    recent_models: Vec<String>,
     helper_model: Option<tools::HelperModel>,
     selection_scope: SelectionScope,
     helpers_available: bool,
@@ -757,31 +722,18 @@ struct Ui {
     /// 뷰포트 자리를 쓰므로 둘이 동시에 뜨는 일은 없다
     /// ([`Ui::open_resume_picker`] 가 먼저 확인한다).
     sessions: Option<sessions::SessionPicker>,
-    /// The empty conversation's page, until the first thing is said in it —
-    /// see [`start`]. The session's head row waits with it and is committed
-    /// when it ends ([`Ui::history`]).
     /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
-    /// The work in progress is said right under the transcript while the
-    /// composer keeps the floor ([`Ui::place`]) — the look's choice.
-    work_under_transcript: bool,
     /// A finished thinking block stands as one row
     /// ([`thinking::one_line`]) — the marks look's first step of `/thinking`.
     thinking_line: bool,
-    /// The thinking block being written shows the sentence it is writing on
-    /// the row under the working row ([`Ui::absorb_thinking_tail`]), and a
-    /// wait on the model is named from its second second — the marks look's.
-    thinking_tail: bool,
     /// The newest words of the turn's thinking so far, bounded
     /// ([`thinking::TAIL_KEEP_BYTES`]); empty once the answer or a call began.
     thinking_said: String,
     /// What the row under the working row shows of them, held for its dwell
     /// ([`thinking::HeldRow`]).
     thinking_row: thinking::HeldRow,
-    /// An answer's line shows as far as it has come while it is written
-    /// ([`MarkdownStream::showing_unfinished`]) — the marks look's.
-    unfinished_lines: bool,
     /// The turn's newest content is an answer's words, on screen: from the
     /// piece that draws a cell of them until a call, a thinking block, the
     /// stream's next phase, or anything said after them — a note, a result,
@@ -797,7 +749,7 @@ struct Ui {
     reasoning_about: Option<String>,
     start: Option<start::StartPage>,
     /// What was said before the page's first frame — a startup warning. On
-    /// the page while it stands, under the head row once it ends.
+    /// the page while it stands, above the first message once it ends.
     start_notes: Vec<Line>,
     session_scan: Option<tokio::sync::mpsc::Receiver<SessionScanResult>>,
     session_scan_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1261,6 +1213,7 @@ struct OpenOutcome {
 /// What a turn did, for the line it ends on (t-48216, t-135096).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TurnTally {
+    mode_hint_shown: bool,
     calls: usize,
     added: usize,
     removed: usize,
@@ -1367,16 +1320,7 @@ impl TurnTally {
     }
 }
 
-/// The rule a work turn ends on: `── 57s · 4 steps · +9 -1 ──…` — how
-/// long the whole turn took, how many calls it made (steps, as a fold counts
-/// them) and how many lines they changed,
-/// each part only when there is one, then the turn's agents, then `actions`
-/// (the conversation actions, when they ride in the divider). The marks look
-/// says it as a line, not a rule: `✓ Done in 57s · 4 steps · +9 -1` when
-/// clean, or factual outcome phrasing (`Ended in`, `Stopped in`,
-/// `Ended with error in`, with `failed` / `not run` / `interrupted` / `retried`
-/// counts) whenever tools failed, did not run, or the turn did not complete
-/// cleanly.
+/// The turn's elapsed time, step and change counts, outcome and available actions.
 fn turn_separator(
     width: usize,
     elapsed_seconds: u64,
@@ -1394,28 +1338,11 @@ fn turn_separator(
     if agent_count > 0 {
         parts.push(format!("agents {agent_count}"));
     }
-    let look = super::style::current();
-    if look.style == super::style::TuiStyle::Marks {
-        return marks_turn_separator(look, width, end_kind, tally, parts, actions, full_view_checks);
-    }
-    parts.extend(actions.iter().map(|action| (*action).to_string()));
-    let label = format!("── {} ", parts.join(" · "));
-    let mut clipped = String::new();
-    let mut label_width = 0usize;
-    for ch in label.chars() {
-        let cell_width = char_width(ch);
-        if label_width + cell_width > width {
-            break;
-        }
-        label_width += cell_width;
-        clipped.push(ch);
-    }
-    clipped.push_str(&"─".repeat(width.saturating_sub(label_width)));
-    Line::from_text(clipped).styled(Style::new().dim())
+    let width = super::style::current().reading_width(width);
+    turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
 }
 
-fn marks_turn_separator(
-    look: super::style::Look,
+fn turn_outcome_line(
     width: usize,
     end_kind: TurnEndKind,
     tally: &TurnTally,
@@ -1431,7 +1358,7 @@ fn marks_turn_separator(
     let not_run = tally.unresolved_not_run();
     let interrupted = tally.unresolved_interrupted();
     let retried = tally.retried;
-    let glyphs = look.style.glyphs();
+    let glyphs = super::style::glyphs();
     let (mark, mark_style, lead) = match end_kind {
         TurnEndKind::Error => (
             super::strings::TOOL_FAILED,
@@ -1464,8 +1391,7 @@ fn marks_turn_separator(
             super::strings::TURN_DONE_IN,
         ),
     };
-    let width = look.reading_width(width);
-    let mut spans = vec![super::ansi::Span::new(format!("{mark} "), mark_style)];
+    let mut spans = vec![Span::new(format!("{mark} "), mark_style)];
     // The lines changed in the green and red they take on the rows above
     // (안 2 「길잡이」); the rest of the words stay quiet.
     let changed = tally.changed_lines();
@@ -1516,6 +1442,9 @@ fn marks_turn_separator(
         spans = Line::new(spans).truncated(available).spans;
         spans.extend(outcome);
     }
+    // If every call was refused, the transcript can explain why, but this
+    // turn has no work to find, diff or rewind.
+    let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
     fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls)
 }
 
@@ -1575,33 +1504,6 @@ fn fit_end_actions(mut spans: Vec<super::ansi::Span>, width: usize, actions: &[&
 /// and stealing it would make an ordinary character unreachable.
 fn is_paste_image_key(key: &KeyEvent, ch: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && ch.eq_ignore_ascii_case(&'v')
-}
-
-/// One short line naming the tool now running, for the status detail.
-///
-/// Short on purpose. codex keeps its status header terse so the elapsed and
-/// interrupt hints stay on screen (`chatwidget/command_lifecycle.rs`), and its
-/// `update_inline_message` doc warns that verbose status prose gets truncated
-/// and hides them. The transcript already carries the full call; this line only
-/// has to answer "what is it doing right now".
-fn status_detail_for(kind: &ToolKind) -> String {
-    match kind {
-        // Its first line: the status is one row, and a heredoc's script is
-        // the transcript's to show.
-        ToolKind::Command { command, .. } => command.lines().next().unwrap_or_default().to_string(),
-        ToolKind::Edit { path, .. } => format!("editing {path}"),
-        ToolKind::Explore(items) => items
-            .first()
-            .map_or_else(|| "exploring".to_string(), explored_detail),
-        ToolKind::Plan(_) => "updating plan".to_string(),
-        ToolKind::WebSearch { detail } if detail.is_empty() => "searching the web".to_string(),
-        ToolKind::WebSearch { detail } => format!("searching the web for {}", super::strings::quoted(detail)),
-        ToolKind::WebFetch { url } => format!("fetching {}", super::strings::address_shown(url)),
-        ToolKind::Spawn { label, .. } => format!("spawning {label}"),
-        ToolKind::AgentResult { label, .. } => format!("agent result from {label}"),
-        ToolKind::Call { name, detail } if detail.is_empty() => super::strings::mcp_name_shown(name),
-        ToolKind::Call { name, detail } => format!("{} {detail}", super::strings::mcp_name_shown(name)),
-    }
 }
 
 /// One helper's live row inside its spawn cell — Claude Code's
@@ -1708,18 +1610,6 @@ fn subagent_event_arrived(before: &[SubagentProgress], after: &[SubagentProgress
                     previous.tool_calls != next.tool_calls || previous.activity != next.activity
                 })
         })
-}
-
-fn explored_detail(item: &Explored) -> String {
-    match item {
-        Explored::Read { name } => format!("reading {name}"),
-        Explored::List { path } => format!("listing {path}"),
-        Explored::Search { query, path: None } => format!("searching {}", super::strings::quoted(query)),
-        Explored::Search {
-            query,
-            path: Some(path),
-        } => format!("searching {} in {path}", super::strings::quoted(query)),
-    }
 }
 
 /// The kind an unattached result should be drawn as.
@@ -2114,13 +2004,9 @@ impl Ui {
         // known of it, where it said `Working` as for any other wait — or,
         // where a heading still stands and `Working` waits to follow it, that
         // waits instead.
-        if self.thinking_tail {
-            if let Some(status) = self.status.as_mut() {
-                if status.header == Status::DEFAULT_HEADER
-                    || status.waiting_header() == Some(Status::DEFAULT_HEADER)
-                {
-                    status.offer_header(Some(super::strings::THINKING));
-                }
+        if let Some(status) = self.status.as_mut() {
+            if status.header == Status::DEFAULT_HEADER || status.waiting_header() == Some(Status::DEFAULT_HEADER) {
+                status.offer_header(Some(super::strings::THINKING));
             }
         }
         let Some((_, Some(buffer))) = &self.reasoning_scan else {
@@ -2136,10 +2022,17 @@ impl Ui {
                 *slot = None;
             }
         }
-        self.reasoning_about = Some(heading.clone());
         if let Some(status) = self.status.as_mut() {
-            status.offer_header(Some(&heading));
+            // A plain sentence already appears under the marks status.
+            // Keep the body row and give its header the phase instead.
+            let header = if self.flags.show_thinking && !titled {
+                super::strings::THINKING
+            } else {
+                &heading
+            };
+            status.offer_header(Some(header));
         }
+        self.reasoning_about = Some(heading);
     }
 
     /// The sentence the thinking is writing, onto the row under the working
@@ -2154,7 +2047,7 @@ impl Ui {
     /// train of thought — and go when the answer or a call begins. Hidden
     /// thinking (`/thinking`) shows none.
     fn absorb_thinking_tail(&mut self, text: &str, done: bool) {
-        if !self.thinking_tail || !self.flags.show_thinking {
+        if !self.flags.show_thinking {
             return;
         }
         self.thinking_said.push_str(text);
@@ -2197,24 +2090,14 @@ impl Ui {
     /// so it answers at once, mid-turn or idle; the block already open keeps
     /// the setting it started with.
     fn toggle_thinking(&mut self) {
-        // The marks look steps through three: one row, the whole block, none.
-        let word = if super::style::current().style == super::style::TuiStyle::Marks {
-            let (shown, one_row, word) = match (self.flags.show_thinking, self.thinking_line) {
-                (true, true) => (true, false, super::strings::THINKING_WHOLE),
-                (true, false) => (false, false, super::strings::THINKING_HIDDEN),
-                (false, _) => (true, true, super::strings::THINKING_ONE_LINE),
-            };
-            self.flags.show_thinking = shown;
-            self.thinking_line = one_row;
-            word
-        } else {
-            self.flags.show_thinking = !self.flags.show_thinking;
-            if self.flags.show_thinking {
-                super::strings::THINKING_SHOWN
-            } else {
-                super::strings::THINKING_HIDDEN
-            }
+        // Three steps: one row, the whole block, none.
+        let (shown, one_row, word) = match (self.flags.show_thinking, self.thinking_line) {
+            (true, true) => (true, false, super::strings::THINKING_WHOLE),
+            (true, false) => (false, false, super::strings::THINKING_HIDDEN),
+            (false, _) => (true, true, super::strings::THINKING_ONE_LINE),
         };
+        self.flags.show_thinking = shown;
+        self.thinking_line = one_row;
         self.note(SystemLevel::Info, word);
     }
 
@@ -2309,11 +2192,6 @@ impl Ui {
         swallowed
     }
 
-    fn set_status_detail(&mut self, detail: Option<String>) {
-        self.tool_status_detail = detail;
-        self.refresh_status_details();
-    }
-
     /// Install the collector's latest in-memory snapshot. Agent rows take the
     /// bounded details area while any are live; the ordinary tool context is
     /// restored as soon as the snapshot becomes empty.
@@ -2381,11 +2259,6 @@ impl Ui {
                         .map(subagent_status_detail),
                 );
             }
-        } else if super::style::current().style != super::style::TuiStyle::Marks {
-            // The marks look names the running call on the live cell's own
-            // row, right above this one; said again here it was one command
-            // on two rows.
-            details.extend(self.tool_status_detail.iter().cloned());
         }
         if details.is_empty() && !self.thinking_said.is_empty() {
             // One row, cut to its room: the words never wrap, so the rows
@@ -2401,12 +2274,8 @@ impl Ui {
                 .map(|status| status.header.as_str())
                 .filter(|word| *word != Status::DEFAULT_HEADER && *word != super::strings::THINKING)
                 .unwrap_or_default();
-            let line = if super::style::current().style == super::style::TuiStyle::Marks {
-                thinking::without_headings(&self.thinking_said)
-                    .and_then(|said| self.thinking_row.offer(&said, columns, elapsed, above))
-            } else {
-                self.thinking_row.offer(&self.thinking_said, columns, elapsed, above)
-            };
+            let line = thinking::without_headings(&self.thinking_said)
+                .and_then(|said| self.thinking_row.offer(&said, columns, elapsed, above));
             details.extend(line);
         }
         if let Some(status) = self.status.as_mut() {
@@ -2494,7 +2363,6 @@ impl Ui {
         self.turn_checks.clear();
         self.end_rows.clear();
         self.status = None;
-        self.tool_status_detail = None;
         self.subagent_progress.clear();
         self.ledger_helpers.clear();
         self.subagent_wave = SubagentWave::default();
@@ -2589,6 +2457,12 @@ impl Ui {
             .or_else(|| self.recovery.as_ref().map(|view| view.lines(width, rows)))
     }
 
+    fn layout_footer_page(&mut self, width: usize) {
+        if let Some(FooterView::Page(viewer)) = &mut self.footer_view {
+            viewer.layout(width, usize::from(self.painter.popup_budget()));
+        }
+    }
+
     fn show_runtime_notices(&mut self) {
         // Catalog discoveries and warnings from a rebuilt runtime arrive between turns.
         for text in crate::runtime_support::drain_catalog_notices() {
@@ -2618,10 +2492,7 @@ impl Ui {
         let pager = self.pager_lines(pager_width, pager_rows);
         let shortcuts = matches!(self.footer_view, Some(FooterView::Shortcuts))
             .then(|| shortcuts::card(pager_width, self.turn_running()));
-        let warnings_page = match self.footer_view.as_mut() {
-            Some(FooterView::Warnings(viewer)) => Some(viewer.lines(pager_width, pager_rows)),
-            _ => None,
-        };
+        self.layout_footer_page(pager_width);
         let dialog = self.parked_dialog();
         let question = self
             .parked_question()
@@ -2688,10 +2559,10 @@ impl Ui {
             active: (!active.is_empty()).then_some(active.as_slice()),
             // Where an answer shows as it is written, the working row stands
             // aside while the answer's words come ([`Self::words_come`]).
-            tail_owns_slot: if self.unfinished_lines { self.words_come() } else { tail_owns_slot },
+            tail_owns_slot: self.words_come(),
             // So do the rows of a turn's work: the call that runs now is
             // the last of them, and a short pane must not cut it off.
-            active_keeps_newest: tail_owns_slot && self.unfinished_lines,
+            active_keeps_newest: tail_owns_slot,
             dialog,
             question,
             picker: self.overlay(),
@@ -2702,7 +2573,10 @@ impl Ui {
             popup: popup.as_ref(),
             mention: self.mentions.popup(),
             shortcuts: shortcuts.as_deref(),
-            warnings: warnings_page.as_deref(),
+            warnings: match &self.footer_view {
+                Some(FooterView::Page(viewer)) => Some(viewer.rows()),
+                _ => None,
+            },
             hints: self.footer_hints(),
             model: footer_model,
             effort: &display_effort,
@@ -2718,10 +2592,7 @@ impl Ui {
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
         };
-        let model_band = match &self.picker {
-            Some(ModelPicker::Marks(menu)) => Some(menu.focus_style),
-            _ => None,
-        };
+        let model_band = self.picker.as_ref().map(|menu| menu.focus_style);
         let built = view::build_with_model_band(&frame, model_band);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
@@ -2766,16 +2637,14 @@ impl Ui {
     /// a row lower than it lands.
     fn tail_continues_its_answer(&self, tail_owns_slot: bool) -> bool {
         tail_owns_slot
-            && self.unfinished_lines
             && matches!(&self.segment, Segment::Text(_, stream) if !stream.is_empty())
     }
 
     /// Put the built rows on the screen: the head sized for them — as a popup
     /// over the rows above it when `whole` — then painted and the cursor set.
     ///
-    /// Where the look asks for it ([`Ui::work_under_transcript`]) the rows
-    /// that say the work in progress stand under the transcript's last row —
-    /// without the gap row they open with when `dense` — and the rest keeps
+    /// The rows that say the work in progress stand under the transcript's
+    /// last row — without the gap row they open with when `dense` — and the rest keeps
     /// the floor: a turn reads from the person's words down while it runs,
     /// the way it stands once it is said.
     fn place(&mut self, built: view::Built, whole: bool, dense: bool) -> Option<(u16, u16)> {
@@ -2787,7 +2656,7 @@ impl Ui {
             self.flush_history();
             self.painter.set_popup_height(height);
         } else {
-            let mut work = if self.work_under_transcript { work_rows } else { 0 };
+            let mut work = work_rows;
             if work > 0 && dense && rows.first().is_some_and(|row| *row == Line::empty()) {
                 rows.remove(0);
                 work -= 1;
@@ -2828,12 +2697,10 @@ impl Ui {
         if lines.is_empty() {
             return;
         }
-        // The first thing said ends the empty conversation's page: the
-        // session's head row goes in above it, as it stood at boot before.
+        // The first message takes the place of the start page. Its pending
+        // notices still belong above that message.
         if self.start.is_some() {
             let notes = self.close_start_page();
-            let card = self.session_card_lines();
-            self.pending_history.extend(card);
             self.pending_history.extend(notes);
         }
         // A notice, a new message or an answer closes an open count before
@@ -2874,7 +2741,7 @@ impl Ui {
         let width = self.width();
         let compact = self.compact_turns() && group.uses_turns_live_rows();
         let mut lines = if compact {
-            group.turns_live_rows(width, Duration::ZERO, self.history_tail == HistoryTail::ToolCell)
+            group.turns_committed_rows(width, self.history_tail == HistoryTail::ToolCell)
         } else {
             group.committed(width, &mut self.folds, self.fold_mode)
         };
@@ -2982,7 +2849,7 @@ impl Ui {
     fn resize(&mut self, cols: u16, rows: u16) {
         self.painter.resize(cols, rows);
         let width = self.width();
-        if let Some(ModelPicker::Marks(menu)) = &mut self.picker { menu.resize(width); }
+        if let Some(menu) = &mut self.picker { menu.resize(width); }
         if let Segment::Text(_, stream) | Segment::Reasoning(_, stream) = &mut self.segment {
             stream.set_width(width);
         }
@@ -3004,14 +2871,25 @@ impl Ui {
         self.start_notes.extend(cells::system_cell(level, text, width));
     }
 
+    fn show_slash_input(&mut self, line: &str, command: &str) {
+        let (name, arg) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        let opens_panel = match Slash::from_word(name) {
+            Some(Slash::Model) => arg.trim().is_empty(),
+            Some(Slash::Harness) => true,
+            _ => false,
+        };
+        if !opens_panel {
+            self.user_cell(line);
+        }
+    }
+
     fn user_cell(&mut self, text: &str) {
         let width = self.width();
         self.record_transcript(ReplayItem::User(text.to_string()));
         let cell = cells::user_cell(text, width);
         // A band that closes on its own blank row is the gap before what
         // follows it.
-        let banded = super::style::current().style == super::style::TuiStyle::Marks
-            && cell.last().is_some_and(|row| row.spans.is_empty() && row.style != Style::new());
+        let banded = cell.last().is_some_and(|row| row.spans.is_empty() && row.style != Style::new());
         self.history(&cell);
         if banded {
             self.history_tail = HistoryTail::UserBand;
@@ -3147,7 +3025,7 @@ impl Ui {
     fn overlay(&self) -> Option<&Picker> {
         self.picker
             .as_ref()
-            .map(ModelPicker::view)
+            .map(|menu| &menu.view)
             .or_else(|| self.permissions.as_ref().map(|picker| &picker.view))
             .or_else(|| self.theme_picker.as_ref().map(|picker| &picker.view))
             .or_else(|| self.agents.as_ref().and_then(agents::Overview::picker))
@@ -3165,7 +3043,7 @@ impl Ui {
             || self.parked.is_some()
             || self.agents.is_some()
             || self.mentions.is_open()
-            || self.warnings_open()
+            || self.footer_page_open()
         {
             return None;
         }
@@ -3295,8 +3173,8 @@ impl Ui {
                     self.parked_key(*key);
                     return KeyOutcome::Nothing;
                 }
-                if self.warnings_open() {
-                    self.warnings_key(*key);
+                if self.footer_page_open() {
+                    self.footer_page_key(*key);
                     return KeyOutcome::Nothing;
                 }
                 let outcome = self.idle_key(*key);
@@ -3327,7 +3205,7 @@ impl Ui {
             || self.parked.is_some()
             || self.agents.is_some()
             || self.transcript.is_some()
-            || self.warnings_open()
+            || self.footer_page_open()
         {
             self.mentions.close();
             self.file_search.on_user_query("");
@@ -3700,7 +3578,7 @@ impl Ui {
             || self.permissions.is_some()
             || self.theme_picker.is_some()
             || self.parked.is_some()
-            || self.warnings_open()
+            || self.footer_page_open()
         {
             return;
         }
@@ -3764,7 +3642,6 @@ impl Ui {
         FooterHints {
             mode,
             warnings: self.warnings.count(),
-            transcript_keys: running && !overlay,
         }
     }
 
@@ -3856,22 +3733,16 @@ impl Ui {
         {
             return;
         }
-        self.footer_view = Some(FooterView::Warnings(self.warnings.viewer()));
+        self.footer_view = Some(FooterView::Page(self.warnings.viewer()));
     }
 
-    /// `/help`: the `?` card, printed into the transcript whole.
+    /// `/help`: the `?` card, under the field as `?` opens it.
     fn help_card(&mut self) {
-        if super::style::current().style == super::style::TuiStyle::Marks {
-            self.footer_view = Some(FooterView::Shortcuts);
-            return;
-        }
-        let mut card = vec![Line::empty()];
-        card.extend(shortcuts::card(self.width(), self.turn_running()));
-        self.history(&card);
+        self.footer_view = Some(FooterView::Shortcuts);
     }
 
-    fn warnings_key(&mut self, key: KeyEvent) {
-        let Some(FooterView::Warnings(viewer)) = self.footer_view.as_mut() else {
+    fn footer_page_key(&mut self, key: KeyEvent) {
+        let Some(FooterView::Page(viewer)) = self.footer_view.as_mut() else {
             return;
         };
         if viewer.key(key) == warnings::Outcome::Close {
@@ -3879,8 +3750,8 @@ impl Ui {
         }
     }
 
-    fn warnings_open(&self) -> bool {
-        matches!(self.footer_view, Some(FooterView::Warnings(_)))
+    fn footer_page_open(&self) -> bool {
+        matches!(self.footer_view, Some(FooterView::Page(_)))
     }
 
     // ------------------------------------------------------------------
@@ -3902,21 +3773,13 @@ impl Ui {
             );
             return;
         }
-        if super::style::current().style == super::style::TuiStyle::Marks {
-            let setup = ModelSetup {
-                chose_lead: false, chose_helper: false, model: self.model.clone(),
-                effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
-                helper: self.helper_model.clone(),
-                scope: self.selection_scope,
-            };
-            self.picker = Some(ModelPicker::Marks(Box::new(ModelMenu::new(models, setup, self.helpers_available, self.width()))));
-        } else {
-            let models = models.into_iter().map(|item| item.choice).collect::<Vec<_>>();
-            let view = Self::model_view(&models, &self.model);
-            self.picker = Some(ModelPicker::Codex(Box::new(ClassicModelPicker {
-                models, view, stage: Stage::Model, chosen: None,
-            })));
-        }
+        let setup = ModelSetup {
+            chose_lead: false, chose_helper: false, model: self.model.clone(),
+            effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
+            helper: self.helper_model.clone(),
+            scope: self.selection_scope,
+        };
+        self.picker = Some(Box::new(ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width())));
     }
 
     /// 고른 모델·effort 를 **화면에** 즉시 세운다 — codex
@@ -4020,7 +3883,12 @@ impl Ui {
     /// Provider model id를 표시 이름과 transient fast 토큰으로 나눈다.
     fn sync_model_display(&mut self, model: &str) {
         let (model, fast) = fast::display(model);
-        self.model = model;
+        if self.model.eq_ignore_ascii_case(&model) {
+            self.model = model;
+        } else {
+            self.recent_models.retain(|used| !used.eq_ignore_ascii_case(&self.model));
+            self.recent_models.push(std::mem::replace(&mut self.model, model));
+        }
         self.fast = fast;
         // A pick (or a session resync) is the setting again; a swap that is
         // still on the wire announces itself anew with the next request.
@@ -4053,130 +3921,27 @@ impl Ui {
         Some(self.fast)
     }
 
-    /// 1단계 화면. `(current)` 는 지금 모델, `(default)` 는 zo 가 인자 없이
-    /// 띄우는 모델이다 — 캡처의 codex 피커가 쓰는 그 두 표시다.
-    fn model_view(models: &[ModelChoice], current: &str) -> Picker {
-        let default = crate::cli_args::resolve_model_alias(crate::DEFAULT_MODEL);
-        let mut selected = 0;
-        let rows = models
-            .iter()
-            .enumerate()
-            .map(|(index, model)| {
-                let mut label = model.id.clone();
-                if model.id.eq_ignore_ascii_case(current) {
-                    label.push_str(" (current)");
-                    selected = index;
-                } else if model.id.eq_ignore_ascii_case(&default) {
-                    label.push_str(" (default)");
-                }
-                let unlisted = model.unlisted_since.map(models::local_clock);
-                PickerRow {
-                    label,
-                    description: unlisted.as_deref().map_or_else(
-                        || model.description.clone(),
-                        super::strings::unlisted_since,
-                    ),
-                    // A row Enter does not take as itself is dimmed, and its
-                    // description says why (t-71998).
-                    dim: unlisted.is_some() || model.pick != models::Pick::Takes,
-                }
-            })
-            .collect();
-        Picker {
-            title: "Select Model and Effort".to_string(),
-            title_style: Style::new().bold(),
-            note: "Only providers with credentials are listed — /model <alias> switches directly."
-                .to_string(),
-            rows,
-            selected,
-            footer: PICKER_FOOTER.to_string(),
-            preview: Vec::new(),
-        }
-    }
-
-    /// 2단계 화면 — forge 사다리 여덟 단을 순서 그대로.
-    ///
-    /// `off · low · medium · high · xhigh · max · ultra · smart`
-    /// (`crates/zo-ide/src/effort.rs::Effort::ALL`). 지금 값에 `(current)`,
-    /// 기본값(`plain_session::DEFAULT_EFFORT` = high)에 `(default)` — 모델
-    /// 1단계와 같은 표기다.
-    fn effort_view(model: &str, current: Option<Effort>) -> Picker {
-        let selected = current
-            .and_then(|effort| PICKER_EFFORTS.iter().position(|level| *level == effort))
-            .unwrap_or_else(|| {
-                PICKER_EFFORTS
-                    .iter()
-                    .position(|level| *level == crate::session::plain_session::DEFAULT_EFFORT)
-                    .unwrap_or(0)
-            });
-        Picker {
-            title: "Select Reasoning Effort".to_string(),
-            title_style: Style::new().bold(),
-            note: format!("{model} — this effort applies to every turn from here on."),
-            rows: PICKER_EFFORTS
-                .iter()
-                .enumerate()
-                .map(|(index, effort)| {
-                    let mut label = effort.canonical().to_string();
-                    if index == selected {
-                        label.push_str(" (current)");
-                    } else if *effort == crate::session::plain_session::DEFAULT_EFFORT {
-                        label.push_str(" (default)");
-                    }
-                    PickerRow {
-                        label,
-                        description: effort_description(*effort).to_string(),
-                        dim: false,
-                    }
-                })
-                .collect(),
-            selected,
-            footer: PICKER_FOOTER.to_string(),
-            preview: Vec::new(),
-        }
-    }
-
     fn paste_model_query(&mut self, text: &str) -> bool {
-        if let Some(ModelPicker::Marks(menu)) = &mut self.picker {
+        if let Some(menu) = &mut self.picker {
             menu.paste(text);
             return true;
         }
         false
     }
 
-    /// 피커가 떠 있는 동안의 키 — ↑↓ 와 숫자 둘 다, enter 확정 / esc 뒤로.
+    /// 메뉴가 떠 있는 동안의 키 — 메뉴가 받는다.
     fn picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
-        if let Some(ModelPicker::Marks(menu)) = &mut self.picker {
-            match menu.key(key) {
-                model_menu::Action::Stay => {}
-                model_menu::Action::Close => self.picker = None,
-                model_menu::Action::Note(reason) => self.note(SystemLevel::Info, &reason),
-                model_menu::Action::Apply(setup) => {
-                    self.picker = None;
-                    return KeyOutcome::Chosen(setup);
-                }
-            }
+        let Some(menu) = &mut self.picker else {
             return KeyOutcome::Nothing;
-        }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let mut confirm = false;
-        if let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() {
-            match key.code {
-                KeyCode::Up => picker.view.up(),
-                KeyCode::Down => picker.view.down(),
-                KeyCode::Char(ch) if ch.is_ascii_digit() => {
-                    let digit = ch.to_digit(10).unwrap_or(0) as usize;
-                    confirm = picker.view.select_number(digit);
-                }
-                KeyCode::Enter => confirm = true,
-                _ => {}
+        };
+        match menu.key(key) {
+            model_menu::Action::Stay => {}
+            model_menu::Action::Close => self.picker = None,
+            model_menu::Action::Note(reason) => self.note(SystemLevel::Info, &reason),
+            model_menu::Action::Apply(setup) => {
+                self.picker = None;
+                return KeyOutcome::Chosen(setup);
             }
-        }
-        if confirm {
-            return self.confirm_picker();
-        }
-        if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
-            self.retreat_picker();
         }
         KeyOutcome::Nothing
     }
@@ -4281,7 +4046,7 @@ impl Ui {
         // A named theme this screen draws stays when the terminal's theme
         // changes; where the look or the colour depth keeps it off the
         // screen, the terminal's colours show and there is nothing to say.
-        let pinned = !original.is_terminal() && theme_unseen_here().is_none();
+        let pinned = !original.is_terminal() && named_theme_visible_here();
         let rows = theme_picker_rows(&entries, &original.name, pinned);
         let selected = entries
             .iter()
@@ -4459,55 +4224,11 @@ impl Ui {
             .err()
             .map(|error| error.to_string());
         let env_theme = std::env::var(super::theme::THEME_ENV).ok();
-        let unseen = theme_unseen_here();
-        let (level, text) = theme_chosen_note(theme, not_saved.as_deref(), unseen, env_theme.as_deref());
+        let visible = named_theme_visible_here();
+        let (level, text) = theme_chosen_note(theme, not_saved.as_deref(), visible, env_theme.as_deref());
         self.note(level, &text);
-        if theme != drawn_in && unseen.is_none() {
+        if theme != drawn_in && visible {
             self.theme_redraw = Some((level, text));
-        }
-    }
-
-    /// enter — 1단계면 effort 단계로 잇고, 2단계면 둘을 함께 확정한다.
-    fn confirm_picker(&mut self) -> KeyOutcome {
-        let current_effort = Effort::from_token(&self.effort);
-        let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() else {
-            return KeyOutcome::Nothing;
-        };
-        match picker.stage {
-            Stage::Model => {
-                let Some(choice) = picker.models.get(picker.view.selected) else {
-                    return KeyOutcome::Nothing;
-                };
-                // The Google login's word on the row (t-71998): a saved Gemini
-                // name the registry serves under another takes that release;
-                // one nothing serves takes nothing, and the row says why.
-                let id = match &choice.pick {
-                    models::Pick::Takes => choice.id.clone(),
-                    models::Pick::LandsOn(release) => release.clone(),
-                    models::Pick::Refused => {
-                        let text = format!("{}: {}", choice.id, choice.description);
-                        self.note(SystemLevel::Info, &text);
-                        return KeyOutcome::Nothing;
-                    }
-                };
-                picker.view = Self::effort_view(&id, current_effort);
-                picker.stage = Stage::Effort;
-                picker.chosen = Some(id);
-                KeyOutcome::Nothing
-            }
-            Stage::Effort => {
-                let effort = PICKER_EFFORTS
-                    .get(picker.view.selected)
-                    .copied()
-                    .unwrap_or(Effort::High);
-                let model = picker.chosen.clone();
-                self.picker = None;
-                model.map_or(KeyOutcome::Nothing, |model| {
-                    KeyOutcome::Chosen(ModelSetup {
-                        chose_lead: true, chose_helper: false, model, effort, helper: self.helper_model.clone(), scope: self.selection_scope,
-                    })
-                })
-            }
         }
     }
 
@@ -4586,14 +4307,12 @@ impl Ui {
     // ------------------------------------------------------------------
 
     /// Stand the start page and ask the disk for the folder's conversations.
-    /// The session's head row is not committed while it stands.
     fn open_start_page(&mut self) {
         self.start = Some(start::StartPage::new(start::inset_allowed_here()));
         self.start_recent_scan();
     }
 
-    /// The page is over. What was said before its first frame goes to
-    /// whoever commits the head row.
+    /// Return the startup notices to the conversation when the start page closes.
     fn close_start_page(&mut self) -> Vec<Line> {
         if self.start.take().is_some() && self.sessions.is_none() {
             self.session_scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4602,8 +4321,12 @@ impl Ui {
         std::mem::take(&mut self.start_notes)
     }
 
-    /// The session's head — codex's boot card, or the marks look's one row.
+    /// A line-style start keeps its header. With the default start page,
+    /// the footer already shows the model and folder on every turn.
     fn session_card_lines(&self) -> Vec<Line> {
+        if super::style::current().start_page {
+            return Vec::new();
+        }
         let display_effort = fast::display_effort(&self.effort, self.fast);
         cells::boot_card(
             crate::status_format::PRODUCT,
@@ -4737,30 +4460,6 @@ impl Ui {
         if close { self.session_scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed); self.session_scan = None; }
         self.resume_page_stands();
         KeyOutcome::Nothing
-    }
-
-    /// esc — 2단계면 모델 목록으로 돌아가고, 1단계면 닫는다("esc to go back").
-    fn retreat_picker(&mut self) {
-        let model = self.model.clone();
-        let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() else {
-            return;
-        };
-        if picker.stage == Stage::Effort {
-            picker.view = Self::model_view(&picker.models, &model);
-            if let Some(chosen) = picker.chosen.as_ref() {
-                if let Some(index) = picker
-                    .models
-                    .iter()
-                    .position(|choice| choice.id.eq_ignore_ascii_case(chosen))
-                {
-                    picker.view.selected = index;
-                }
-            }
-            picker.stage = Stage::Model;
-            picker.chosen = None;
-            return;
-        }
-        self.picker = None;
     }
 
     /// 프롬프트가 파킹된 동안의 키. 권한은 번호 다이얼로그, 질문은
@@ -5130,8 +4829,10 @@ impl Ui {
         let screen = match &prompt {
             PendingPrompt::Permission(permission) => {
                 let dialog = Dialog::for_permission(permission);
-                ParkedScreen::Dialog(match self.pending_command(&permission.tool_name) {
-                    Some(command) => dialog.with_command(&command),
+                let command = self.pending_command(&permission.tool_name);
+                let file_target = permission.file_target.as_deref();
+                ParkedScreen::Dialog(match command.as_deref().or(file_target) {
+                    Some(target) => dialog.with_target(target),
                     None => dialog,
                 })
             }
@@ -5251,8 +4952,8 @@ impl Ui {
             self.parked_key(*key);
             return true;
         }
-        if self.warnings_open() {
-            self.warnings_key(*key);
+        if self.footer_page_open() {
+            self.footer_page_key(*key);
             return true;
         }
         // The card closes on any key, and esc closing it is not an interrupt.
@@ -5350,7 +5051,7 @@ impl Ui {
         if let slash::Line::Command(command) =
             slash::classify(&trimmed, |path| std::path::Path::new(path).exists())
         {
-            self.user_cell(&trimmed);
+            self.show_slash_input(&trimmed, command);
             self.turn_slash(command);
             return;
         }
@@ -5455,7 +5156,12 @@ impl Ui {
             // session — so it is answered the moment the turn ends.
             Some(Slash::Context | Slash::Harness) => {
                 self.deferred.push(Deferred::Slash(command.to_string()));
-                self.note(SystemLevel::Info, &format!("↳ {command} runs when this turn ends"));
+                let pending = format!("↳ {command} runs when this turn ends");
+                if Slash::from_word(name) == Some(Slash::Harness) {
+                    if let Some(status) = &mut self.status { status.note_housekeeping(&pending); }
+                } else {
+                    self.note(SystemLevel::Info, &pending);
+                }
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
                 self.note(
@@ -5572,6 +5278,11 @@ impl Ui {
     /// One block of the stream into the screen's cells, then the working
     /// row's count of the steps taken so far.
     fn block(&mut self, block: RenderBlock) {
+        let repeats_call_row = self.displayed_mode_notice.take().is_some_and(|(after, expected)|
+            matches!(&block, RenderBlock::System { id, level: SystemLevel::Info, text } if id.0 == after && text == &expected));
+        if repeats_call_row {
+            return;
+        }
         self.take_block(block);
         self.count_steps();
     }
@@ -5678,17 +5389,12 @@ impl Ui {
                 let activity = super::activity::Activity::from_preview(&name, &preview);
                 let result_name = kind.result_formatter_name(&name).to_string();
                 let detail = preview_path(&preview);
-                // A running tool is more specific than whatever the model was
-                // last thinking about, so it takes the detail line under the
-                // header. codex keeps the header short for the same reason its
-                // `command_lifecycle` does: the interrupt hint must stay visible.
-                self.set_status_detail(Some(status_detail_for(&kind)));
                 if let Some(status) = self.status.as_mut() {
-                    status.note_tool_started(
-                        &tool_call_id.0,
-                        &activity.tool,
-                        activity.full_target.as_deref(),
-                    );
+                    let description = match &preview {
+                        ToolPreview::Bash { description, .. } => description.as_deref(),
+                        _ => None,
+                    };
+                    status.note_described_tool(&tool_call_id.0, &activity.tool, activity.full_target.as_deref(), description);
                 }
                 // 도구가 시작하면 스트림을 먼저 접는다 — codex 도 exec 이
                 // 들어오면 활성 칸을 비우고(`flush_active_cell`) 그 자리에
@@ -5710,7 +5416,7 @@ impl Ui {
                 tool_call_id,
                 is_error,
                 body,
-                ..
+                id,
             } => {
                 if let Some(status) = self.status.as_mut() {
                     status.note_tool_finished(&tool_call_id.0);
@@ -5779,7 +5485,6 @@ impl Ui {
                     output: Some(raw),
                     is_error: verdict != ToolOutcomeKind::Succeeded, outcome: Some(verdict),
                 });
-                self.set_status_detail(None);
                 if !is_error
                     && announced.as_ref().is_some_and(|pending| {
                         pending.presentation == ToolPresentation::TransientOnSuccess
@@ -5828,7 +5533,18 @@ impl Ui {
                     .as_ref()
                     .map(|(kind, _)| kind.clone())
                     .or_else(|| ToolKind::from_result(shown));
-                let outcome = Outcome::from_result(is_error, shown, path);
+                let mut outcome = Outcome::from_result(is_error, shown, path);
+                let mode_skip = announced.as_ref()
+                    .filter(|_| self.compact_turns() && outcome.not_run)
+                    .and_then(|pending| runtime::adjustable_mode_skip(&pending.result_name, &outcome.output));
+                if let Some((active, required, notice)) = mode_skip {
+                    // The full reason is already in the transcript. In this view the
+                    // call keeps the reason, and the first such call carries the key.
+                    let hint = if self.turn_tally.mode_hint_shown { "" } else { " · shift+tab to change" };
+                    outcome.output = format!("{active}{hint} · needs {required}");
+                    self.turn_tally.mode_hint_shown = true;
+                    self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
+                }
                 write_tool_profile(format_args!(
                     "session=ui block=Outcome id={} ok={} change={}",
                     tool_call_id.0,
@@ -5916,15 +5632,8 @@ impl Ui {
                         .split(runtime::COMPLETION_RECEIPT_SEPARATOR)
                         .map(str::trim)
                         .filter(|command| !command.is_empty());
-                    if super::style::current().style == super::style::TuiStyle::Marks {
-                        // The marks look says them on the row the turn ends
-                        // on (`turn_separator`), not on rows of their own.
-                        self.turn_checks.extend(commands.map(str::to_string));
-                    } else {
-                        let mut cell = vec![Line::empty()];
-                        cell.extend(commands.map(|command| super::tools::check_row(command, width)));
-                        self.history(&cell);
-                    }
+                    // The turn's end row includes these checks.
+                    self.turn_checks.extend(commands.map(str::to_string));
                 } else if level == SystemLevel::Housekeeping {
                     // The session's plumbing, not the work: a word beside the
                     // status line while the turn runs, no transcript row, and
@@ -6032,7 +5741,7 @@ impl Ui {
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
         self.segment =
-            Segment::Text(id, MarkdownStream::answer(self.width()).showing_unfinished(self.unfinished_lines));
+            Segment::Text(id, MarkdownStream::answer(self.width()).showing_unfinished(true));
         self.last_commit = None;
     }
 
@@ -6544,6 +6253,7 @@ impl App {
                 context_window: ModelWindow::default(),
                 turn_agent_count: 0,
                 turn_tally: TurnTally::default(),
+                displayed_mode_notice: None,
                 turn_checks: Vec::new(),
                 end_rows: Vec::new(),
                 folds: FoldIds::default(),
@@ -6554,7 +6264,6 @@ impl App {
                 pending_history: Vec::new(),
                 passport_gate: PassportGate::default(),
                 status: None,
-                tool_status_detail: None,
                 subagent_progress: Vec::new(),
                 ledger_helpers: Vec::new(),
                 subagent_wave: SubagentWave::default(),
@@ -6563,18 +6272,16 @@ impl App {
                 route_fact: None,
                 parked: None,
                 picker: None,
+                recent_models: Vec::new(),
                 helper_model: session.helper_model(),
                 selection_scope: session.selection_scope,
                 helpers_available: session.helpers_available(),
                 sessions: None,
                 start: None,
                 view: super::style::current().view,
-                work_under_transcript: super::style::current().work_under_transcript,
-                    thinking_line: super::style::current().thinking_line,
-                thinking_tail: super::style::current().style == super::style::TuiStyle::Marks,
+                thinking_line: super::style::current().thinking_line,
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
-                unfinished_lines: super::style::current().style == super::style::TuiStyle::Marks,
                 words_newest: None,
                 reasoning_started: None,
                 reasoning_about: None,
@@ -7074,7 +6781,7 @@ impl App {
         }
     }
 
-    /// 배너 자리 — codex 의 부팅 카드.
+    /// Open the start page or restore the session header and transcript.
     fn boot(&mut self) {
         self.session().fire_session_start();
         self.announce_session();
@@ -7149,9 +6856,6 @@ impl App {
     /// cleared and the session's saved turns are drawn again, as a restore
     /// draws them; nothing of the session itself changes.
     fn turn_view(&mut self) {
-        if super::style::current().style != super::style::TuiStyle::Marks {
-            return;
-        }
         self.ui.view = self.ui.view.other();
         let word = match self.ui.view {
             super::style::ConversationView::Turns => super::strings::VIEW_TURNS,
@@ -7411,7 +7115,7 @@ impl App {
                 }));
             }
             slash::Line::Command(command) => {
-                self.ui.user_cell(trimmed);
+                self.ui.show_slash_input(trimmed, command);
                 self.asked = None;
                 self.slash(command);
                 return self.asked.take();
@@ -7467,8 +7171,10 @@ impl App {
                 self.ui.history(&rows);
             }
             Some(Slash::Harness) => {
-                let report = self.session().harness_summary();
-                self.ui.history(&report.lines().map(Line::from_text).collect::<Vec<_>>());
+                let report = self.session().harness_summary(HarnessDisplay::Panel { all: arg.eq_ignore_ascii_case("all") });
+                self.ui.footer_view = Some(FooterView::Page(warnings::Viewer::report(
+                    concat!("Harness · zo ", env!("CARGO_PKG_VERSION")), report,
+                )));
             }
             Some(Slash::Context) => {
                 let report = self.session().runtime.context_breakdown_report();
@@ -7767,9 +7473,7 @@ impl App {
             self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
         } else {
             self.ui.show_choice(&setup.model, setup.effort);
-            if super::style::current().style == super::style::TuiStyle::Marks {
-                self.ui.note(SystemLevel::Info, &setup.summary());
-            }
+            self.ui.note(SystemLevel::Info, &setup.summary());
         }
         self.resync_model_display();
         if let Some(reporter) = self.ui.reporter.as_ref() {
@@ -7783,18 +7487,16 @@ impl App {
         let invocation = self.session().invocation.clone();
         let launch: LaunchFlags = self.session().launch_flags();
         let current = self.session();
-        // A new marks conversation reads the same saved defaults as a fresh
+        // A new conversation reads the same saved defaults as a fresh
         // process. A session-only lead and a globally saved helper can coexist.
-        let inherit = super::style::current().style == super::style::TuiStyle::Codex
-            && current.selection_scope != SelectionScope::Session;
         let options = OpenOptions {
             person_model_pin: None,
             headless: false,
             cwd: current.cwd.clone(),
-            model: if inherit { current.model.clone() } else { crate::DEFAULT_MODEL.to_owned() },
+            model: crate::DEFAULT_MODEL.to_owned(),
             permission_mode: current.permission_mode,
             named_permission_mode: launch.named_permission_mode,
-            effort: if inherit { current.effort() } else { None },
+            effort: None,
             resume: None,
             allowed_tools: launch.allowed_tools,
             disable_spawn_family: launch.disable_spawn_family,
@@ -8250,15 +7952,12 @@ impl App {
         ui.turn_agent_count = 0;
         ui.turn_tally = TurnTally::default();
         ui.committed_tool_calls.clear();
-        ui.tool_status_detail = None;
         ui.subagent_wave = SubagentWave::default();
         ui.published_activity = PublishedActivity::Never;
         ui.set_subagent_progress(Vec::new());
         ui.set_route_fact(None);
         let mut status = Status::working(Duration::ZERO);
-        if ui.thinking_tail {
-            status.name_the_wait_after(super::view::WAIT_NAMED_AFTER);
-        }
+        status.name_the_wait_after(super::view::WAIT_NAMED_AFTER);
         ui.status = Some(status);
         ui.thinking_said.clear();
         ui.thinking_row = thinking::HeldRow::default();
@@ -8490,7 +8189,6 @@ impl App {
         ui.status = None;
         ui.publish_working_activity(turn_scaffold.ide);
         turn_scaffold.finish(&outcome);
-        ui.tool_status_detail = None;
         // Keep the watcher's last owned snapshot for an Alt+A viewer that is
         // still open as the foreground turn ends. The next explicit open does
         // an on-demand session scan, and the next turn clears before polling.
@@ -8514,20 +8212,13 @@ impl App {
         // Quiet autonomous cycles keep their compact counter, without a new
         // command row for each cycle. Ordinary terminals have no HookReporter.
         let answered = !cancelled && outcome.is_ok() && ui.quiet_loop_cell.is_none();
-        // `turnHintsInDivider`: a work turn's divider names the actions, and
-        // the row of its own goes. A turn with no divider keeps the row.
-        let look = super::style::current();
-        let marks = look.style == super::style::TuiStyle::Marks;
-        // The marks look ends every answered turn on its one row, a turn
-        // that only answered included: left to the row of actions, such a
-        // turn ended on `/find search · /diff changes · /rewind restore`
-        // set flush under its last line — under a code block it read as
-        // more code — while a turn with one tool call ended on `✓ Done in`.
-        let ends_on_a_row = ui.had_work_activity || (answered && marks);
-        let actions_ride = answered && ends_on_a_row && (look.hints_in_divider || marks);
-        if answered && !actions_ride {
-            ui.history(&shortcuts::conversation_actions(ui.width()));
-        }
+        // Every answered turn ends on its one row, the actions riding in it,
+        // a turn that only answered included: left to the row of actions,
+        // such a turn ended on `/find search · /diff changes · /rewind
+        // restore` set flush under its last line — under a code block it read
+        // as more code — while a turn with one tool call ended on `✓ Done in`.
+        let ends_on_a_row = ui.had_work_activity || answered;
+        let actions_ride = answered;
         if ends_on_a_row {
             let elapsed_seconds = started.elapsed().as_secs();
             let separator = ui.turn_summary(elapsed_seconds, end_kind, &riding_actions(actions_ride));
@@ -8552,7 +8243,7 @@ impl App {
             ui.turn_checks.clear();
         }
         // Checks a turn with no row to end on could not say there: rows of
-        // their own, as the other look draws them.
+        // their own.
         if !ui.turn_checks.is_empty() {
             let width = ui.width();
             let mut cell = vec![Line::empty()];
@@ -8723,20 +8414,6 @@ impl Ui {
 }
 
 const AGENT_RESULT_ID: &str = "agent-result";
-
-/// 피커 2단계의 설명 문안 — forge `effort_picker.rs::description` 기준.
-///
-/// `smart` 만 원문과 다르다. 원문 꼬리는 `+ parallel agent orchestration` 인데
-/// zo-ide 는 spawn 계열 도구를 끄고 병렬 오케스트레이션을 `ZeroCode` IDE 에
-/// 맡기므로 그 약속을 화면에 쓸 수 없다. 대신 사용자가 부른 옛 이름
-/// `ultracode` 를 병기해 이 줄에서 찾을 수 있게 한다
-/// (`Effort::from_token` 은 `ultracode`/`smartcode`/`uc` 를 이미 Smart 로 받는다).
-const fn effort_description(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Smart => "dynamic top band, xhigh up to ceiling (ultracode)",
-        other => other.description(),
-    }
-}
 
 /// 결과 diff 에 경로가 없을 때 쓸 폴백 — preview 가 들고 있는 대상 파일.
 fn preview_path(preview: &ToolPreview) -> String {
@@ -8951,16 +8628,15 @@ fn theme_entries_matching(all: &[ThemeEntry], query: &str) -> Vec<ThemeEntry> {
         .collect()
 }
 
-/// What a `/word` that is neither zo's nor a prompt command answers.
 /// What the screen says once a theme is chosen — by the picker's enter or by
 /// `/theme <name>`: the theme, and whatever keeps the choice from showing or
 /// from lasting. `not_saved` is the reason the settings file was not written,
-/// `unseen` what keeps a named theme off this screen, and `env_theme` the
+/// `visible` whether this terminal can display a named theme, and `env_theme` the
 /// run's `ZO_THEME`, which a start reads before the setting.
 fn theme_chosen_note(
     chosen: &super::theme::Theme,
     not_saved: Option<&str>,
-    unseen: Option<super::theme::Unseen>,
+    visible: bool,
     env_theme: Option<&str>,
 ) -> (SystemLevel, String) {
     let name = super::theme::shown_name(chosen);
@@ -8971,18 +8647,12 @@ fn theme_chosen_note(
         );
     }
     let mut text = format!("theme → {name}");
-    // `terminal` is what the codex look and a 16-color terminal draw anyway.
-    match unseen.filter(|_| !chosen.is_terminal()) {
-        Some(super::theme::Unseen::CodexLook) => {
-            text.push_str(" — saved; it shows in the marks look, and this is the codex look");
-        }
-        Some(super::theme::Unseen::SixteenColours) => {
-            text.push_str(" — saved; this terminal draws 16 colors, so zo keeps the terminal's own");
-        }
-        None => {}
+    // `terminal` is what a 16-color terminal draws anyway.
+    if !visible && !chosen.is_terminal() {
+        text.push_str(" — saved; this terminal draws 16 colors, so zo keeps the terminal's own");
     }
     // Where it shows, whether a change of the terminal's theme reaches it.
-    if unseen.is_none() {
+    if visible {
         text.push_str(" · ");
         text.push_str(if chosen.is_terminal() {
             super::strings::THEME_TERMINAL_ROW
@@ -8996,14 +8666,13 @@ fn theme_chosen_note(
     (SystemLevel::Info, text)
 }
 
-/// What keeps a named theme off this process's screen, if anything: its
-/// look, and the colour depth it draws at.
-fn theme_unseen_here() -> Option<super::theme::Unseen> {
+/// Whether the terminal can draw a named theme's colours.
+fn named_theme_visible_here() -> bool {
     let level = super::palette::terminal_palette().map_or_else(
         super::palette::color_level_from_env,
         super::palette::TerminalPalette::color_level,
     );
-    super::theme::unseen(super::style::current().style, level)
+    super::theme::named_theme_visible(level)
 }
 
 fn not_in_zo(name: &str) -> String {
@@ -9036,6 +8705,7 @@ fn test_ui() -> Ui {
         context_window: ModelWindow::default(),
         turn_agent_count: 0,
         turn_tally: TurnTally::default(),
+        displayed_mode_notice: None,
         turn_checks: Vec::new(),
         end_rows: Vec::new(),
         folds: FoldIds::default(),
@@ -9046,7 +8716,6 @@ fn test_ui() -> Ui {
         pending_history: Vec::new(),
         passport_gate: PassportGate::default(),
         status: None,
-        tool_status_detail: None,
         subagent_progress: Vec::new(),
         ledger_helpers: Vec::new(),
         subagent_wave: SubagentWave::default(),
@@ -9055,18 +8724,16 @@ fn test_ui() -> Ui {
         route_fact: None,
         parked: None,
         picker: None,
+        recent_models: Vec::new(),
         helper_model: None,
         selection_scope: SelectionScope::NewSessions,
         helpers_available: true,
         sessions: None,
         start: None,
         view: super::style::ConversationView::Full,
-        work_under_transcript: false,
         thinking_line: false,
-        thinking_tail: false,
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
-        unfinished_lines: false,
         words_newest: None,
         reasoning_started: None,
         reasoning_about: None,
@@ -9415,6 +9082,7 @@ mod tests {
         let block = RenderBlock::PermissionPrompt(PermissionPrompt {
             id: ids.next(),
             tool_call_id: ToolCallId(call_id.to_string()),
+            file_target: None,
             tool_name: tool_name.to_string(),
             reasoning: "writes outside the workspace".to_string(),
             audit_hint: None,
@@ -9836,6 +9504,7 @@ mod tests {
     fn an_in_turn_compaction_stands_on_the_working_line_until_it_ends() {
         use runtime::message_stream::types::StreamPhase;
         use runtime::message_stream::SystemLevel;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let (mut ui, captured) = hooked_ui();
         let ids = BlockIdGen::default();
@@ -9861,7 +9530,7 @@ mod tests {
         tick(&mut ui, 3_061);
         assert_eq!(
             working_line(&ui),
-            "• Compacting conversation (51m 01s • esc to interrupt) · waiting for the model 1m 01s",
+            format!("{working} Compacting conversation (51m 01s {dot} esc to interrupt) · waiting for the model 1m 01s"),
             "the summary's wait stands where the trim's word stood"
         );
         let card = published_card(&ui).expect("the compaction's activity card");
@@ -9873,7 +9542,7 @@ mod tests {
         tick(&mut ui, 3_075);
         assert_eq!(
             working_line(&ui),
-            "• Compacting conversation (51m 15s • esc to interrupt) · 4000 chars of summary so far"
+            format!("{working} Compacting conversation (51m 15s {dot} esc to interrupt) · 4000 chars of summary so far")
         );
         let card = published_card(&ui).expect("the compaction's activity card");
         assert_eq!(card.verb, "compacting");
@@ -9882,7 +9551,7 @@ mod tests {
         arrive(&mut ui, RenderBlock::StreamPhase(StreamPhase::Retrying { attempt: 2, delay_secs: 5 }));
         assert_eq!(
             working_line(&ui),
-            "• Compacting conversation (51m 15s • esc to interrupt) · reconnecting · attempt 2 in 5s",
+            format!("{working} Compacting conversation (51m 15s {dot} esc to interrupt) · reconnecting · attempt 2 in 5s"),
             "the provider's retry of the summary request is named"
         );
 
@@ -9898,7 +9567,7 @@ mod tests {
         );
         assert_eq!(
             working_line(&ui),
-            "• Working (51m 15s • esc to interrupt)",
+            format!("{working} Working (51m 15s {dot} esc to interrupt)"),
             "the end gives the line back to the turn"
         );
         assert!(
@@ -9917,6 +9586,7 @@ mod tests {
         use crate::autonomy::limits::DEFAULT_STREAM_PHASE_AFTER_SECS;
         use runtime::message_stream::types::StreamPhase;
         use runtime::message_stream::SystemLevel;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let trim = "Context trim · cleared 3 old tool result(s) (~12k tokens freed)";
         let (mut ui, _captured) = hooked_ui();
@@ -9934,14 +9604,14 @@ mod tests {
         tick(&mut ui, 12);
         assert_eq!(
             working_line(&ui),
-            format!("• Working (12s • esc to interrupt) · {trim}"),
+            format!("{working} Working (12s {dot} esc to interrupt) · {trim}"),
             "a request just out is no wait yet: the word stands"
         );
 
         arrive(&mut ui, RenderBlock::StreamPhase(StreamPhase::Retrying { attempt: 2, delay_secs: 8 }));
         assert_eq!(
             working_line(&ui),
-            "• Working (12s • esc to interrupt) · reconnecting · attempt 2 in 8s",
+            format!("{working} Working (12s {dot} esc to interrupt) · reconnecting · attempt 2 in 8s"),
             "the provider's retry is what the turn waits on now"
         );
 
@@ -9950,7 +9620,7 @@ mod tests {
         assert_eq!(
             working_line(&ui),
             format!(
-                "• Working ({}s • esc to interrupt) · waiting for the model {DEFAULT_STREAM_PHASE_AFTER_SECS}s",
+                "{working} Working ({}s {dot} esc to interrupt) · waiting for the model {DEFAULT_STREAM_PHASE_AFTER_SECS}s",
                 12 + DEFAULT_STREAM_PHASE_AFTER_SECS
             )
         );
@@ -9966,6 +9636,7 @@ mod tests {
     #[test]
     fn a_reconnect_inside_a_stream_stands_on_the_working_line_until_text_comes_again() {
         use runtime::message_stream::types::StreamPhase;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let (mut ui, captured) = hooked_ui();
         let ids = BlockIdGen::default();
@@ -9993,7 +9664,7 @@ mod tests {
         }
         assert_eq!(
             working_line(&ui),
-            "• Working (30s • esc to interrupt) · reconnecting · attempt 2 in 4s",
+            format!("{working} Working (30s {dot} esc to interrupt) · reconnecting · attempt 2 in 4s"),
             "the stream's reconnect is what the turn waits on now"
         );
         // The warning row and the Working line count the same request: the
@@ -10010,7 +9681,7 @@ mod tests {
         tick(&mut ui, 33);
         assert_eq!(
             working_line(&ui),
-            "• Working (33s • esc to interrupt) · reconnecting · attempt 2 in 1s"
+            format!("{working} Working (33s {dot} esc to interrupt) · reconnecting · attempt 2 in 1s")
         );
 
         arrive(
@@ -10023,7 +9694,7 @@ mod tests {
         );
         assert_eq!(
             working_line(&ui),
-            "• Working (33s • esc to interrupt)",
+            format!("{working} Working (33s {dot} esc to interrupt)"),
             "the text that came again ends the reconnect"
         );
         assert!(
@@ -10038,13 +9709,13 @@ mod tests {
         }
         assert_eq!(
             working_line(&ui),
-            "• Working (1m 40s • esc to interrupt) · reconnecting · attempt 3 in 8s"
+            format!("{working} Working (1m 40s {dot} esc to interrupt) · reconnecting · attempt 3 in 8s")
         );
         tick(&mut ui, 170);
         arrive(&mut ui, RenderBlock::StreamPhase(StreamPhase::QuietReasoning { since_secs: 61 }));
         assert_eq!(
             working_line(&ui),
-            "• Working (2m 50s • esc to interrupt) · model reasoning silently · 1m 01s",
+            format!("{working} Working (2m 50s {dot} esc to interrupt) · model reasoning silently · 1m 01s"),
             "a quiet stretch after a reconnect is a live stream, not a reconnect"
         );
         assert!(hook_events(&captured).is_empty(), "{:?}", hook_events(&captured));
@@ -10231,6 +9902,22 @@ mod tests {
 }
 
     #[test]
+    fn the_default_start_page_keeps_its_notes_without_repeating_the_session_header() {
+        let this_test = "the_default_start_page_keeps_its_notes_without_repeating_the_session_header";
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::{this_test}")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = test_ui();
+        ui.start = Some(super::start::StartPage::new(false));
+        ui.start_notes.push(Line::from_text("Startup notice"));
+        ui.history(&[Line::from_text("First question")]);
+        assert_eq!(history(&ui), ["Startup notice", "First question"]);
+        assert!(ui.session_card_lines().is_empty(), "a resume or redraw uses the same header");
+    }
+
+    #[test]
     fn work_rows_keep_their_positions_from_first_call_to_turn_end() {
         for preamble in [false, true] {
             let mut ui = test_ui();
@@ -10266,6 +9953,56 @@ mod tests {
                 assert_call_rows_stand_still(&frames, preamble);
             }
         }
+    }
+
+    #[test]
+    fn the_working_row_names_only_the_current_shell_call() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::the_working_row_names_only_the_current_shell_call")) { return; }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = test_ui();
+        ui.status = Some(super::Status::working(Duration::ZERO));
+        let ids = BlockIdGen::default();
+        let row = |ui: &super::Ui, width| ui.status.as_ref().expect("running turn").line(width).plain();
+        let args = json!({"command": "true", "description": "Check calendar dates"});
+        ui.block(tool_call(&ids, "calendar", "Bash", &args));
+        assert!(row(&ui, 80).contains("Check calendar dates"));
+        assert!(row(&ui, 38).contains("esc to interrupt"));
+        ui.block(tool_call(&ids, "another", "Bash", &json!({"command":"false"})));
+        assert!(!row(&ui, 80).contains("Check calendar dates"));
+        for (id, visible) in [("another", true), ("calendar", false)] {
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
+                body: runtime::message_stream::ToolResultBody::Text { content: String::new(), truncated: false } });
+            assert_eq!(row(&ui, 80).contains("Check calendar dates"), visible);
+        }
+    }
+
+    #[test]
+    fn a_mode_skip_explains_its_next_action_once_and_retains_the_audit() {
+        use runtime::message_stream::{SystemLevel, ToolResultBody};
+
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::a_mode_skip_explains_its_next_action_once_and_retains_the_audit")) { return; }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        let reason = "tool 'Bash' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.";
+        for name in ["one", "two"] {
+            ui.block(tool_call(&ids, name, "Bash", &json!({"command":"make"})));
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(name.into()), is_error: true,
+                body: ToolResultBody::NotRun { reason: reason.into() } });
+            if name == "one" {
+                ui.block(RenderBlock::System { id: ids.next(), level: SystemLevel::Info,
+                    text: "read-only mode skipped 'Bash' (needs workspace-write) · /permissions".into() });
+            }
+        }
+        let shown = history(&ui).join("\n");
+        assert_eq!(shown.matches("shift+tab").count(), 1, "{shown}");
+        assert!(!shown.contains("mode skipped") && !shown.contains("Permission audit"), "{shown}");
+        assert!(shown.contains("read-only") && shown.contains("not run"), "{shown}");
+        assert!(ui.transcript_items.iter().any(|entry| matches!(entry, transcript::Entry::Replay(ReplayItem::ToolCall {
+            output: Some(raw), .. }) if raw.contains("Permission audit"))));
     }
 
     #[test]
@@ -10419,6 +10156,28 @@ mod tests {
     }
 
     #[test]
+    fn the_turn_keeps_a_bounded_edit_preview_directly_under_its_file() {
+        use runtime::message_stream::{DiffHunk, DiffLine, DiffLineKind, DiffView, ToolResultBody};
+
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::the_turn_keeps_a_bounded_edit_preview_directly_under_its_file")) { return; }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        ui.block(tool_call(&ids, "calendar", "Edit", &json!({"file_path":"dates.py"})));
+        let lines = (1..=12).map(|n| DiffLine { kind: DiffLineKind::Added, text: format!("calendar line {n}") }).collect();
+        ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId("calendar".into()), is_error: false,
+            body: ToolResultBody::Diff(DiffView { old_path: Some("dates.py".into()), new_path: Some("dates.py".into()),
+                language: None, hunks: vec![DiffHunk { old_start: 1, old_lines: 0, new_start: 1, new_lines: 12, lines }] }) });
+        let rows = history(&ui);
+        let edit = rows.iter().position(|row| row.contains("dates.py")).expect("edit header");
+        assert!(rows.get(edit + 1).is_some_and(|r| r.contains("+ calendar line 1")), "{rows:?}");
+        assert_eq!(rows[edit + 1..].len(), 8);
+        assert!(rows.last().unwrap().contains("ctrl+o"));
+    }
+
+    #[test]
     fn a_parallel_read_batch_starts_on_one_counted_row() {
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
@@ -10461,7 +10220,7 @@ mod tests {
         let rows: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
         drop(handle);
         assert!(
-            rows.iter().any(|row| row.contains("Run cargo test")),
+            rows.iter().any(|row| row.contains("Run(cargo test)")),
             "running command call row must remain visible on 18-row pane: {rows:#?}"
         );
         assert!(
@@ -10481,10 +10240,13 @@ mod tests {
         ui.block(tool_call(&ids, id, "bash", &json!({ "command": "cargo test" })));
         handle.writer().append_stdout(b"one\ntwo\n");
         let first = work_screen(&ui, 80);
-        handle.writer().append_stdout(b"three\nfour\nfive\n");
+        handle.writer().append_stdout(b"three\nfour\n");
+        let full = work_screen(&ui, 80);
+        assert!(full.last().is_some_and(|s| s.ends_with("│ four")), "{full:?}");
+        handle.writer().append_stdout(b"five\n");
         let before = work_screen(&ui, 80);
         assert_eq!(&first[..], &before[..first.len()]);
-        assert!(before.last().is_some_and(|s| s.ends_with("five")));
+        assert!(before.last().is_some_and(|s| s.ends_with("⋮ five")));
         drop(handle);
         ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
             body: ToolResultBody::Text { content: "one\ntwo\nthree\nfour\nfive\n".into(), truncated: false } });
@@ -10656,7 +10418,6 @@ mod tests {
 
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
-        ui.thinking_tail = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         assert!(shown(&ui).is_empty());
 
@@ -10681,11 +10442,39 @@ mod tests {
         reason(&mut ui, ids.next(), "Now the emitter", false);
         assert!(shown(&ui).contains("Now the emitter"), "a thought after the answer has its own row at once: {}", shown(&ui));
 
-        let mut as_before = test_ui();
-        as_before.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
-        reason(&mut as_before, ids.next(), "I should read the parser", false);
-        assert!(shown(&as_before).is_empty(), "{}", shown(&as_before));
-        assert_eq!(header(&as_before), crate::tui::view::Status::DEFAULT_HEADER);
+
+    }
+
+    #[test]
+    fn plain_thinking_appears_once_in_the_marks_status() {
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.status = Some(super::Status::working(Duration::from_secs(3)));
+        let ids = BlockIdGen::default();
+        let thought = "Checking the leap year rule";
+        let text = format!("{thought}. ");
+        ui.block(RenderBlock::Reasoning {
+            id: ids.next(),
+            text: text.clone(),
+            signature: None,
+            done: false,
+        });
+
+        let status = ui.status.as_ref().expect("the turn is active");
+        assert_eq!(status.header, super::super::strings::THINKING);
+        let details = status.detail_lines(80);
+        assert_eq!(details.len(), 1);
+        assert!(details[0].plain().contains(thought));
+
+        ui.flags.show_thinking = false;
+        ui.block(RenderBlock::Reasoning {
+            id: ids.next(),
+            text,
+            signature: None,
+            done: false,
+        });
+        let status = ui.status.as_ref().expect("the turn is active");
+        assert_eq!(status.header, thought);
     }
 
     /// The row under the working row is one row while the model thinks, at
@@ -10710,7 +10499,6 @@ mod tests {
         for width in [40u16, 80, 120] {
             let ids = BlockIdGen::default();
             let mut ui = test_ui();
-            ui.thinking_tail = true;
             ui.painter = super::super::painter::Painter::new(std::io::stdout(), width, 24, 1, false);
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let id = ids.next();
@@ -10758,8 +10546,10 @@ mod tests {
         // first until it has stood its dwell, then takes the newest.
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
-        ui.thinking_tail = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
+        // When the body is hidden, the status header carries the sentences
+        // and holds each one for the header dwell.
+        ui.flags.show_thinking = false;
         let id = ids.next();
         reason(&mut ui, id, "Reading the lexer first. ", false);
         let header = |ui: &super::Ui| ui.status.as_ref().map(|status| status.header.clone()).unwrap_or_default();
@@ -10789,7 +10579,6 @@ mod tests {
 
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
-        ui.thinking_tail = true;
         let start = Duration::from_secs(3);
         ui.status = Some(crate::tui::view::Status::working(start));
         let id = ids.next();
@@ -10843,8 +10632,6 @@ mod tests {
             ui.block(RenderBlock::TextDelta { id, text: text.to_string(), done: false });
         };
         let mut ui = test_ui();
-        ui.unfinished_lines = true;
-        ui.work_under_transcript = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
         let mut screen = TestScreen::new(80, 24);
         let ids = BlockIdGen::default();
@@ -10902,33 +10689,10 @@ mod tests {
         assert!(working(&shown), "a named wait brings it back: {shown:#?}");
     }
 
-    /// The codex look keeps its own rule: the working row stands aside only
-    /// while a stream tail owns the live slot — a table held until it ends —
-    /// and stands under a line that has gone into the transcript.
-    #[test]
-    fn the_codex_look_hides_the_working_row_only_while_a_tail_owns_the_slot() {
-        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
-        let mut ui = test_ui();
-        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
-        let mut screen = crate::tui::test_screen::TestScreen::new(80, 24);
-        let ids = BlockIdGen::default();
-        let id = ids.next();
-        ui.block(RenderBlock::TextDelta { id, text: "A line that lands whole.\n".to_string(), done: false });
-        let shown = painted(&mut ui, &mut screen);
-        assert!(!ui.active_cell(80).1, "a landed line leaves no tail");
-        assert!(working(&shown), "a landed line: the working row stands under it: {shown:#?}");
-        ui.block(RenderBlock::TextDelta { id, text: "\n| a | b |\n| --- | --- |\n| 1 | 2 |\n".to_string(), done: false });
-        let shown = painted(&mut ui, &mut screen);
-        assert!(ui.active_cell(80).1, "a table is held as the stream's tail");
-        assert!(!working(&shown), "no working row while the tail owns the slot: {shown:#?}");
-    }
-
     /// A turn at work in the marks look, its clock at one second: lines show
     /// as they are written and the work stands under the transcript.
     fn marks_turn() -> super::Ui {
         let mut ui = test_ui();
-        ui.unfinished_lines = true;
-        ui.work_under_transcript = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
         ui
     }
@@ -11606,7 +11370,6 @@ mod tests {
 
         for words in [8usize, 200] {
             let mut ui = test_ui();
-            ui.unfinished_lines = true;
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let ids = BlockIdGen::default();
             let id = ids.next();
@@ -11732,6 +11495,7 @@ mod tests {
         use core_types::session::{ContentBlock, ConversationMessage};
 
         let mut ui = test_ui();
+        ui.painter.resize(120, 24);
         let text = |words: &str| ConversationMessage::assistant(vec![ContentBlock::Text { text: words.into() }]);
         let mut messages = vec![ConversationMessage::user_text("first"), text("one")];
         let first = ReplayCut::at_end(&messages).expect("a turn ended");
@@ -12843,9 +12607,9 @@ mod tests {
         ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
 
         ui.absorb_reasoning_heading(7, "Inspecting the tool", false);
-        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some("Working"));
+        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some(super::super::strings::THINKING));
         ui.absorb_reasoning_heading(7, " display for narrow panes", false);
-        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some("Working"));
+        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some(super::super::strings::THINKING));
 
         ui.absorb_reasoning_heading(7, "\n**Polishing tool display**", false);
         assert_eq!(
@@ -12854,39 +12618,6 @@ mod tests {
         );
     }
 
-    /// The detail line names the tool now running and stays short — the
-    /// elapsed and interrupt hints share that row and must survive.
-    #[test]
-    fn the_detail_line_names_what_is_running() {
-        use super::{status_detail_for, Explored, ToolKind};
-
-        assert_eq!(
-            status_detail_for(&ToolKind::Command { command: "cargo test".into(), background: false }),
-            "cargo test"
-        );
-        // A command of several lines is named by its first: the status is one row.
-        assert_eq!(
-            status_detail_for(&ToolKind::Command { command: "python3 - <<'EOF'\nimport sys\nEOF".into(), background: false }),
-            "python3 - <<'EOF'"
-        );
-        assert_eq!(
-            status_detail_for(&ToolKind::Edit { path: "src/lib.rs".into(), writes: None }),
-            "editing src/lib.rs"
-        );
-        assert_eq!(
-            status_detail_for(&ToolKind::Explore(vec![Explored::Read { name: "a.rs".into() }])),
-            "reading a.rs"
-        );
-        assert_eq!(
-            status_detail_for(&ToolKind::Explore(Vec::new())),
-            "exploring",
-            "a call with nothing parsed still says something"
-        );
-        assert_eq!(
-            status_detail_for(&ToolKind::Call { name: "Agent".into(), detail: String::new() }),
-            "Agent"
-        );
-    }
     /// A background bash that succeeded is the foreground `Ran` cell for its
     /// command — the command in the header, `(no output)` under it — while
     /// the transcript keeps the raw log the model read, tags and all.
@@ -12915,10 +12646,11 @@ mod tests {
             vec![
                 String::new(),
                 format!(
-                    "✓ Run python3 <<'PY' print('detail') PY {}",
+                    "{} Run(python3 <<'PY' print('detail') PY {})",
+                    crate::tui::style::glyphs().tool_done,
                     super::super::strings::COMMAND_BACKGROUND
                 ),
-                "  └ (no output)".to_string(),
+                format!("{}(no output)", crate::tui::style::glyphs().result_first),
             ],
             "the completion is the foreground cell of its command"
         );
@@ -12957,7 +12689,7 @@ mod tests {
         let foreground: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         let foreground_head = foreground
             .iter()
-            .position(|row| row.starts_with("✗ Run "))
+            .position(|row| row.starts_with(&format!("{} Run(", crate::tui::style::glyphs().tool_failed)))
             .unwrap_or_else(|| panic!("no foreground Run row: {foreground:?}"));
         // The completion on a screen of its own: right after the foreground
         // cell it would join that cell without its gap row (t-51389).
@@ -13012,7 +12744,7 @@ mod tests {
         assert_eq!(
             &background[foreground_head + 1..],
             &[
-                "  └ stderr line 1".to_string(),
+                format!("{}stderr line 1", crate::tui::style::glyphs().result_first),
                 "    stderr line 2".to_string(),
                 "    … +71 lines".to_string(),
                 "    stderr line 74".to_string(),
@@ -13031,6 +12763,7 @@ mod tests {
     #[test]
     fn a_housekeeping_notice_rides_the_status_row_and_never_the_transcript() {
         use runtime::message_stream::SystemLevel;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let trim = "Context trim · cleared 3 old tool result(s) (~12k tokens freed)";
         let mut ui = test_ui();
@@ -13046,7 +12779,7 @@ mod tests {
         let status = ui.status.as_ref().expect("the turn is live").line(120).plain();
         assert_eq!(
             status,
-            format!("• Working (3s • esc to interrupt) · {trim}"),
+            format!("{working} Working (3s {dot} esc to interrupt) · {trim}"),
             "the notice takes the activity's place on the status row"
         );
 
@@ -13212,7 +12945,7 @@ mod tests {
         });
         let visible: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         assert!(
-            visible.iter().any(|line| line.contains("ToolSearch select:missing"))
+            visible.iter().any(|line| line.contains("ToolSearch(select:missing)"))
                 && visible.iter().any(|line| line.contains("discovery denied")),
             "failed discovery was hidden: {visible:?}"
         );
@@ -13231,53 +12964,16 @@ mod tests {
         assert_eq!(FRAME_TICK, Duration::from_millis(32));
     }
 
+    /// A turn that ran agents says how many on the row it ends on; one that
+    /// ran none says nothing of them.
     #[test]
-    fn work_turn_separator_is_always_labelled_and_keeps_codex_width_grammar() {
-        use super::{turn_separator, TurnEndKind, TurnTally};
-
-        // Every turn is labelled — a bare rule reads as nothing. The row is
-        // drawn once, when the turn ends, so its count does not tick.
-        let quiet = TurnTally::default();
-        for (seconds, label) in [(0, "── 0s ─"), (23, "── 23s ─"), (59, "── 59s ─"), (60, "── 1m 00s ─")] {
-            let short = turn_separator(40, seconds, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-            assert!(short.plain().starts_with(label), "{:?}", short.plain());
-            assert_eq!(short.width(), 40);
-            assert!(short.style.dim);
-        }
-
-        let labelled = turn_separator(30, 125, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert!(labelled.plain().starts_with("── 2m 05s ─"));
-        assert_eq!(labelled.width(), 30);
-        assert!(labelled.style.dim);
-
-        let clipped = turn_separator(8, 61, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert_eq!(clipped.plain(), "── 1m 01");
-        assert_eq!(clipped.width(), 8);
-    }
-
-    #[test]
-    fn only_agent_turns_extend_the_separator_with_codex_dot_grammar() {
+    fn only_agent_turns_name_their_agents_on_the_row_they_end_on() {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let quiet = TurnTally::default();
         assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], Some(&[])).plain().contains("agents"));
         let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert!(
-            agent_turn.plain().starts_with("── 30s · agents 2 ─"),
-            "separator was {:?}",
-            agent_turn.plain()
-        );
-        assert_eq!(agent_turn.width(), 50);
-    }
-
-    /// `turnHintsInDivider`: the conversation actions ride in a work turn's
-    /// rule, before its fill.
-    #[test]
-    fn the_actions_ride_in_the_divider_before_its_fill() {
-        use super::{turn_separator, TurnEndKind, TurnTally};
-        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
-        let line = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], Some(&[])).plain();
-        assert!(line.starts_with("── 5s · 3 steps · +1 -1 · /find · /diff · /rewind ─"), "{line}");
+        assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
     }
 
     /// The marks look ends a work turn on a line, not a rule.
@@ -13434,24 +13130,6 @@ mod tests {
         assert_eq!(capped.open_len, 0);
         assert_eq!(capped.retried, MAX_OPEN_OUTCOMES);
         assert_eq!(capped.unresolved_failed(), 4, "overflow failures stay conservatively unresolved");
-    }
-
-    /// Codex look keeps its pinned `── ... ──` divider bytes untouched even
-    /// when tools failed or were skipped.
-    #[test]
-    fn codex_turn_separator_preserves_pinned_bytes_on_tool_failures() {
-        use super::{turn_separator, TurnEndKind, TurnTally};
-        use crate::tui::tools::{Outcome, RetryKey, ToolKind};
-
-        let mut tally = TurnTally::default();
-        let fail = Outcome { ok: false, declined: false, not_run: false, output: "err".into(), stderr: String::new(), change: None, exit_code: Some(1) };
-        let key = RetryKey::from_tool_kind(&ToolKind::Command { command: "cargo test".into(), background: false });
-        tally.note_outcome(key, &fail);
-        tally.added = 1;
-        tally.removed = 1;
-        let line = turn_separator(60, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain();
-        assert!(line.starts_with("── 5s · 1 step · +1 -1 ──"), "{line}");
-        assert_eq!(line.chars().count(), 60);
     }
 
     /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`
@@ -13658,6 +13336,10 @@ mod tests {
         let end = ui.turn_summary(2, TurnEndKind::Completed, &[]);
         assert_eq!(end.plain(), "⏺ Ended in 2s · 1 step · 1 not run");
         assert_eq!(end.spans[0].style.fg, Some(palette::NOTICE_WARN));
+        ui.view = super::super::style::ConversationView::Turns;
+        let end = ui.turn_summary(2, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]).plain();
+        assert!(end.contains("1 not run") && end.contains("ctrl+o"), "{end}");
+        assert!(!end.contains("/find") && !end.contains("/diff") && !end.contains("/rewind"), "{end}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
         let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
         assert!(tx_text.contains("└ not run ") && tx_text.contains("Permission audit:"), "{tx_text}");
@@ -13694,25 +13376,6 @@ mod tests {
         });
         let bg_end = ui.turn_summary(6, TurnEndKind::Completed, &[]);
         assert_eq!(bg_end.plain(), "✗ Ended in 6s · 1 step · 1 failed");
-    }
-
-    /// What the working row says a search is doing quotes the search's
-    /// words, as the call's own row does.
-    #[test]
-    fn a_searchs_words_are_quoted_on_the_working_row() {
-        use super::{explored_detail, status_detail_for, Explored, ToolKind};
-        let search = |query: &str, path: Option<&str>| Explored::Search { query: query.to_string(), path: path.map(str::to_string) };
-        assert_eq!(explored_detail(&search("끝났다고 하기 전에", None)), "searching \"끝났다고 하기 전에\"");
-        assert_eq!(explored_detail(&search("TODO", Some("src"))), "searching \"TODO\" in src");
-        assert_eq!(
-            status_detail_for(&ToolKind::WebSearch { detail: "rust async".to_string() }),
-            "searching the web for \"rust async\""
-        );
-        assert_eq!(
-            status_detail_for(&ToolKind::WebFetch { url: "https://example.com/a".to_string() }),
-            "fetching example.com/a",
-            "a fetch's address is a name, not words, and has no scheme"
-        );
     }
 
     #[test]
@@ -13861,7 +13524,7 @@ mod tests {
             // row hangs the rest of its target above it first.
             let preview = history
                 .iter()
-                .position(|row| row.starts_with("  └ Completed - C69472 helper report"))
+                .position(|row| row.starts_with(&format!("{}Completed - C69472 helper report", crate::tui::style::glyphs().result_first)))
                 .unwrap_or_else(|| panic!("the answer's preview is not in the cell at {cols} columns: {history:#?}"));
             let body = &history[preview..];
             let said: String = body.iter().map(|row| row.trim()).collect();
@@ -13903,11 +13566,11 @@ mod tests {
         let rows: Vec<String> = cell.lines(120, Duration::ZERO).iter().map(Line::plain).collect();
         assert!(
             rows.iter().any(|row| row
-                == "  └ survey the parser · claude-opus-5-5 · 1m 35s · running in its own tab"),
+                == &format!("{}survey the parser · claude-opus-5-5 · 1m 35s · running in its own tab", crate::tui::style::glyphs().result_first)),
             "the ledger worker's row stands in its spawn cell: {rows:#?}"
         );
         assert!(
-            rows.iter().any(|row| row.starts_with("  └ read the lexer · 3 tool uses · 40s")),
+            rows.iter().any(|row| row.starts_with(&format!("{}read the lexer · 3 tool uses · 40s", crate::tui::style::glyphs().result_first))),
             "the helper of this process keeps its row: {rows:#?}"
         );
     }
@@ -14030,10 +13693,10 @@ mod tests {
         });
         let frame = plain_frame(&finish_tool_frame(&mut ui));
         assert!(!frame.contains("Failed to apply patch"), "{frame}");
-        assert!(!frame.contains('✗'), "{frame}");
-        assert_eq!(frame.matches("✓ Edit ").count(), 2, "{frame}");
-        let edited_at = frame.find("✓ Edit ").unwrap_or_else(|| panic!("{frame}"));
-        let ran_at = frame.find("✓ Run cargo test").unwrap_or_else(|| panic!("{frame}"));
+        assert!(!frame.contains(crate::tui::strings::TOOL_FAILED_RESULT), "{frame}");
+        assert_eq!(frame.matches(&format!("{} Edit(", crate::tui::style::glyphs().tool_done)).count(), 2, "{frame}");
+        let edited_at = frame.find(&format!("{} Edit(", crate::tui::style::glyphs().tool_done)).unwrap_or_else(|| panic!("{frame}"));
+        let ran_at = frame.find(&format!("{} Run(cargo test)", crate::tui::style::glyphs().tool_done)).unwrap_or_else(|| panic!("{frame}"));
         assert!(edited_at < ran_at, "the edits stand before the command that followed them: {frame}");
     }
 
@@ -14072,28 +13735,22 @@ mod tests {
             body: format_tool_result_from_raw("bash", r#"{"stdout": "ok", "stderr": "", "exit_code": 0}"#, false),
         });
         let frame = plain_frame(&finish_tool_frame(&mut ui));
-        assert!(!frame.contains('✗'), "{frame}");
+        assert!(!frame.contains(crate::tui::strings::TOOL_FAILED_RESULT), "{frame}");
         assert!(
-            frame.lines().any(|row| row.starts_with("✓ Edit src/a.rs") && row.trim_end().ends_with("+1 -1")),
+            frame.lines().any(|row| row.starts_with(&format!("{} Edit(src/a.rs)", crate::tui::style::glyphs().tool_done)) && row.trim_end().ends_with("+1 -1")),
             "{frame}"
         );
-        assert!(frame.contains("✓ Run cargo test"), "{frame}");
+        assert!(frame.contains(&format!("{} Run(cargo test)", crate::tui::style::glyphs().tool_done)), "{frame}");
     }
 
     /// Finished helpers no longer occupy the working detail, even while the
     /// parent turn continues. Their identities remain in the turn's history.
     #[test]
-    fn completed_helpers_leave_the_working_line_and_restore_its_tool_detail() {
+    fn completed_helpers_leave_the_working_line_when_their_wave_ends() {
         let mut ui = test_ui();
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1897)));
-        ui.set_status_detail(Some("Run cargo test".to_string()));
         ui.set_subagent_progress(vec![running_helper("agent-a", "stage-art", "Read · src/a.rs", 3, 9)]);
         ui.set_subagent_progress(Vec::new());
-        assert_eq!(
-            ui.status.as_ref().expect("working status").details,
-            vec!["Run cargo test".to_string()]
-        );
-        ui.set_status_detail(None);
         assert!(ui.status.as_ref().expect("working status").details.is_empty());
 
         // The turn ends: the status goes first (`run_turn`'s end), and the
@@ -14345,24 +14002,22 @@ mod tests {
             is_error: false,
             body: format_tool_result_from_raw("bash", r#"{"stdout": "ok", "stderr": "", "exit_code": 0}"#, false),
         });
-        let label = "── 57s · 3 steps · +2 -2 ";
-        let rule = "─".repeat(ui.width() - label.chars().count());
-        assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), format!("{label}{rule}"));
+        let expected = format!("{} {} 57s · 3 steps · +2 -2", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN);
+        assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), expected);
     }
 
     #[test]
     fn a_turn_without_calls_ends_on_its_time_alone() {
         let ui = test_ui();
         let line = ui.turn_summary(65, super::TurnEndKind::Completed, &[]).plain();
-        assert!(line.starts_with("── 1m 05s ──"), "{line}");
-        assert_eq!(line.chars().count(), ui.width(), "{line}");
+        assert_eq!(line, format!("{} {} 1m 05s", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN));
     }
 
     /// A check the harness saw pass after the last edit is a row like the
     /// calls' rows (t-48216), `✓ Check <command>   passed after the last
     /// edit`, not a dim note carrying the runtime's sentence.
     #[test]
-    fn a_passed_check_is_a_check_row_not_a_note() {
+    fn a_passed_check_is_named_in_the_turn_end_row() {
         let mut ui = test_ui();
         let ids = BlockIdGen::default();
         ui.block(RenderBlock::System {
@@ -14370,18 +14025,10 @@ mod tests {
             level: runtime::message_stream::SystemLevel::Info,
             text: "Checks passed after the last edit: python3 -m py_compile src/app.py".to_string(),
         });
-        let history: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
-        let row = history
-            .iter()
-            .find(|row| row.starts_with("✓ Check "))
-            .unwrap_or_else(|| panic!("no check row: {history:#?}"));
-        assert!(row.starts_with("✓ Check python3 -m py_compile src/app.py "), "{row}");
-        assert!(row.ends_with(" passed after the last edit"), "{row}");
-        assert_eq!(row.chars().count(), ui.width(), "the result stands at the right edge: {row}");
-        assert!(
-            !history.iter().any(|row| row.contains("Checks passed after the last edit:")),
-            "the runtime's sentence is not on screen: {history:#?}"
-        );
+        assert!(ui.pending_history.is_empty(), "the receipt is held for the turn's end");
+        let row = ui.turn_summary(5, super::TurnEndKind::Completed, &[]).plain();
+        assert_eq!(row, format!("{} {} 5s · {} python3 -m py_compile src/app.py",
+            crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN, crate::tui::strings::VERIFIED_BY));
     }
 
     /// The card asks about the whole command, not its first sixty characters
@@ -14434,6 +14081,35 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains(long), "the whole command is on the card:\n{text}");
+    }
+
+    #[test]
+    fn marks_permission_shows_the_requested_file_path() {
+        use runtime::permission::{PermissionRequest, RiskLevel};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let request = PermissionRequest {
+            tool: "write_file".to_string(),
+            input_summary: "notes/check-note.txt".to_string(),
+            input_hash: String::new(),
+            reasoning: "The write needs approval.".to_string(),
+            choices: Vec::new(),
+            risk_level: RiskLevel::High,
+            person_only: false,
+            question: None,
+        };
+        let (responder, _answer) = tokio::sync::oneshot::channel();
+        ui.block(RenderBlock::PermissionPrompt(
+            crate::session::permission_bridge::build_render_prompt(
+                &request, responder, ids.next(),
+            ),
+        ));
+        let parked = ui.parked.as_ref().expect("the card is up");
+        let super::ParkedScreen::Dialog(dialog) = &parked.screen else {
+            panic!("a permission prompt parks a dialog");
+        };
+        assert!(dialog.body.contains(&request.input_summary), "{}", dialog.body);
     }
 
     /// A prompt only a person may answer takes no answer from a bare Enter:
@@ -14740,12 +14416,12 @@ mod tests {
         let rows: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         let first = rows
             .iter()
-            .position(|row| row.starts_with(&format!("✓ {}", shown[0])))
+            .position(|row| row.starts_with(&format!("{} {}", crate::tui::style::glyphs().tool_done, shown[0])))
             .unwrap_or_else(|| panic!("no first call row: {rows:#?}"));
         assert!(first > 0 && rows[first - 1].is_empty(), "the run keeps its gap: {rows:#?}");
         for (offset, name) in shown.iter().enumerate().skip(1) {
             assert!(
-                rows[first + offset].starts_with(&format!("✓ {name}")),
+                rows[first + offset].starts_with(&format!("{} {name}", crate::tui::style::glyphs().tool_done)),
                 "no blank row between the calls: {rows:#?}"
             );
         }
@@ -14772,7 +14448,7 @@ mod footer_key_tests {
     }
 
     fn viewer_open(ui: &super::Ui) -> bool {
-        matches!(ui.footer_view, Some(FooterView::Warnings(_)))
+        matches!(ui.footer_view, Some(FooterView::Page(_)))
     }
 
     /// Codex `handle_empty_prompt_shortcut`: a plain ← on a prompt with
@@ -14885,22 +14561,19 @@ mod footer_key_tests {
 
     /// The approved zo design's running footer (t-95970 C1): while a turn
     /// runs, row two says what Enter and Tab do to the draft — the same
-    /// choice `running_key` makes — and a quiet third row names the
-    /// transcript keys. An empty prompt keeps its short hint, and a host
+    /// choice `running_key` makes. An empty prompt keeps its short hint, and a host
     /// notice (opening a saved conversation) is no turn: Enter does not add
     /// to anything there.
     #[test]
-    fn a_running_turn_says_what_enter_and_tab_do_and_names_the_transcript_keys() {
+    fn a_running_turn_says_what_enter_and_tab_do() {
         use crate::tui::footer_hints::{hint_row, EnterKey};
         let row = |ui: &super::Ui| hint_row(ui.footer_hints(), 80).plain();
         let mut ui = test_ui();
         ui.status = Some(Status::working(std::time::Duration::ZERO));
         assert_eq!(row(&ui), "  ← for agents · ? for shortcuts", "Enter and Tab do nothing on an empty prompt");
-        assert!(ui.footer_hints().transcript_keys, "the transcript keys stand under a running turn");
 
         ui.composer.insert_str("also check the tests");
         assert_eq!(row(&ui), "  enter to add to this turn · tab to queue next turn");
-        assert!(ui.footer_hints().transcript_keys);
 
         ui.composer.clear();
         ui.composer.insert_str("/status");
@@ -14916,11 +14589,9 @@ mod footer_key_tests {
         ui.composer.insert_str("keep this draft");
         ui.status = Some(Status::notice("Opening saved conversation · Esc to cancel"));
         assert_eq!(ui.footer_hints().mode, HintMode::Draft, "opening a conversation runs no turn");
-        assert!(!ui.footer_hints().transcript_keys);
 
         ui.status = None;
         assert_eq!(ui.footer_hints().mode, HintMode::Draft);
-        assert!(!ui.footer_hints().transcript_keys, "idle keeps the two-row footer");
     }
 
     /// `/resume`'s reader thread (t-95970 C2): it sends how far it has read
@@ -14991,7 +14662,7 @@ mod footer_key_tests {
         let _ = ui.idle_key(press(KeyCode::F(2)));
         assert!(viewer_open(&ui));
         ui.note(SystemLevel::Warn, "second");
-        let Some(FooterView::Warnings(viewer)) = ui.footer_view.as_mut() else {
+        let Some(FooterView::Page(viewer)) = ui.footer_view.as_mut() else {
             panic!("the viewer is up");
         };
         assert_eq!(viewer.lines(80, 12)[0].plain(), "  Warnings · 1 of 1 · Warning");
@@ -15942,10 +15613,8 @@ mod theme_tests {
         assert_eq!(source.matches(arms).count(), 4, "bare and named, idle and mid-turn");
     }
 
-    /// Criterion 8: the choice is saved in the codex look and on a 16-colour
-    /// terminal too, and one line says why it does not show there; a file
-    /// that could not be written and a `ZO_THEME` that will win the next
-    /// start are said the same way.
+    /// A saved theme names the 16-colour limit. A write error and an
+    /// environment override each have their own message.
     #[test]
     fn a_chosen_theme_says_what_keeps_it_from_showing_or_lasting() {
         let dracula = theme::find("dracula").expect("the dracula theme");
@@ -15953,28 +15622,26 @@ mod theme_tests {
 
         // Where it shows, it says whether a change of the terminal's theme reaches it.
         assert_eq!(
-            theme_chosen_note(&dracula, None, None, None),
+            theme_chosen_note(&dracula, None, true, None),
             (SystemLevel::Info, "theme → Dracula · pinned — /theme terminal follows the terminal's theme".to_string())
         );
         assert_eq!(
-            theme_chosen_note(&terminal, None, None, None),
+            theme_chosen_note(&terminal, None, true, None),
             (SystemLevel::Info, "theme → terminal · follows the terminal's theme".to_string())
         );
 
-        let (level, codex) = theme_chosen_note(&dracula, None, Some(theme::Unseen::CodexLook), None);
-        assert_eq!(level, SystemLevel::Info);
-        assert!(codex.starts_with("theme → Dracula") && codex.contains("marks look"), "{codex}");
-        let (_, sixteen) = theme_chosen_note(&dracula, None, Some(theme::Unseen::SixteenColours), None);
+        let (_, sixteen) = theme_chosen_note(&dracula, None, false, None);
         assert!(sixteen.starts_with("theme → Dracula") && sixteen.contains("16 colors"), "{sixteen}");
-        // `terminal` is what both of those draw anyway: nothing to add.
-        for unseen in [theme::Unseen::CodexLook, theme::Unseen::SixteenColours] {
-            assert_eq!(theme_chosen_note(&terminal, None, Some(unseen), None).1, "theme → terminal");
-        }
+        // `terminal` is what that draws anyway: nothing to add.
+        assert_eq!(
+            theme_chosen_note(&terminal, None, false, None).1,
+            "theme → terminal"
+        );
 
-        let (_, env) = theme_chosen_note(&dracula, None, None, Some("nord"));
+        let (_, env) = theme_chosen_note(&dracula, None, true, Some("nord"));
         assert!(env.starts_with("theme → Dracula") && env.contains("ZO_THEME"), "{env}");
 
-        let (level, failed) = theme_chosen_note(&dracula, Some("permission denied"), None, None);
+        let (level, failed) = theme_chosen_note(&dracula, Some("permission denied"), true, None);
         assert_eq!(level, SystemLevel::Error);
         assert!(
             failed.contains("Dracula") && failed.contains("not saved") && failed.contains("permission denied"),

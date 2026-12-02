@@ -139,6 +139,36 @@ pub fn hunk_lines(view: &DiffView, width: usize) -> Vec<Line> {
     hunk_lines_for_palette(view, width, palette::terminal_palette())
 }
 
+/// Up to eight terminal rows under a completed edit. Bound the input before
+/// syntax highlighting: a one-line generated file can be larger than the rest
+/// of a turn. The full hunks stay available to the expanded view.
+pub(super) fn compact_preview(view: &DiffView, width: usize) -> Vec<Line> {
+    const ROWS: usize = 8;
+    let mut prefix = DiffView { old_path: None, new_path: None, language: view.language.clone(), hunks: Vec::new() };
+    let mut available = ROWS + 1;
+    let mut clipped = false;
+    for hunk in view.hunks.iter().filter(|hunk| !hunk.lines.is_empty()) {
+        if available == 0 { break; }
+        let lines = hunk.lines.iter().take(available).map(|line| {
+            let limit = width.max(1).saturating_mul(ROWS + 1);
+            let end = line.text.char_indices().nth(limit).map_or(line.text.len(), |(end, _)| end);
+            clipped |= end < line.text.len();
+            runtime::message_stream::DiffLine { kind: line.kind, text: line.text[..end].to_owned() }
+        }).collect::<Vec<_>>();
+        available -= lines.len();
+        prefix.hunks.push(DiffHunk {
+            old_start: hunk.old_start, old_lines: hunk.old_lines,
+            new_start: hunk.new_start, new_lines: hunk.new_lines, lines,
+        });
+    }
+    let mut rows = hunk_lines(&prefix, width);
+    if clipped || rows.len() > ROWS {
+        rows.truncate(ROWS - 1);
+        rows.push(Line::new(vec![Span::dim("… "), Span::bold(super::strings::KEY_VIEW), Span::dim(super::strings::TO_EXPAND)]).truncated(width));
+    }
+    rows
+}
+
 /// 명시한 팔레트로 `hunks`를 화면 줄로 만든다.
 ///
 /// production과 골든이 같은 순수 정책을 쓰는 주입 이음매다. `None`이면 기존
@@ -203,15 +233,10 @@ pub fn hunk_lines_for_palette(
     out
 }
 
-/// Both number columns and the space after them: `old  new `. The marks
-/// look draws one column — a row's new number, or the old one of a row that
-/// was removed.
-fn numbers_width(gutter: usize) -> usize {
-    if one_number_column() { gutter + 1 } else { gutter * 2 + 3 }
-}
-
-fn one_number_column() -> bool {
-    super::style::current().style == super::style::TuiStyle::Marks
+/// The number column and the space after it: one column — a row's new
+/// number, or the old one of a row that was removed.
+const fn numbers_width(gutter: usize) -> usize {
+    gutter + 1
 }
 
 /// The first old and new line numbers after a hunk.
@@ -464,15 +489,10 @@ fn rendered_line(
             spans = emphasize(spans, range, word_bg);
         }
     }
-    let one_column = one_number_column();
     for (index, chunk) in wrapped_spans(&spans, content_width).into_iter().enumerate() {
         let mut row = if index == 0 {
             let column = |number: Option<usize>| number.map_or_else(String::new, |number| number.to_string());
-            let numbers = if one_column {
-                format!("{:>gutter$} ", column(new.or(old)))
-            } else {
-                format!("{:>gutter$}  {:>gutter$} ", column(old), column(new))
-            };
+            let numbers = format!("{:>gutter$} ", column(new.or(old)));
             vec![
                 Span::new(numbers, Style::new().dim()),
                 Span::new(format!("{sign} "), sign_style),
@@ -483,10 +503,10 @@ fn rendered_line(
             vec![Span::new(format!("{:cell$}", "", cell = numbers_width(gutter) + 2), Style::new().dim())]
         };
         row.extend(chunk);
-        // The marks look runs a changed row's band to the pane's edge — the
-        // row's own style, so no cell is written to carry it.
+        // A changed row's band runs to the pane's edge — the row's own
+        // style, so no cell is written to carry it.
         let line = Line::new(row);
-        out.push(match background.filter(|_| one_column) {
+        out.push(match background {
             Some(background) => line.styled(Style::new().bg(background)),
             None => line,
         });
@@ -613,11 +633,11 @@ mod tests {
         );
         let plain: Vec<String> = lines.iter().map(super::Line::plain).collect();
 
-        assert_eq!(plain[0], "100  200   kept");
-        assert_eq!(plain[1], "101      - gone");
-        assert_eq!(plain[2], "     201 + fresh");
+        assert_eq!(plain[0], "200   kept");
+        assert_eq!(plain[1], "101 - gone");
+        assert_eq!(plain[2], "201 + fresh");
         // Context advanced both cursors, so the next context line is 102/202.
-        assert_eq!(plain[3], "102  202   kept too");
+        assert_eq!(plain[3], "202   kept too");
     }
 
     /// The gutter is as wide as the widest number in the whole diff, so the
@@ -632,8 +652,8 @@ mod tests {
             80,
         );
         let plain: Vec<String> = lines.iter().map(super::Line::plain).collect();
-        assert_eq!(plain[0], "         1 + a");
-        assert_eq!(plain[2], "      9000 + b");
+        assert_eq!(plain[0], "   1 + a");
+        assert_eq!(plain[2], "9000 + b");
     }
 
     /// Added and removed lines carry the tinted background; context does not.
@@ -683,12 +703,11 @@ mod tests {
                 1,
                 vec![line(DiffLineKind::Added, "abcdefghij")],
             )]),
-            // two number columns (1 each) and three spaces, the sign and one
-            // space = 7, leaving 4 columns of content.
-            11,
+            // One column for the number, one for the sign and two spaces leave four for text.
+            8,
         );
         let plain: Vec<String> = lines.iter().map(super::Line::plain).collect();
-        assert_eq!(plain, vec!["   1 + abcd", "       efgh", "       ij"]);
+        assert_eq!(plain, vec!["1 + abcd", "    efgh", "    ij"]);
     }
 
     /// A row folds where its content is full even when a span starts there:
@@ -717,13 +736,13 @@ mod tests {
             Some(&syntax),
             None,
             // as above: 7 columns of numbers and sign, 4 of content.
-            11,
+            8,
             1,
             diff_styles(None),
         );
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain, vec!["   1 + abcd", "       efgh"]);
-        assert!(rows.iter().all(|row| row.width() <= 11), "a row ran past the pane: {plain:?}");
+        assert_eq!(plain, vec!["1 + abcd", "    efgh"]);
+        assert!(rows.iter().all(|row| row.width() <= 8), "a row ran past the pane: {plain:?}");
     }
 
     /// A huge diff is folded, and says how much it folded. Silently dropping
@@ -889,32 +908,6 @@ mod two_column_tests {
     }
 
     #[test]
-    fn old_and_new_numbers_stand_in_their_own_columns() {
-        let lines = hunk_lines(
-            &view(vec![hunk(
-                100,
-                200,
-                vec![
-                    line(DiffLineKind::Context, "kept"),
-                    line(DiffLineKind::Removed, "gone"),
-                    line(DiffLineKind::Added, "fresh"),
-                    line(DiffLineKind::Context, "kept too"),
-                ],
-            )]),
-            80,
-        );
-        assert_eq!(
-            plain(&lines),
-            vec![
-                "100  200   kept",
-                "101      - gone",
-                "     201 + fresh",
-                "102  202   kept too",
-            ]
-        );
-    }
-
-    #[test]
     fn a_gap_between_two_hunks_says_how_many_lines_it_skipped() {
         let lines = hunk_lines(
             &view(vec![
@@ -934,11 +927,11 @@ mod two_column_tests {
         assert_eq!(
             plain(&lines),
             vec![
-                "1  1   a",
-                "2  2   b",
-                "     ⋯ 4 unchanged lines",
-                "7  7   g",
-                "   8 + h",
+                "1   a",
+                "2   b",
+                "  ⋯ 4 unchanged lines",
+                "7   g",
+                "8 + h",
             ]
         );
     }
@@ -952,7 +945,7 @@ mod two_column_tests {
             ]),
             80,
         );
-        assert_eq!(plain(&lines)[1], "     ⋯ 1 unchanged line");
+        assert_eq!(plain(&lines)[1], "  ⋯ 1 unchanged line");
     }
 
     #[test]

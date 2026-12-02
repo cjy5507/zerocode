@@ -5,8 +5,9 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::cell::Cell;
 use std::time::Duration;
-use super::ansi::{Color, Line, Span, Style};
+use super::ansi::{Line, Span, Style};
 use super::{palette, strings};
+use super::tools::{CALL_CLOSE, CALL_OPEN};
 
 /// What a step did, as its row describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub(super) struct Step {
     pub target: String,
     /// Lines added and removed, for an edit that went through.
     pub change: Option<(usize, usize)>,
+    /// Only a process that actually exited has a verdict mark.
+    pub exit_code: Option<i32>,
     pub ok: bool,
     pub retried: bool,
     pub declined: bool,
@@ -68,12 +71,10 @@ impl Step {
     pub(super) fn failure_style(&self) -> Style {
         if self.declined {
             Style::new().dim()
-        } else if super::style::current().style == super::style::TuiStyle::Marks
-            && matches!(
-                self.outcome_kind(),
-                super::tools::ToolOutcomeKind::NotRun | super::tools::ToolOutcomeKind::Interrupted
-            )
-        {
+        } else if matches!(
+            self.outcome_kind(),
+            super::tools::ToolOutcomeKind::NotRun | super::tools::ToolOutcomeKind::Interrupted
+        ) {
             Style::new().fg(palette::NOTICE_WARN).dim()
         } else {
             Style::new().fg(palette::TOOL_FAIL).dim()
@@ -97,8 +98,14 @@ pub(super) fn completed_row(step: &Step, lead: &str, width: usize) -> Line {
     if let Some(why) = step.error.as_deref() {
         let room = width.saturating_sub(super::ansi::str_width(lead) + super::ansi::str_width(&step.verb)
             + super::ansi::str_width(RESULT_GAP) + tail.iter().map(Span::width).sum::<usize>());
-        let available = room.saturating_sub(super::tools::call_closing().len());
-        let target = super::ansi::str_width(&step.target).min(available / TARGET_SHARE);
+        let available = room.saturating_sub(CALL_CLOSE.len());
+        // Adding the exit mark takes cells from the command, keeping its
+        // diagnostic as legible as it was before the mark.
+        let mark_width = if step.kind == StepKind::Run && step.exit_code.is_some() {
+            super::ansi::str_width(strings::TOOL_FAILED) + 1
+        } else { 0 };
+        let target = super::ansi::str_width(&step.target)
+            .min((available + mark_width) / TARGET_SHARE).saturating_sub(mark_width);
         let style = tail.last().map_or(Style::new().dim(), |outcome| outcome.style);
         let cause = Line::new(vec![Span::new(format!("{RESULT_GAP}{why}"), style)]).truncated(available - target);
         tail.extend(cause.spans);
@@ -159,24 +166,15 @@ fn call_row(lead: Vec<Span>, verb: &str, target: &str, kind: StepKind, style: St
         spans.extend(tail);
         return Line::new(spans).truncated(width);
     }
-    let opening = super::tools::call_opening(verb);
-    let closing = super::tools::call_closing();
     let fixed = spans.iter().chain(tail.iter()).map(Span::width).sum::<usize>()
-        + super::ansi::str_width(&opening)
-        + super::ansi::str_width(closing);
+        + super::ansi::str_width(verb) + CALL_OPEN.len() + CALL_CLOSE.len();
     let budget = width.saturating_sub(fixed).max(1);
-    spans.extend(verb_spans(verb, &opening, style));
+    spans.push(Span::bold(verb));
+    spans.push(Span::new(CALL_OPEN, style));
     spans.extend(fitted_target(kind, target, budget, style));
-    spans.push(Span::new(closing, style));
+    spans.push(Span::new(CALL_CLOSE, style));
     spans.extend(tail);
     Line::new(spans).truncated(width)
-}
-
-/// A call's opening ([`super::tools::call_opening`]) as spans: the verb bold,
-/// what follows it in `style`.
-fn verb_spans(verb: &str, opening: &str, style: Style) -> [Span; 2] {
-    let rest = opening.strip_prefix(verb).unwrap_or(opening);
-    [Span::bold(verb.to_string()), Span::new(rest.to_string(), style)]
 }
 
 /// A call's target cut to `budget` columns, in its kind's colour
@@ -218,24 +216,22 @@ pub fn steps_word(count: usize) -> String {
 fn step_tail(step: &Step) -> Vec<Span> {
     if !step.ok {
         let base = step.failure.clone().unwrap_or_else(|| strings::TOOL_FAILED_RESULT.to_string());
-        return vec![Span::raw(RESULT_GAP), Span::new(base, step.failure_style())];
+        let mut tail = vec![Span::raw(RESULT_GAP)];
+        if step.kind == StepKind::Run && step.exit_code.is_some() {
+            tail.push(Span::new(format!("{} ", strings::TOOL_FAILED), Style::new().fg(palette::TOOL_FAIL)));
+        }
+        tail.push(Span::new(base, step.failure_style()));
+        return tail;
     }
     if let Some((added, removed)) = step.change {
-        let count = |color: Color| {
-            if super::style::current().style == super::style::TuiStyle::Marks {
-                Style::new().fg(color)
-            } else {
-                Style::new().fg(color).dim()
-            }
-        };
-        return vec![
-            Span::raw(RESULT_GAP),
-            Span::new(format!("+{added}"), count(palette::CHANGE_ADDED)),
-            Span::raw(" "),
-            Span::new(format!("-{removed}"), count(palette::CHANGE_REMOVED)),
-        ];
+        let [added, gap, removed] = super::tools::change_count_spans(added, removed);
+        return vec![Span::raw(RESULT_GAP), added, gap, removed];
     }
     let mut tail = Vec::new();
+    if step.kind == StepKind::Run && step.exit_code == Some(0) {
+        tail.push(Span::raw(RESULT_GAP));
+        tail.push(Span::new(strings::TOOL_DONE, Style::new().fg(palette::TOOL_OK)));
+    }
     if let Some(result) = &step.result {
         tail.push(Span::dim(format!("{RESULT_GAP}{result}")));
     }

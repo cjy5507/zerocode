@@ -173,7 +173,7 @@ pub use config::{
     write_local_settings_for_a_tool, local_settings_record_stamp, LocalSettingsWrite, LOCAL_RECORD_FILE,
     RECORDED_LOCAL_FILES,
 };
-pub use conversation::{is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver};
+pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
@@ -184,7 +184,7 @@ pub use conversation::{
 };
 pub use conversation::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use conversation::{
-    AgentNotification, AgentNotificationInbox, AgentNotificationKind, BackgroundWorkProbe,
+    AgentNotification, AgentNotificationInbox, AgentNotificationKind,
 };
 pub use conversation::{
     auto_compaction_tail_budget, auto_compaction_threshold_for_model, auto_compaction_threshold_from_env, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,

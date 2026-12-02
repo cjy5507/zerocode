@@ -611,7 +611,7 @@ fn a_failed_bare_tool_shows_the_cause_on_its_result_row() {
     let rows = plain(&completed_rows(&steps, 98));
     assert_eq!(rows.len(), 2);
     assert!(rows[0].starts_with("  ⎿ session_recall  failed  provide `query`"));
-    assert!(rows[1].starts_with("    Run(psql -c 'select 1')  exit 1  ERROR:"));
+    assert!(rows[1].starts_with("    Run(psql -c 'select 1')  ✗ exit 1  ERROR:"));
 
 }
 
@@ -737,7 +737,7 @@ fn failed_bash_prefers_stderr_and_error_lines_over_leading_stdout_headers() {
     ]);
     let cell = plain(&completed_rows(&steps, 78));
     assert!(
-        cell.iter().any(|row| row.contains(")  exit 1") && row.contains("Run(docker exec")),
+        cell.iter().any(|row| row.contains(")  ✗ exit 1") && row.contains("Run(docker exec")),
         "failed command row must keep closing paren and exit 1 on 78-col pane: {cell:#?}"
     );
     assert!(
@@ -779,7 +779,7 @@ fn completed_failed_commands_remain_in_order() {
     let cell = plain(&completed_rows(&steps, 98));
     assert_eq!(cell.len(), 10);
     for (n, row) in cell.iter().enumerate() {
-        assert!(row.contains(&format!("Run(probe_{n})  exit 1  ERROR: probe {n} failed")), "{row}");
+        assert!(row.contains(&format!("Run(probe_{n})  ✗ exit 1  ERROR: probe {n} failed")), "{row}");
     }
 }
 
@@ -1430,15 +1430,14 @@ fn a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart() {
 }
 
 #[test]
-fn a_named_theme_is_off_in_the_codex_look_and_on_sixteen_colour_terminals() {
+fn a_named_theme_is_off_on_sixteen_colour_terminals() {
     use super::ansi::{write_spans_for_palette, Color, Role, Span, Style};
     use super::palette::{self, ColorLevel, TerminalPalette};
 
-    if !style::in_fresh_run(&path("a_named_theme_is_off_in_the_codex_look_and_on_sixteen_colour_terminals")) {
+    if !style::in_fresh_run(&path("a_named_theme_is_off_on_sixteen_colour_terminals")) {
         return;
     }
 
-    let dark = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::TrueColor);
     let ansi16 = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::Ansi16);
 
     let snapshot = |pal: Option<TerminalPalette>| {
@@ -1476,15 +1475,7 @@ fn a_named_theme_is_off_in_the_codex_look_and_on_sixteen_colour_terminals() {
         out
     };
 
-    // Before style::init, style::current().style is TuiStyle::Codex.
-    assert_eq!(style::current().style, style::TuiStyle::Codex);
-    let _ = super::theme::set(super::theme::Theme::terminal());
-    let codex_terminal = snapshot(Some(dark));
-    let _ = super::theme::set(super::theme::find("dracula").expect("dracula"));
-    let codex_dracula = snapshot(Some(dark));
-    assert_eq!(codex_dracula, codex_terminal, "codex look ignores named theme");
-
-    // Now fix marks look and check 16-colour terminals.
+    // Fix the look and check 16-colour terminals.
     style::init(&Preferences::default());
     let _ = super::theme::set(super::theme::Theme::terminal());
     let ansi16_terminal = snapshot(Some(ansi16));
@@ -2347,7 +2338,7 @@ fn slot_of(color: Option<super::ansi::Color>) -> Option<u8> {
 /// Access`. So none of the four shares a slot with a mode mark the footer
 /// carries — `Full Access` (yellow) or `Plan mode`, a goal, a loop (magenta)
 /// — and inline code keeps its blue and links their cyan. Another terminal
-/// keeps their fixed colours, and the codex look codex's own.
+/// keeps their fixed colours.
 #[test]
 fn in_the_window_the_terminal_themes_roles_follow_the_window() {
     use super::ansi::{Color, Role};
@@ -2362,15 +2353,14 @@ fn in_the_window_the_terminal_themes_roles_follow_the_window() {
         (Role::Cwd, None),
         (Role::Warning, Some(super::palette::NOTICE_WARN)),
     ] {
-        let ink = role.terminal_ink_in(true, true);
+        let ink = role.terminal_ink_in(true);
         assert_eq!(ink, in_window, "{role:?} in the window");
         if role != Role::Warning {
             assert_ne!(slot_of(ink), full_access, "{role:?} in the window takes Full Access's slot");
         }
         assert_ne!(slot_of(ink), mode, "{role:?} in the window takes the mode marks' slot");
         let elsewhere = if role == Role::Code { Color::BLUE } else { role.terminal_color() };
-        assert_eq!(role.terminal_ink_in(true, false), Some(elsewhere), "{role:?} in another terminal");
-        assert_eq!(role.terminal_ink_in(false, true), Some(role.terminal_color()), "{role:?} in the codex look");
+        assert_eq!(role.terminal_ink_in(false), Some(elsewhere), "{role:?} in another terminal");
     }
 }
 
@@ -2489,6 +2479,7 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
         verb: verb.to_string(),
         target: target.to_string(),
         change: None,
+        exit_code: None,
         ok: true,
         retried: false,
         declined: false,
@@ -2497,6 +2488,19 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
         error: None,
         result: None,
         took: None,
+    }
+}
+
+#[test]
+fn completed_commands_show_the_process_verdict_without_colour() {
+    if !style::in_fresh_run(&path("completed_commands_show_the_process_verdict_without_colour")) { return; }
+    style::init(&Preferences::default());
+    for (exit, expected) in [(0, "✓"), (2, "✗ exit 2")] {
+        let mut group = ToolGroup::new(ToolCall::new("call".into(),
+            ToolKind::Command { command: "check".into(), background: false }));
+        assert!(group.complete("call", Outcome { ok: exit == 0, exit_code: Some(exit), ..finished("") }));
+        let rows = plain(&group.turns_live_rows(50, Duration::ZERO, false));
+        assert!(rows[0].contains(expected), "{rows:?}");
     }
 }
 
