@@ -124,6 +124,8 @@ pub struct TeammateHarness {
 pub struct ParentRegistry {
     pub session_id: String,
     pub locator: PathBuf,
+    pub agent_id: Option<String>,
+    pub subagent_type: Option<String>,
 }
 
 /// 한 줄 상태(`/status`·IDE status 프레임 재료).
@@ -215,6 +217,8 @@ pub struct PlainSession {
     /// The turn's route facts for the interactive front (t-5872): what the
     /// routing judgment and the step governor decided, as they decide it.
     route_fact: super::route_fact::RouteFactSender,
+    /// Concrete resolved effort sent on the active wire request for footer display.
+    active_effort: tokio::sync::watch::Sender<Option<api::EffortLevel>>,
     /// What this process saw of the person's work, told to the turns the
     /// person did not ask for — the window's mail line — and to their
     /// questions between turns (t-72017).
@@ -1123,6 +1127,21 @@ impl PlainSession {
                 inner.add_permission_rules(rules);
             }
         }
+        if !root {
+            if let Some(inner) = runtime.try_runtime_mut() {
+                let agent_id = options
+                    .parent_registry
+                    .as_ref()
+                    .and_then(|parent| parent.agent_id.as_deref())
+                    .unwrap_or(&handle.id);
+                let agent_type = options
+                    .parent_registry
+                    .as_ref()
+                    .and_then(|parent| parent.subagent_type.as_deref())
+                    .unwrap_or("general-purpose");
+                inner.configure_subagent_hooks(agent_id, agent_type);
+            }
+        }
         install_headless_task_delivery(&runtime, &tasks, options.headless, &handle.id);
         runtime.set_autonomous_surface(false);
         apply_active_model(&mut runtime, &model);
@@ -1182,6 +1201,7 @@ impl PlainSession {
             headless: options.headless,
             autonomy_notices: Vec::new(),
             route_fact: super::route_fact::channel(),
+            active_effort: tokio::sync::watch::channel(None).0,
             continuity: TaskContinuity::default(),
             send_words: SendWords::default(),
             idle_dreamer,
@@ -1251,6 +1271,14 @@ impl PlainSession {
     #[must_use]
     pub(crate) fn route_fact_receiver(&self) -> super::route_fact::RouteFactReceiver {
         self.route_fact.subscribe()
+    }
+
+    /// Receiver for the concrete wire effort level active on the current request.
+    #[must_use]
+    pub(crate) fn active_effort_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<api::EffortLevel>> {
+        self.active_effort.subscribe()
     }
 
     /// 도는 도구를 끊는 신호의 사본. 스캐폴드가 이걸 쥐고 있다가 Esc 에 쏜다.
@@ -1417,6 +1445,7 @@ impl PlainSession {
             thinking_config_for(self.effort),
             named_effort,
             effort_band_ceiling,
+            Some(self.active_effort.clone()),
         );
         let restore_reactive_gate =
             TurnHarness::install_reactive_verify_gate_if_coding(input, &mut self.runtime);
@@ -2727,6 +2756,7 @@ impl PlainSession {
             thinking_config_for(self.effort),
             self.effort.and_then(Effort::level),
             self.effort.and_then(Effort::band_ceiling),
+            None,
         );
         let report = {
             let Some(rt) = self.runtime.runtime.as_mut() else {
@@ -3063,6 +3093,20 @@ impl PlainSession {
         self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
+        if let Some(old_queue) = self.steering_handle() {
+            let migrated: Vec<String> = old_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            if !migrated.is_empty() {
+                new_runtime
+                    .steering_handle()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(migrated);
+            }
+        }
         let previous = std::mem::replace(&mut self.runtime, new_runtime);
         // Provider clients may own blocking transports. Retire the complete
         // runtime outside Tokio, including its transcript and tool registry.

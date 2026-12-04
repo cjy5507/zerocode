@@ -587,19 +587,38 @@ impl Default for PassportGate {
 
 #[derive(Default)]
 struct SubagentWave {
-    seen: HashSet<String>,
+    seen: HashMap<String, String>,
+    completed_ids: HashSet<String>,
+    completed: Vec<String>,
     running: usize,
 }
 
 impl SubagentWave {
     fn refresh(&mut self, progress: &[SubagentProgress]) {
-        self.seen
-            .extend(progress.iter().map(|agent| agent.agent_id.clone()));
+        let active_ids: HashSet<&str> =
+            progress.iter().map(|agent| agent.agent_id.as_str()).collect();
+        for (id, label) in &self.seen {
+            if !active_ids.contains(id.as_str()) && self.completed_ids.insert(id.clone()) {
+                self.completed.push(label.clone());
+            }
+        }
+        for agent in progress {
+            self.seen.insert(agent.agent_id.clone(), agent.label.clone());
+            if self.completed_ids.remove(&agent.agent_id) {
+                self.completed.retain(|label| label != &agent.label);
+            }
+        }
         self.running = progress.len();
     }
 
     fn summary(&self) -> Option<String> {
         (self.running > 0).then(|| super::strings::helper_wave(self.seen.len(), self.running))
+    }
+
+    fn sticky_completed_rows(&self) -> impl Iterator<Item = String> + '_ {
+        self.completed
+            .iter()
+            .map(|label| format!("✓ {}", crate::util::ansi::sanitize_inline(label)))
     }
 }
 
@@ -699,11 +718,6 @@ struct Ui {
     /// Latest owned snapshot from the asynchronous manifest/transcript watcher.
     /// Paint code only formats these values; it never performs I/O.
     subagent_progress: Vec<SubagentProgress>,
-    /// The ledger workers of the same snapshot: CLIs of their own in window
-    /// tabs of their own. Their spawn cells, the wave and the rows under the
-    /// Working line show them (t-69472); the agents overview, which stops and
-    /// messages a helper, keeps to the helpers above.
-    ledger_helpers: Vec<SubagentProgress>,
     /// Helpers observed in the current foreground wave. Finished helpers leave
     /// the running snapshot but stay in this count until the turn ends.
     subagent_wave: SubagentWave,
@@ -724,6 +738,8 @@ struct Ui {
     /// inline word beside the interrupt hint, replaced as the step governor
     /// moves the wire, cleared when the turn ends.
     route_fact: Option<RouteFact>,
+    /// Concrete effort resolved for the active wire request while a turn runs.
+    active_effort: Option<api::EffortLevel>,
     parked: Option<Parked>,
     /// Active mutually exclusive viewport overlay (`Ctrl+T`, `/model`, `/resume`, etc.).
     overlay: Option<ViewportOverlay>,
@@ -933,9 +949,14 @@ struct App {
     /// the turn-local watcher used for paint, this remains alive while a
     /// detached child outlives its spawning foreground turn.
     subagent_frame_relay: Option<events::SubagentFrameRelay>,
+    /// Session-wide manifest/transcript watcher shared between idle loop and
+    /// turns so background helpers keep updating after the foreground turn ends.
+    subagent_watcher: SubagentProgressWatcher,
     /// The turn's route facts (t-5872), read between frames while a turn
     /// runs. Re-subscribed whenever the session is replaced.
     route_fact: RouteFactReceiver,
+    /// Concrete effort resolved on outgoing wire requests; re-subscribed with the session.
+    active_effort: tokio::sync::watch::Receiver<Option<api::EffortLevel>>,
     /// A parent's `teammate.close` that arrived mid-turn (t-2513 §2.2): the
     /// turn was cancelled, and the teammate loop reads the reason here to
     /// write its closing document instead of waiting for the next word.
@@ -2199,12 +2220,7 @@ impl Ui {
     /// bounded details area while any are live; the ordinary tool context is
     /// restored as soon as the snapshot becomes empty.
     fn set_subagent_progress(&mut self, progress: Vec<SubagentProgress>) {
-        // The wave counts a ledger worker too; the agents overview, which
-        // stops and messages a helper, keeps to the helpers of this process.
         self.subagent_wave.refresh(&progress);
-        let (ledger_helpers, progress): (Vec<_>, Vec<_>) =
-            progress.into_iter().partition(|helper| helper.ledger);
-        self.ledger_helpers = ledger_helpers;
         if subagent_event_arrived(&self.subagent_progress, &progress) {
             if let Some(status) = self.status.as_mut() {
                 status.note_activity_event();
@@ -2229,14 +2245,17 @@ impl Ui {
         if !self.tool_cell.as_ref().is_some_and(ToolGroup::is_spawning) {
             return;
         }
-        let helpers = || self.subagent_progress.iter().chain(&self.ledger_helpers);
-        let rows: Vec<(String, String)> = helpers()
+        let rows: Vec<(String, String)> = self
+            .subagent_progress
+            .iter()
             .filter_map(|row| {
                 Some((row.tool_call_id.clone()?, subagent_cell_progress(row)))
             })
             .collect();
         // The file each helper writes its report to, for its finished cell.
-        let reports: Vec<(String, String)> = helpers()
+        let reports: Vec<(String, String)> = self
+            .subagent_progress
+            .iter()
             .filter_map(|row| {
                 Some((row.tool_call_id.clone()?, row.report.as_ref()?.display().to_string()))
             })
@@ -2244,7 +2263,9 @@ impl Ui {
         // The helpers that run on the helper model the person chose, as each
         // one's own record says: their calls say `sidekick` with that model
         // and effort (v2 PR 3; review t-147804, 11).
-        let sidekicks: Vec<(String, super::tools::Sidekick)> = helpers()
+        let sidekicks: Vec<(String, super::tools::Sidekick)> = self
+            .subagent_progress
+            .iter()
             .filter(|row| row.sidekick)
             .filter_map(|row| {
                 Some((row.tool_call_id.clone()?, super::tools::Sidekick {
@@ -2272,8 +2293,8 @@ impl Ui {
                 details.extend(
                     self.subagent_progress
                         .iter()
-                        .chain(&self.ledger_helpers)
-                        .map(subagent_status_detail),
+                        .map(subagent_status_detail)
+                        .chain(self.subagent_wave.sticky_completed_rows()),
                 );
             }
         }
@@ -2384,8 +2405,8 @@ impl Ui {
         self.turn_checks.clear();
         self.end_rows.clear();
         self.status = None;
+        self.active_effort = None;
         self.subagent_progress.clear();
-        self.ledger_helpers.clear();
         self.subagent_wave = SubagentWave::default();
         self.published_activity = PublishedActivity::Never;
         self.parked = None;
@@ -2664,7 +2685,7 @@ impl Ui {
         let popup = self.popup();
         let (active, tail_owns_slot) = self.active_cell(self.painter.cols() as usize);
         let pending_input = self.pending_input.lines(self.painter.cols() as usize);
-        let display_effort = fast::display_effort(&self.effort, self.fast);
+        let display_effort = self.footer_effort();
         let context_used_tokens = self
             .usage_known
             .then_some(self.ctx_tokens);
@@ -3836,6 +3857,11 @@ impl Ui {
         FooterHints {
             mode,
             warnings: self.warnings.count(),
+            running_agents: if self.status.is_none() {
+                self.subagent_progress.len()
+            } else {
+                0
+            },
         }
     }
 
@@ -3998,6 +4024,7 @@ impl Ui {
     fn show_choice(&mut self, model: &str, effort: Effort) {
         self.sync_model_display(model);
         self.effort = effort.canonical().to_string();
+        self.active_effort = None;
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
@@ -4009,6 +4036,21 @@ impl Ui {
             Some(badge) => (badge.model.as_str(), Some(badge.label)),
             None => (self.model.as_str(), self.login_note.as_deref()),
         }
+    }
+
+    /// The footer's effort label: appends `→ <active>` beside `smart` while
+    /// a turn is running so the user sees the resolved effort tier live;
+    /// idle states and static effort pins stay unchanged.
+    fn footer_effort(&self) -> String {
+        let base = match self.active_effort {
+            Some(level)
+                if self.turn_running() && self.effort == Effort::Smart.canonical() =>
+            {
+                format!("{} → {}", self.effort, level.label())
+            }
+            _ => self.effort.clone(),
+        };
+        fast::display_effort(&base, self.fast)
     }
 
     /// How much of the model's context window is left, in percent — `None`
@@ -4053,7 +4095,7 @@ impl Ui {
 
     #[cfg(test)]
     fn passive_footer_line(&self) -> Line {
-        let display_effort = fast::display_effort(&self.effort, self.fast);
+        let display_effort = self.footer_effort();
         let context_used_tokens = self
             .usage_known
             .then_some(self.ctx_tokens);
@@ -5169,7 +5211,8 @@ impl Ui {
             return true;
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let interrupt = key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c'));
+        let esc = key.code == KeyCode::Esc;
+        let ctrl_c = control && key.code == KeyCode::Char('c');
         if self.parked.is_some() {
             self.parked_key(*key);
             return true;
@@ -5202,8 +5245,8 @@ impl Ui {
             }
             MentionKey::Passed => {}
         }
-        if interrupt {
-            if self.pending_input.has_pending_steers() {
+        if esc || ctrl_c {
+            if esc && self.pending_input.has_pending_steers() {
                 self.pending_input.interrupt_and_submit_steers();
                 turn.interrupt_to_send();
                 return true;
@@ -6507,10 +6550,13 @@ impl App {
             session.registry(),
             status.session_id.clone(),
         );
+        let subagent_watcher =
+            SubagentProgressWatcher::start(session.registry(), status.session_id.clone());
         let session_cwd = session.cwd.clone();
         let cwd = view::short_cwd(&session_cwd.to_string_lossy());
         let footer_location = session_location(&session_cwd, &cwd);
         let route_fact = session.route_fact_receiver();
+        let active_effort = session.active_effort_receiver();
         let PageSearches { file_search, file_search_rx, mention_rerank, mention_rerank_rx } = page_searches(&session_cwd);
         let status_line = super::status_line::StatusLine::configured(&session_cwd);
         Ok(Self {
@@ -6543,11 +6589,11 @@ impl App {
                 passport_gate: PassportGate::default(),
                 status: None,
                 subagent_progress: Vec::new(),
-                ledger_helpers: Vec::new(),
                 subagent_wave: SubagentWave::default(),
                 published_activity: PublishedActivity::Never,
                 reasoning_scan: None,
                 route_fact: None,
+                active_effort: None,
                 parked: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
@@ -6614,7 +6660,9 @@ impl App {
             session: Some(session),
             agent_completion_pump,
             subagent_frame_relay,
+            subagent_watcher,
             route_fact,
+            active_effort,
             close_requested: None,
             file_search_rx,
             mention_rerank_rx,
@@ -6666,6 +6714,7 @@ impl App {
     /// 풀린 다음이라야 `println!` 이 codex 와 같은 바이트를 낸다.
     /// 마지막 값은 이번 실행에서 완성된 마지막 어시스턴트 답변이다 —
     /// `--last-message` 가 쓰는 것.
+    #[allow(clippy::too_many_lines)] // 한 화면 이벤트 select! 루프가 한 자리에.
     async fn drive(
         mut self,
     ) -> Result<(ExitReason, Option<SessionSummary>, String), Box<dyn std::error::Error>> {
@@ -6730,6 +6779,12 @@ impl App {
                     self.ui.on_mention_rerank(&answer);
                     self.ui.draw();
                 }
+                progress = self.subagent_watcher.changed() => {
+                    if let Some(progress) = progress {
+                        self.ui.set_subagent_progress(progress);
+                        self.ui.draw();
+                    }
+                }
                 followup = recv_agent_followup(&mut self.agent_completion_pump), if self.opening.is_none() => {
                     let prompt = Submission {
                         text: followup.text.clone(),
@@ -6762,6 +6817,15 @@ impl App {
                         if let Some(session) = self.session.as_mut() {
                             session.mark_notice_turn();
                         }
+                        let prompt = Submission {
+                            text,
+                            image_paths: Vec::new(),
+                        };
+                        Box::pin(self.run_turn_chain(Work::Turn(prompt), &mut events, None)).await;
+                        self.drive_autonomy(&mut events).await;
+                        self.ui.draw();
+                    }
+                    Command::Steer { text } => {
                         let prompt = Submission {
                             text,
                             image_paths: Vec::new(),
@@ -7008,6 +7072,12 @@ impl App {
                     self.ui.on_mention_rerank(&answer);
                     self.ui.draw();
                 }
+                progress = self.subagent_watcher.changed() => {
+                    if let Some(progress) = progress {
+                        self.ui.set_subagent_progress(progress);
+                        self.ui.draw();
+                    }
+                }
                 command = crate::ide::events::next_command(crate::ide::events::channel()) => match command {
                     Command::Steer { text } => return IdleOutcome::NextTurn(text),
                     Command::Notice { text } => return IdleOutcome::Notice(text),
@@ -7107,11 +7177,12 @@ impl App {
     /// 되살렸다(2026-10-15: zo 판에서 `/resume` 한 뒤 창 재시작이 그 전 대화를
     /// 데려왔다). source 는 사용자 훅(`fire_session_start`)과 같은 규칙이다.
     fn announce_session(&self) {
+        let session = self.session();
         if let Some(channel) = events::channel() {
             channel.enable_conversation_controls();
+            channel.set_session_id(&session.handle.id);
         }
         if let Some(reporter) = self.ui.reporter.as_ref() {
-            let session = self.session();
             reporter.session_start(
                 if session.resumed() { "resume" } else { "startup" },
                 &session.handle.id,
@@ -7778,6 +7849,7 @@ impl App {
 
     /// Start a fresh chat while keeping the previous one resumable. `/clear`
     /// takes the same road after purging both the visible screen and scrollback.
+    #[allow(clippy::too_many_lines)] // 새 세션 옵션 조립과 상태·워처 재연결이 한 자리에.
     fn start_fresh_session(&mut self, name: Option<&str>, clear_terminal: bool) {
         let invocation = self.session().invocation.clone();
         let launch: LaunchFlags = self.session().launch_flags();
@@ -7818,6 +7890,13 @@ impl App {
                 let previous_summary = self.session.take().map(|mut previous| {
                     let reason = if clear_terminal { "clear" } else { "new" };
                     previous.fire_session_end(reason);
+                    if let Some(reporter) = self.ui.reporter.as_ref() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            tokio::task::block_in_place(|| {
+                                rt.block_on(reporter.session_end(&previous.handle.id, reason));
+                            });
+                        }
+                    }
                     let _ = previous.persist();
                     summary::session_summary(
                         self.ui.usage,
@@ -7829,9 +7908,14 @@ impl App {
                 let agent_completion_pump = session.start_agent_completion_pump();
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
+                self.active_effort = self.session().active_effort_receiver();
                 self.agent_completion_pump = agent_completion_pump;
                 self.subagent_frame_relay = events::start_subagent_frame_relay(
                     events::channel(),
+                    self.session().registry(),
+                    composer_session_id.clone(),
+                );
+                self.subagent_watcher = SubagentProgressWatcher::start(
                     self.session().registry(),
                     composer_session_id.clone(),
                 );
@@ -7992,7 +8076,15 @@ impl App {
                 // 뜬다 — 재개 힌트가 트랜스크립트의 실재를 보기 때문이다.
                 let mut previous_summary = None;
                 if let Some(mut previous) = self.session.take() {
-                    previous.fire_session_end(hook_reason(ExitReason::UserExit));
+                    let reason = hook_reason(ExitReason::UserExit);
+                    previous.fire_session_end(reason);
+                    if let Some(reporter) = self.ui.reporter.as_ref() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            tokio::task::block_in_place(|| {
+                                rt.block_on(reporter.session_end(&previous.handle.id, reason));
+                            });
+                        }
+                    }
                     let _ = previous.persist();
                     previous_summary = summary::session_summary(
                         self.ui.usage,
@@ -8008,9 +8100,14 @@ impl App {
                 let agent_completion_pump = session.start_agent_completion_pump();
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
+                self.active_effort = self.session().active_effort_receiver();
                 self.agent_completion_pump = agent_completion_pump;
                 self.subagent_frame_relay = events::start_subagent_frame_relay(
                     events::channel(),
+                    self.session().registry(),
+                    composer_session_id.clone(),
+                );
+                self.subagent_watcher = SubagentProgressWatcher::start(
                     self.session().registry(),
                     composer_session_id.clone(),
                 );
@@ -8090,19 +8187,21 @@ impl App {
                 break;
             }
 
-            if let Some(followup) = self
-                .agent_completion_pump
-                .as_mut()
-                .and_then(AgentCompletionPump::try_recv_followup)
-            {
-                next_turn = Some((
-                    Work::Turn(Submission {
-                        text: followup.text.clone(),
-                        image_paths: Vec::new(),
-                    }),
-                    Some(followup),
-                ));
-                continue;
+            if !self.ui.pending_input.has_interrupted_steers() {
+                if let Some(followup) = self
+                    .agent_completion_pump
+                    .as_mut()
+                    .and_then(AgentCompletionPump::try_recv_followup)
+                {
+                    next_turn = Some((
+                        Work::Turn(Submission {
+                            text: followup.text.clone(),
+                            image_paths: Vec::new(),
+                        }),
+                        Some(followup),
+                    ));
+                    continue;
+                }
             }
 
             let mut pending = self.next_input_after_turn(completion.cancelled);
@@ -8137,8 +8236,11 @@ impl App {
         }
 
         // A plain interrupt restores control to the composer. In particular,
-        // it must not unexpectedly auto-send a Tab-queued draft.
+        // it must not unexpectedly auto-send a Tab-queued draft. Still drain any
+        // unacknowledged steers so they do not stay orphaned in the runtime queue.
         if cancelled {
+            let rejected = self.ui.pending_input.reject_unacknowledged_steers();
+            self.remove_runtime_steers(&rejected);
             return None;
         }
         let rejected = self.ui.pending_input.reject_unacknowledged_steers();
@@ -8210,7 +8312,6 @@ impl App {
         // 턴이 시작되는 순간의 크기로 접는다 — 유휴 폴 사이에 판이 바뀌었을 수 있다.
         ui.reconcile_size();
         let session_id = session.handle.id.clone();
-        let registry = session.registry();
         let transcript = session.handle.path.to_string_lossy().into_owned();
         // A turn the window's mail notice opened (t-75726): its words are not
         // the person's prompt, so no prompt hook hears them and the screen
@@ -8247,9 +8348,10 @@ impl App {
         ui.turn_tally = TurnTally::default();
         ui.committed_tool_calls.clear();
         ui.subagent_wave = SubagentWave::default();
+        ui.subagent_wave.refresh(&ui.subagent_progress);
         ui.published_activity = PublishedActivity::Never;
-        ui.set_subagent_progress(Vec::new());
         ui.set_route_fact(None);
+        ui.active_effort = None;
         let mut status = Status::working(Duration::ZERO);
         status.name_the_wait_after(super::view::WAIT_NAMED_AFTER);
         ui.status = Some(status);
@@ -8267,14 +8369,16 @@ impl App {
         // Start the watcher before the turn task: its timestamp is the turn
         // ownership boundary, so agents still running from the previous turn
         // cannot be relabelled as children of this one.
-        let mut subagent_watcher =
-            SubagentProgressWatcher::start(std::sync::Arc::clone(&registry), session_id.clone());
+        let subagent_watcher = &mut self.subagent_watcher;
         let mut subagent_watcher_open = true;
         let route_fact = &mut self.route_fact;
         // Whatever the previous turn last published is seen now, so this
         // turn's first `changed()` is its own opening fact, not a stale word.
         let _ = route_fact.borrow_and_update();
         let mut route_fact_open = true;
+        let active_effort = &mut self.active_effort;
+        let _ = active_effort.borrow_and_update();
+        let mut active_effort_open = true;
         let mut turn = turn_scaffold
             .launch()
             .spawn(session, input.text.clone(), images);
@@ -8357,6 +8461,14 @@ impl App {
                         // The turn's session is gone with its sender; the
                         // last fact stands until the row does.
                         route_fact_open = false;
+                    }
+                }
+                changed = active_effort.changed(), if active_effort_open => {
+                    if changed.is_ok() {
+                        ui.active_effort = *active_effort.borrow_and_update();
+                        ui.draw_with_queue(|| block_rx.len());
+                    } else {
+                        active_effort_open = false;
                     }
                 }
                 Some(result) = self.file_search_rx.recv() => {
@@ -8487,6 +8599,7 @@ impl App {
             session.invocation.failure = None;
         }
         ui.status = None;
+        ui.active_effort = None;
         ui.publish_working_activity(turn_scaffold.ide);
         turn_scaffold.finish(&outcome);
         // Keep the watcher's last owned snapshot for an Alt+A viewer that is
@@ -8596,6 +8709,7 @@ impl App {
     /// and the summary's characters, Esc (or the IDE's Stop) stops it and
     /// leaves the conversation as it was, and a line typed meanwhile waits to
     /// be taken up after it like one typed behind a turn.
+    #[allow(clippy::too_many_lines)] // `/compact` select! 루프와 종료 정리가 한 자리에.
     async fn compaction(&mut self, focus: Option<String>, events: &mut TerminalEvents) -> TurnOutcome {
         let mut session = self
             .session
@@ -8629,9 +8743,15 @@ impl App {
                         scaffold.cancel_turn();
                         ui.draw_with_queue(|| block_rx.len());
                     }
-                    // Nothing is listening for a steer while a summary streams;
-                    // a window notice waits for the next turn (t-75726).
-                    Command::Steer { .. } => {}
+                    // Queue steers received during compaction so they run on the
+                    // next turn instead of being dropped after `receipt: consumed`.
+                    Command::Steer { text } => {
+                        ui.pending_input.push_queued(Submission {
+                            text,
+                            image_paths: Vec::new(),
+                        });
+                        ui.draw_with_queue(|| block_rx.len());
+                    }
                     Command::Notice { text } => scaffold.hold_notice(text),
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
@@ -9017,11 +9137,11 @@ fn test_ui() -> Ui {
         passport_gate: PassportGate::default(),
         status: None,
         subagent_progress: Vec::new(),
-        ledger_helpers: Vec::new(),
         subagent_wave: SubagentWave::default(),
         published_activity: PublishedActivity::Never,
         reasoning_scan: None,
         route_fact: None,
+        active_effort: None,
         parked: None,
         overlay: None,
         recent_models: Vec::new(),
@@ -14327,7 +14447,7 @@ mod tests {
         // The turn ends: the status goes first (`run_turn`'s end), and the
         // bottom pane it drew goes with it.
         ui.status = None;
-        assert!(ui.subagent_wave.seen.contains("agent-a"), "the wave still remembers the helper");
+        assert!(ui.subagent_wave.seen.contains_key("agent-a"), "the wave still remembers the helper");
         let composer = crate::tui::composer::Composer::new();
         let frame = crate::tui::view::Frame {
             composer: &composer,
@@ -14382,10 +14502,19 @@ mod tests {
         let mut ledger = helper("ledger-a");
         ledger.ledger = true;
         ui.set_subagent_progress(vec![ledger, helper("native-b")]);
+        assert!(
+            ui.subagent_progress.iter().any(|row| row.agent_id == "ledger-a" && row.ledger),
+            "unified Alt+A roster retains ledger workers instead of partitioning them out"
+        );
         ui.set_subagent_progress(vec![helper("native-b")]);
         assert_eq!(
             ui.status.as_ref().unwrap().details.first().map(String::as_str),
             Some("agents 2 · running 1 · done 1")
+        );
+        assert!(
+            ui.status.as_ref().unwrap().details.iter().any(|row| row == "✓ inspect"),
+            "finished helper stays sticky while sibling still runs: {:?}",
+            ui.status.as_ref().unwrap().details
         );
         ui.set_subagent_progress(Vec::new());
         assert!(ui.status.as_ref().unwrap().details.is_empty());
@@ -14395,6 +14524,44 @@ mod tests {
             ui.status.as_ref().unwrap().details.first().map(String::as_str),
             Some("agents 3 · running 1 · done 2")
         );
+    }
+
+    #[test]
+    fn idle_footer_shows_running_agent_chip_when_idle_and_none_when_zero() {
+        let mut ui = test_ui();
+        assert_eq!(ui.footer_hints().running_agents, 0);
+        ui.set_subagent_progress(vec![running_helper("agent-1", "scan", "Read · a.rs", 1, 5)]);
+        assert_eq!(ui.footer_hints().running_agents, 1);
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(5)));
+        assert_eq!(ui.footer_hints().running_agents, 0, "busy working indicator already lists running agents");
+    }
+
+    #[test]
+    fn footer_effort_shows_active_resolved_level_beside_smart_only_while_running() {
+        let mut ui = test_ui();
+        ui.effort = "smart".to_string();
+        ui.active_effort = Some(api::EffortLevel::Max);
+        assert_eq!(ui.footer_effort(), "smart", "idle footer must keep static token");
+
+        ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
+        assert_eq!(ui.footer_effort(), "smart → max");
+
+        ui.fast = true;
+        assert_eq!(ui.footer_effort(), "smart → max fast");
+
+        ui.fast = false;
+        ui.effort = "high".to_string();
+        ui.active_effort = Some(api::EffortLevel::High);
+        assert_eq!(ui.footer_effort(), "high", "static effort pin does not repeat");
+
+        ui.effort = "smart".to_string();
+        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.show_choice("claude-opus-4-6", crate::effort::Effort::Max);
+        assert_eq!(ui.active_effort, None);
+
+        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.reset_conversation();
+        assert_eq!(ui.active_effort, None);
     }
 
     #[test]
