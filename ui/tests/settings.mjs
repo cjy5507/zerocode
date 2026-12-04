@@ -1055,16 +1055,6 @@ class StatefulBackend {
       changes: [],
       unsupportedKeys: [],
     };
-    // The Google login this window makes itself: one row on the provider
-    // accounts pane, and a store path the row shows.
-    this.googleAccount = {
-      signed_in: false,
-      expired: false,
-      renewable: false,
-      scoped_for_agents: true,
-      store: "/home/tester/.zo/credentials.json",
-    };
-    this.googleConsentUrl = "https://accounts.google.com/o/oauth2/v2/auth?state=fixture";
   }
 
   snapshot() {
@@ -2883,29 +2873,6 @@ class StatefulBackend {
       }
       case "relogin_codex_login": return { accounts: [], can_add: true };
       case "logout_codex_login": return { accounts: [], can_add: true };
-      case "google_account": return clone(this.googleAccount);
-      case "google_login_start": return this.googleConsentUrl;
-      // The consent screen is a person at Google, so the sign-in that lands
-      // here is the one this fixture grants: `google_login_finish` is what
-      // answers AFTER the redirect, and it answers with the login on file.
-      case "google_login_finish":
-        this.googleAccount = {
-          ...this.googleAccount,
-          signed_in: true,
-          email: "tester@example.com",
-          renewable: true,
-          scoped_for_agents: true,
-        };
-        return clone(this.googleAccount);
-      case "cancel_google_login": return null;
-      case "google_logout":
-        this.googleAccount = {
-          ...this.googleAccount,
-          signed_in: false,
-          email: undefined,
-          renewable: false,
-        };
-        return clone(this.googleAccount);
       case "hooks_report": return { enabled: true, listening: true, agents: [] };
       case "list_skills": return { skills: [], sources: [] };
       case "skills_list":
@@ -4060,7 +4027,8 @@ class StatefulBackend {
         ...this.zoSettings.providers.map((provider) => ({
           name: provider.name,
           models: (provider.models ?? []).map((model) => `${provider.name}/${typeof model === "string" ? model : model.id}`),
-          usable: true,
+          // `custom_provider_is_usable`: a router that needs a key is usable once zo can read it.
+          usable: !provider.requires_auth || this.keychain.has(`dev.zerocode.router.${provider.auth_env}`),
           credentialEnvVars: provider.auth_env ? [provider.auth_env] : [],
         })),
         ...this.zoEnvRouters,
@@ -7187,7 +7155,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
     favicon_domain: i === 0 ? "SHARED.TEST" : i === 1 ? "shared.test" : `cli-${i}.test`,
   }));
   backend.cliLogins = { rows };
-  backend.iconFixtures = new Map([["shared.test", png], ["antigravity.google", png], ["google.com", png], ["cli-119.test", png], ["cli-3.test", "data:image/png;base64,iVBORw0KGgo="]]);
+  backend.iconFixtures = new Map([["shared.test", png], ["antigravity.google", png], ["cli-119.test", png], ["cli-3.test", "data:image/png;base64,iVBORw0KGgo="]]);
   const iconCalls = (domain) => backend.calls.filter(c =>
     c.window_id === id && c.command === "agent_icon" && c.args.domain === domain).length;
   try {
@@ -7198,8 +7166,8 @@ await test("provider marks share requests, keep offline initials, and leave unch
     await list.last().waitFor({ state: "attached" });
     assertEqual(await list.count(), rows.length, "not all providers painted");
     const heading = page.locator('[data-pane="provider-accounts"] h3').filter({ has: page.locator(".agent-ico") });
-    assertEqual(await heading.count(), 4, "missing provider heading marks");
-    for (const [i, provider] of ["Claude", "Codex", "Antigravity", "Google"].entries()) {
+    assertEqual(await heading.count(), 3, "missing provider heading marks");
+    for (const [i, provider] of ["Claude", "Codex", "Antigravity"].entries()) {
       const title = heading.nth(i);
       assert(await title.getByText(new RegExp(provider)).count(), `${provider} lost its visible name`);
       await title.scrollIntoViewIfNeeded();
@@ -7218,10 +7186,10 @@ await test("provider marks share requests, keep offline initials, and leave unch
       assertEqual(await list.nth(i).locator(".agent-ico-letter").innerText(), "F", "missing or invalid mark lost the initial");
     }
     const retained = await page.evaluate(() => {
-      const hosts = ["cli-login-list", "codex-account-list", "google-account-list", "agent-installed", "agent-available"].map(el);
+      const hosts = ["cli-login-list", "codex-account-list", "agent-installed", "agent-available"].map(el);
       const watch = new MutationObserver(() => {});
       for (const host of hosts) watch.observe(host, { childList: true, subtree: true, attributes: true });
-      paintCliLogins(); paintCodexAccounts(); paintGoogleAccount(); paintAgents();
+      paintCliLogins(); paintCodexAccounts(); paintAgents();
       const mutations = watch.takeRecords().length;
       watch.disconnect();
       return mutations;
@@ -7262,7 +7230,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
     const before = backend.calls.length;
     await page.evaluate(() => { setSettingsOpen(false); setSettingsOpen(true); });
     await renderSettled(page);
-    for (const cmd of ["claude_accounts", "codex_account_list", "antigravity_accounts", "google_account", "cli_login_list"]) {
+    for (const cmd of ["claude_accounts", "codex_account_list", "antigravity_accounts", "cli_login_list"]) {
       assertEqual(backend.calls.slice(before).filter(c => c.window_id === id && c.command === cmd).length, 1, `${cmd} reads per reopen`);
     }
     return `${rows.length} CLI providers, one IPC per visible domain, stable rows on repeat paint`;
@@ -7273,97 +7241,20 @@ await test("provider marks share requests, keep offline initials, and leave unch
   }
 });
 
-await test("the provider accounts pane carries a Google card whose login the window makes", async () => {
-  // The third card on that pane, and the one whose sign-in has no CLI behind
-  // it: `google_login_start` hands back the consent URL and the window opens
-  // it in its own browser tab, so the surface a person touches is the row's
-  // three states rather than a spawned program's output.
+await test("the provider accounts pane omits the retired Google card since Antigravity accounts are shown directly", async () => {
   const openedAt = backend.calls.length;
   await openSettings(pageA, "provider-accounts");
-  await backend.waitForCall("A", "google_account", openedAt);
-  const row = pageA.locator("#google-account-list .account-row");
-  assertEqual(await row.count(), 1, "the Google card is not one row");
-  // The words come through `t()` rather than written out here: this suite
-  // switches languages in another test, and a hard-coded Korean sentence
-  // would make this one depend on the order they run in.
-  const words = await pageA.evaluate(() => ({
-    signIn: t("settings.googleAccount.signIn", "로그인"),
-    signedOut: t("settings.googleAccount.signedOut", "로그인 안 됨"),
-    relogin: t("settings.accounts.relogin", "다시 로그인"),
-    logout: t("settings.accounts.logout", "로그아웃"),
-  }));
+  await renderSettled(pageA);
+  assertEqual(await pageA.locator("#google-account-list").count(), 0, "the retired Google card should be absent");
   assertEqual(
-    await row.locator(".agent-row-name").textContent(),
-    words.signedOut,
-    "a machine with no Google login did not say so",
-  );
-  // t-59962: the card says whose login this is — the one zo and the window
-  // share — and that a terminal's agy may be signed in as someone else.
-  const loginWords = await pageA.evaluate(() => ({
-    about: document.querySelector('[data-i18n="settings.googleAccount.about"]')?.textContent ?? "",
-    note: document.getElementById("google-account-note")?.textContent ?? "",
-    differs: t("settings.googleAccount.agyDiffers", "터미널의 agy는 자기 로그인을 따로 가지므로 다른 계정일 수 있습니다."),
-    shared: t("settings.googleAccount.about", "zo 내장 에이전트용 Google 로그인(credentials.json)입니다."),
-    gauge: t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."),
-  }));
-  assertEqual(loginWords.about.trim(), loginWords.shared, "the Google card does not say whose login it shows");
-  assert(loginWords.note.includes(loginWords.differs), "the Google card does not say agy may use another login");
-  assert(loginWords.gauge.includes("agy CLI"), "the Antigravity gauge tip does not describe agy CLI");
-  // There is one Google login per machine, so there is nothing to choose —
-  // and a pressed-state control here would be a radio with one option.
-  assertEqual(
-    await pageA.locator("#google-account-list .account-pick").count(),
+    backend.calls.slice(openedAt).filter((c) => c.window_id === "A" && c.command === "google_account").length,
     0,
-    "the Google row grew a radio it has nothing to choose between",
+    "opening provider-accounts should not ask for google_account",
   );
-  assertEqual(
-    await row.locator("button").allTextContents(),
-    [words.signIn],
-    "the signed-out row did not offer exactly one way in",
-  );
-  // Signing in: Google's desktop OAuth refuses embedded user agents, so the
-  // consent URL goes to the system browser (`open_url`) and never to a tab of
-  // the window's own; the loopback listener owns completion, and the login the
-  // backend reports afterwards names who arrived.
-  await pageA.evaluate(() => {
-    window.__CONSENT_TABS__ = [];
-    window.__REAL_OPEN_BROWSER_TAB__ = window.openBrowserTab;
-    window.openBrowserTab = async (url) => {
-      window.__CONSENT_TABS__.push(url);
-      return true;
-    };
-  });
-  const signingIn = backend.calls.length;
-  await row.locator("button").click();
-  await backend.waitForCall("A", "google_login_start", signingIn);
-  const consentOpened = await backend.waitForCall("A", "open_url", signingIn);
-  await backend.waitForCall("A", "google_login_finish", signingIn);
-  await renderSettled(pageA);
-  assertEqual(
-    consentOpened.args.url,
-    "https://accounts.google.com/o/oauth2/v2/auth?state=fixture",
-    "the consent screen did not go to the system browser",
-  );
-  assertEqual(
-    await pageA.evaluate(() => window.__CONSENT_TABS__),
-    [],
-    "the consent screen opened in the window's own browser tab, which Google refuses",
-  );
-  await pageA.evaluate(() => {
-    window.openBrowserTab = window.__REAL_OPEN_BROWSER_TAB__;
-  });
-  await renderSettled(pageA);
-  assertEqual(
-    await row.locator(".agent-row-name").textContent(),
-    "tester@example.com",
-    "the finished sign-in did not name the account it belongs to",
-  );
-  assertEqual(
-    await row.locator("button").allTextContents(),
-    [words.relogin, words.logout],
-    "a signed-in Google row did not offer the repair and the way out",
-  );
-  return "signed out → consent tab → named login";
+  const gaugeTip = await pageA.evaluate(() =>
+    t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."));
+  assert(gaugeTip.includes("agy CLI"), "the Antigravity gauge tip does not describe agy CLI");
+  return "Google card omitted; Antigravity card serves agy";
 });
 
 await test("CLI 로그인 카드는 행이 말하는 길만 걷고, 못 읽는 로그인은 못 읽는다고 말한다", async () => {
@@ -8784,13 +8675,14 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   assertEqual(await offered(lowEffort), FIXTURE_LINEUP.codex.find((pick) => pick.id === FIXTURE_AUTO.codex.low.model).efforts,
     "the effort offers what the row's model takes");
   // A connection's models are the zo row's to pick from; a keyless one is
-  // listed and offers nothing.
+  // not in the list at all — no option stands that cannot be picked
+  // (t-148834, the person: 「디세이블 시키지말고」).
   const zoModels = await cellOf("zo", "high", "model").locator("optgroup").evaluateAll((groups) =>
     groups.map((group) => [group.label, [...group.querySelectorAll("option")].map((option) => [option.value, option.disabled])]));
-  assertEqual(zoModels.slice(-2), [
+  assertEqual(zoModels.slice(-1), [
     [await said("settings.workerModels.connection", "연결 · {{name}}", { name: "fixture-router" }), [["fixture-router/model-x", false]]],
-    [await said("settings.workerModels.connectionKeyless", "연결 · {{name}} — 키 필요", { name: "fixture-keyless" }), [["fixture-keyless/model-y", true]]],
   ]);
+  assertEqual(await pageA.locator("#summon-profiles-table option[disabled]").count(), 0, "a model that cannot be picked is listed");
   assertEqual(await cellOf("codex", "high", "model").locator("optgroup").evaluateAll((groups) =>
     groups.some((group) => group.querySelector('option[value^="fixture-router/"]'))), false, "a one-provider agent offered a connection");
   // The agent's standing beside its name, as the readiness table saw it.
@@ -17271,31 +17163,49 @@ function chooserRows(role) {
   }, role);
 }
 
-await test("모델 목록: 코딩 목록의 행은 zo가 보여 주는 모델 전부이고, 이전 세대는 표시를 달고 그 로그인 맨 아래에 선다 (덧붙임 B·D)", async () => withModelScene(() => {
+/* A row zo's lists name today (t-148834): not an older generation, not one
+   its provider's list left out (`unlistedSince`) or does not name
+   (`listed: false`). */
+const liveZoRow = (row) => row.band !== "superseded" && !row.unlistedSince && row.listed !== false;
+
+await test("모델 목록: 코딩 목록의 행은 zo의 목록이 오늘 이름을 댄 모델만이고, 이전 세대 · 목록에서 빠진 · 목록이 이름을 대지 않은 모델은 서지 않는다 (t-148834)", async () => withModelScene(() => {
   backend.zoSettings.providers = [
     { name: "Gateway", base_url: "https://gateway.example.test/v1", models: ["vendor/coding-model", "second-model"], requires_auth: false, connection: { id: "gateway", generation: 1 } },
     { name: "Bench", base_url: "http://127.0.0.1:8090/v1", models: ["bench-model"], requires_auth: false, connection: { id: "bench", generation: 1 } },
   ];
   backend.zoEnvRouters = [{ name: "Elsewhere", models: ["Elsewhere/env-only-model"], usable: true, credentialEnvVars: [] }];
+  backend.zoList.models.push(
+    { id: "fixture-claude-unnamed", provider: "claude", displayName: "Fixture Claude Unnamed", band: "top", supersededBy: null, listed: false },
+    { id: "fixture-openai-gone", provider: "openai", displayName: "Fixture OpenAI Gone", band: "top", supersededBy: null, unlistedSince: 1796000000, listed: false },
+  );
 }, async () => {
   const listed = backend.zoModelList();
-  const expected = [...listed.models.map((row) => row.id), ...listed.customProviders.flatMap((row) => row.models)];
+  const expected = [...listed.models.filter(liveZoRow).map((row) => row.id), ...listed.customProviders.flatMap((row) => row.models)];
+  assert(listed.models.some((row) => !liveZoRow(row)), "the scene holds rows that are not live");
   await pageA.click('[data-model-change="coding"]');
   const rows = await chooserRows("coding");
-  assertEqual(rows.map((row) => row.value).sort(), [...expected].sort(), "the coding list is not every model zo lists");
+  assertEqual(rows.map((row) => row.value).sort(), [...expected].sort(), "the coding list is not the models zo's lists name today");
   assertEqual(rows.length, expected.length, "a model was listed twice or folded away");
   assert(!await pageA.locator('.model-chooser details').count(), "the coding list hides models behind a fold");
-  const words = await pageA.evaluate(() => t("settings.models.older", "이전 세대"));
-  for (const row of rows) {
-    const superseded = listed.models.find((model) => model.id === row.value)?.band === "superseded";
-    assertEqual(row.old, superseded, `${row.value} wears the wrong generation mark`);
-    if (!superseded) continue;
-    const group = rows.filter((other) => other.group === row.group);
-    assert(group.indexOf(row) > group.findLastIndex((other) => !other.old), `${row.value} stands above a current model of its login`, group);
-  }
-  assert(await pageA.locator(".model-chooser .model-old").first().textContent() === words);
+  assertEqual(rows.filter((row) => row.old || row.disabled), [], "a row stands marked older or that cannot be picked");
   await modelScenePictures("coding-list");
-  return `${rows.length} rows = ${listed.models.length} login + ${listed.customProviders.flatMap((row) => row.models).length} router models · ${rows.filter((row) => row.old).length} older generation at the foot`;
+  return `${rows.length} rows = ${listed.models.filter(liveZoRow).length} live login + ${listed.customProviders.flatMap((row) => row.models).length} router models · ${listed.models.length - listed.models.filter(liveZoRow).length} not offered`;
+}));
+
+await test("모델 목록: 키가 없어 zo가 쓸 수 없는 라우터의 모델은 코딩 목록에 서지 않는다 (t-149288)", async () => withModelScene(() => {
+  backend.zoSettings.providers = [
+    { name: "Gateway", base_url: "https://gateway.example.test/v1", models: ["vendor/coding-model"], requires_auth: false, connection: { id: "gateway", generation: 1 } },
+    { name: "Locked", base_url: "https://locked.example.test/v1", models: ["locked-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_LOCKED_KEY", connection: { id: "locked", generation: 1 } },
+  ];
+  backend.zoEnvRouters = [{ name: "Elsewhere", models: ["Elsewhere/env-only-model"], usable: false, credentialEnvVars: ["ELSEWHERE_FIXTURE_KEY"] }];
+}, async () => {
+  const listed = backend.zoModelList();
+  assertEqual(listed.customProviders.map((row) => [row.name, row.usable]), [["Gateway", true], ["Locked", false], ["Elsewhere", false]], "zo's list does not say which routers lack their key");
+  await pageA.click('[data-model-change="coding"]');
+  const values = (await chooserRows("coding")).map((row) => row.value);
+  assert(values.includes("Gateway/vendor/coding-model"), "a router zo can use is not offered", values);
+  for (const id of ["Locked/locked-model", "Elsewhere/env-only-model"]) assert(!values.includes(id), `${id}: a router without its key is offered`, values);
+  return `${values.length} coding rows · 2 keyless routers left out`;
 }));
 
 /* `MODEL_REAL_ZO=<a copy of this machine's zo models --json>`: the coding
@@ -17309,31 +17219,29 @@ if (process.env.MODEL_REAL_ZO) await test("이 기계의 zo 목록: 구현된 �
   await pageA.click('[data-model-change="coding"]');
   const rows = await chooserRows("coding");
   const listed = backend.zoModelList();
-  const models = listed.models.length;
+  const models = listed.models.filter(liveZoRow).length;
   const routers = listed.customProviders.flatMap((row) => row.models).length;
-  assertEqual(rows.length, models + routers, "the coding list on this machine is not zo's whole list");
+  assertEqual(rows.length, models + routers, "the coding list on this machine is not the models zo's lists name today");
   await pageA.click('[data-model-change="judgment"]');
-  await pageA.locator("#model-judgment [data-model-logins] summary").click();
-  const logins = await pageA.locator("#model-judgment [data-model-logins] .model-pick-name").count();
-  assertEqual(logins, models, "the judgment list does not name every login model");
   await modelScenePictures("real-judgment-list");
   await pageA.click('[data-model-change="judgment"]');
   await pageA.click('[data-model-change="coding"]');
   await modelScenePictures("real-coding-list");
-  return `zoModels ${models} · zoCustomModels ${routers} · codingRows ${rows.length} · judgeLoginExpanded ${logins} · olderGeneration ${rows.filter((row) => row.old).length}`;
+  return `zoModels ${listed.models.length} · live ${models} · zoCustomModels ${routers} · codingRows ${rows.length}`;
 }));
 
-await test("모델 목록: 판단 목록은 로그인 모델 전부를 펼쳐 이름으로 보이고, 고를 수 없게 이유를 단다 (덧붙임 C)", async () => withModelScene(null, async () => {
+await test("모델 목록: 판단 목록에는 고를 수 없는 줄이 서지 않는다 — 로그인 모델 접힘도, 「지금은 쓸 수 없음」 묶음도 없다 (t-148834)", async () => withModelScene(() => {
+  backend.zoSettings.providers = [{ name: "Gateway", base_url: "https://gateway.example.test/v1", models: ["vendor/keyless-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_GATEWAY_KEY", connection: { id: "gateway", generation: 1 } }];
+}, async () => {
   await pageA.click('[data-model-change="judgment"]');
-  const fold = pageA.locator("#model-judgment [data-model-logins]");
-  assertEqual(await fold.count(), 1, "the login models have no line of their own");
-  await fold.locator("summary").click();
-  const names = await fold.locator(".model-pick-name").allTextContents();
-  assertEqual(names.sort(), backend.zoList.models.map((model) => model.displayName).sort(), "the opened line does not name every login model");
-  assert(await fold.locator("input").evaluateAll((inputs) => inputs.every((input) => input.disabled)), "a login model can be picked for decisions");
-  assert((await fold.textContent()).includes(await pageA.evaluate(() => t("settings.models.loginWhy", "구독 로그인은 제품의 자동 요청에 쓰지 않습니다. 코딩 모델로는 고를 수 있습니다."))), "the reason is not said");
+  const rows = await chooserRows("judgment");
+  assertEqual(rows.filter((row) => row.disabled || row.why), [], "a row stands that cannot be picked");
+  assertEqual(await pageA.locator("#model-judgment [data-model-logins]").count(), 0, "the login models stand in the judgment list");
+  assert(!rows.some((row) => row.value === JSON.stringify(["gateway", "vendor/keyless-model"])), "a connection without its key is offered");
+  const off = await pageA.evaluate(() => t("settings.models.groupOff", "지금은 쓸 수 없음"));
+  assert(!rows.some((row) => row.group === off), "the 「cannot use now」 group stands");
   await modelScenePictures("judgment-list");
-  return `${names.length} login models, each named and dimmed with the reason`;
+  return `${rows.length} judgment rows, none that cannot be picked`;
 }));
 
 await test("모델 연결: 네 묶음이 실제 상태로 서고, 로그인 줄은 펼치면 모델 이름 전부가 나온다", async () => withModelScene(() => {
@@ -17346,7 +17254,7 @@ await test("모델 연결: 네 묶음이 실제 상태로 서고, 로그인 줄�
   assertEqual(logins, [["claude", "ok"], ["openai", "ok"], ["google", "ok"], ["xai", "nologin"]], "a login's state is not its report's");
   const claude = pageA.locator('[data-model-names="claude"]');
   await claude.locator("summary").click();
-  assertEqual(await claude.locator("li").allTextContents(), backend.zoList.models.filter((model) => model.provider === "claude").sort((a, b) => (a.band === "superseded") - (b.band === "superseded")).map((model) => model.displayName));
+  assertEqual(await claude.locator("li").allTextContents(), backend.zoList.models.filter((model) => model.provider === "claude" && liveZoRow(model)).map((model) => model.displayName));
   const key = pageA.locator('[data-connection-id="gateway"]');
   assertEqual(await key.locator(".model-state").getAttribute("data-model-state"), "nokey", "a connection with no key reads as reachable");
   await modelScenePictures("connections");
@@ -18090,7 +17998,7 @@ await test("로컬 판단 모델은 기본 후보가 아니다: 받기 전엔 �
   });
 });
 
-await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 못한 모델은 적용할 수 없다; 키 없는 연결은 미리 흐리게 (시험 9)", async () => withModelScene(() => {
+await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 못한 모델은 적용할 수 없으며 고른 동안만 판정과 함께 서고 그 뒤 목록에서 빠진다; 키 없는 연결은 목록에 서지 않는다 (시험 9, t-148834)", async () => withModelScene(() => {
   backend.zoSettings.providers = [
     { name: "Judge", base_url: "https://judge.example.test/v1", models: ["judge-model"], requires_auth: false, connection: { id: "judge", generation: 2 } },
     { name: "Locked", base_url: "https://locked.example.test/v1", models: ["locked-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_LOCKED_KEY", connection: { id: "locked", generation: 1 } },
@@ -18098,9 +18006,7 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
 }, async () => {
   await pageA.click('[data-model-change="judgment"]');
   const rows = await chooserRows("judgment");
-  const locked = rows.find((row) => row.value === JSON.stringify(["locked", "locked-model"]));
-  assert(locked?.disabled, "a connection with no key can be picked for decisions");
-  assert(locked.why.includes(await pageA.evaluate(() => t("settings.models.state.nokey", "키를 찾지 못했습니다"))), "the dimmed row does not say why");
+  assert(!rows.some((row) => row.value === JSON.stringify(["locked", "locked-model"])), "a connection with no key stands in the list");
   assert(!rows.find((row) => row.value === JSON.stringify(["judge", "judge-model"])).disabled, "a connection nobody has checked yet was dimmed");
   backend.connectionCheck = { answered: false, failure: "schema" };
   let at = backend.calls.length;
@@ -18109,8 +18015,14 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
   await pageA.waitForSelector('[data-verdict="schema"]');
   assert(await pageA.locator('[data-model-apply="judgment"]').isDisabled(), "a model that failed its check can be applied");
   backend.connectionCheck = { answered: true, failure: null };
-  // A failed check dims the row; checking the connection again lets it be asked again.
-  assert(await pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`).isDisabled(), "a failed model stays pickable as if unchecked");
+  // The pick in hand stands with its verdict after its check fails; once it
+  // is not the pick, the failed row is out of the list. Checking the
+  // connection again lets it be asked again.
+  const failed = pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`);
+  assert(await failed.isChecked() && !await failed.isDisabled(), "the pick in hand left the list or was dimmed when its check failed");
+  await pageA.click('[data-model-change="judgment"]');
+  await pageA.click('[data-model-change="judgment"]');
+  assertEqual(await failed.count(), 0, "a failed model stays in the list once it is not the pick");
   await pageA.evaluate(() => modelConnectionsController.checkConnection(modelConnectionsController.state.connections.find((row) => row.id === "judge")));
   await pageA.click('[data-model-change="judgment"]');
   await pageA.click('[data-model-change="judgment"]');
@@ -18121,7 +18033,7 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
   const applied = await backend.waitForCall("A", "select_model_connection", at);
   assertEqual(applied.args.reference, { id: "judge", generation: 2, model: "judge-model", protocol: "openai_logprobs" }, "the apply named another connection");
   await modelScenePictures("judgment-applied");
-  return "auto check on pick · failed check blocks apply · keyless row dimmed with its reason";
+  return "auto check on pick · failed check blocks apply, stands while picked, then leaves the list · keyless row not listed";
 }));
 
 await test("판단 모델: 답 토큰 확률을 주지 않는 서버는 확률을 글로 적는 방식으로 다시 확인해 이어지고, 「고급」에서 고른 형식은 바꾸지 않는다 (2026-11-08)", async () => withModelScene(() => {
@@ -19006,36 +18918,6 @@ await test("the Jev page is named for the decisions it shows — the tab, the ti
       assert(words.navSr === want, `${locale}: the rail's tab reads the page's name`, words);
       assert(words.line?.includes(want) && !engineName.test(words.line), `${locale}: the TypeSafe card's line names the page`, words);
       if (locale === "ko") assert(words.navTip === want, "ko: the rail's tip is the page's name", words);
-    }
-  } finally {
-    backend.settings.locale = "ko";
-  await setQualityLocale(pageA, "ko");
-  }
-  return JSON.stringify(seen);
-});
-
-/* The Google card now serves zo's built-in agent only, and explicitly notes
- * that terminal agy keeps its own separate sign-in — in every language. */
-await test("the Google card names zo and the gauge as the sign-in's users — in every language", async () => {
-  const agy = /\bagy\b/;
-  const seen = {};
-  try {
-    for (const locale of SETTINGS_QUALITY_SPEC.locales) {
-      await setQualityLocale(pageA, locale);
-      const words = await pageA.evaluate(() => {
-        const was = googleAccount;
-        try {
-          googleAccount = { signed_in: false, store: "" };
-          const none = googleLoginUnder();
-          googleAccount = { signed_in: true, renewable: true, store: "file", email: "dev@example.com" };
-          return { none, hint: googleAccountNote() };
-        } finally {
-          googleAccount = was;
-        }
-      });
-      seen[locale] = words;
-      assert(typeof words.none === "string" && words.none.includes("zo"), `${locale}: the signed-out line names zo`, words);
-      assert(typeof words.hint === "string" && words.hint.includes("zo") && agy.test(words.hint), `${locale}: the hint names zo and agy`, words);
     }
   } finally {
     backend.settings.locale = "ko";

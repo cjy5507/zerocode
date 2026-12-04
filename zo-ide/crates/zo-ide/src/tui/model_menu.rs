@@ -2,9 +2,10 @@
 //! changes the rows. Cursor and effort changes only update the selected detail.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::fmt::Write as _;
 
 use super::ansi::{Line, Span, Style};
-use super::models::{self, IndexedChoice, Pick};
+use super::models::IndexedChoice;
 use super::view::{Picker, PickerRow};
 use crate::effort::Effort;
 use crate::session::model_setup::{ModelSetup, SelectionScope};
@@ -15,12 +16,6 @@ enum Role {
     Helper,
     /// The model an `Advisor` call asks (v2 PR 5).
     Advisor,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InputMode {
-    Shortcuts,
-    Search,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +38,7 @@ pub(super) struct ModelMenu {
     pub(super) focus_style: Style,
     models: Vec<IndexedChoice>,
     recent_count: usize,
+    provider_quotas: Vec<(api::ProviderKind, Option<u8>)>,
     visible: Vec<Row>,
     query: String,
     draft: ModelSetup,
@@ -50,9 +46,10 @@ pub(super) struct ModelMenu {
     role: Role,
     helpers_available: bool,
     width: usize,
-    input_mode: InputMode,
     details: bool,
-    korean: bool,
+    /// The providers whose list has not answered yet (t-148834): their
+    /// shipped rows are not offered, and the title says their list is coming.
+    waiting: Vec<&'static str>,
 }
 
 impl ModelMenu {
@@ -63,14 +60,6 @@ impl ModelMenu {
         helpers_available: bool,
         width: usize,
     ) -> Self {
-        let korean = ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-            .is_some_and(|v| {
-                v.split(['_', '-', '.'])
-                    .next()
-                    .is_some_and(|lang| lang.eq_ignore_ascii_case("ko"))
-            });
         // Order only on opening. Current selections and models actually used
         // in this process come first. Each provider keeps its catalog order.
         let rank = |id: &str| {
@@ -84,6 +73,17 @@ impl ModelMenu {
             Some(at) => (false, at, ""),
             None => (true, 0, entry.provider),
         });
+        let mut provider_quotas: Vec<(api::ProviderKind, Option<u8>)> = Vec::new();
+        for entry in &models {
+            if let Some(kind) = entry.provider_kind {
+                if !provider_quotas.iter().any(|(k, _)| *k == kind) {
+                    let pct = crate::usage::for_provider(kind)
+                        .tightest()
+                        .and_then(|window| window.remaining_percent);
+                    provider_quotas.push((kind, pct));
+                }
+            }
+        }
         let mut menu = Self {
             focus_style: super::palette::model_selection_style(),
             view: Picker {
@@ -97,6 +97,7 @@ impl ModelMenu {
             },
             models,
             recent_count,
+            provider_quotas,
             visible: Vec::new(),
             query: String::new(),
             draft: initial.clone(),
@@ -104,36 +105,34 @@ impl ModelMenu {
             role: Role::Lead,
             helpers_available,
             width,
-            input_mode: InputMode::Shortcuts,
             details: false,
-            korean,
+            waiting: Vec::new(),
         };
         menu.resize(width);
         menu.filter();
         menu
     }
 
-    fn tr(&self, english: &'static str, korean: &'static str) -> &'static str {
-        if self.korean {
-            korean
-        } else {
-            english
-        }
+    /// Name the providers whose list is still coming, in the title.
+    pub(super) fn waiting_for(mut self, providers: Vec<&'static str>) -> Self {
+        self.waiting = providers;
+        self.refresh();
+        self
     }
 
     pub(super) fn resize(&mut self, width: usize) {
         self.width = width;
         self.view.footer = if width < 60 {
-            self.tr("Enter apply  Esc cancel  Tab role  ? keys", "Enter 적용  Esc 취소  Tab 역할  ? 키")
+            "Enter apply  Esc cancel  Tab role  ? keys"
         } else if width < 80 {
-            self.tr("Enter apply  Esc cancel  Tab role  ←→ effort  ^S scope  ?", "Enter 적용  Esc 취소  Tab 역할  ←→ 강도  ^S 범위  ?")
+            "Enter apply  Esc cancel  Tab role  ←→ effort  ^S scope  ?"
         } else {
-            self.tr(
-                "↑↓ model  ←→ effort  Tab role  Ctrl+S scope  ? info  Enter apply  Esc cancel",
-                "↑↓ 모델  ←→ 강도  Tab 역할  Ctrl+S 범위  ? 정보  Enter 적용  Esc 취소",
-            )
-        }.into();
-        if self.details { self.refresh(); }
+            "↑↓ model  ←→ effort  Tab role  Ctrl+S scope  ? info  Enter apply  Esc cancel"
+        }
+        .into();
+        if self.details {
+            self.refresh();
+        }
     }
 
     fn role_model(&self) -> Option<&str> {
@@ -157,20 +156,18 @@ impl ModelMenu {
         let query = self.query.trim().to_lowercase();
         self.visible.clear();
         self.view.rows.clear();
-        if self.role == Role::Advisor && (query.is_empty() || "off".contains(&query) || "끔".contains(&query)) {
+        if self.role == Role::Advisor && (query.is_empty() || "off".contains(&query)) {
             self.visible.push(Row::Off);
-            self.view.rows.push(PickerRow { label: self.tr("Off", "끔").into(), ..PickerRow::default() });
+            self.view.rows.push(PickerRow { label: "Off".into(), ..PickerRow::default() });
         }
-        if self.role != Role::Lead
-            && (query.is_empty() || "automatic".contains(&query) || "자동".contains(&query))
-        {
+        if self.role != Role::Lead && (query.is_empty() || "automatic".contains(&query)) {
             self.visible.push(Row::Automatic);
-            let label = if self.role == Role::Helper {
-                self.tr("Automatic delegation", "자동 위임")
+            let (label, description) = if self.role == Role::Helper {
+                ("Automatic delegation", "router picks eligible helper")
             } else {
-                self.tr("Automatic", "자동")
+                ("Automatic", "")
             };
-            self.view.rows.push(PickerRow { label: label.into(), ..PickerRow::default() });
+            self.view.rows.push(PickerRow { label: label.into(), description: description.into(), dim: false });
         }
         let active = match self.role {
             Role::Lead => Some(self.initial.model.as_str()),
@@ -184,7 +181,6 @@ impl ModelMenu {
             .iter()
             .find(|entry| entry.choice.id.eq_ignore_ascii_case(&self.draft.model))
             .map(|entry| entry.provider);
-        let mut last_group = None;
         for (index, entry) in self.models.iter().enumerate() {
             let item = &entry.choice;
             if !entry.search.contains(&query) {
@@ -193,25 +189,13 @@ impl ModelMenu {
             self.visible.push(Row::Model(index));
             let mut label = item.id.clone();
             if active.is_some_and(|m| m.eq_ignore_ascii_case(&item.id)) {
-                label.push_str(self.tr(" (current)", " (현재)"));
-            }
-            let group = if index < self.recent_count { self.tr("Recent", "최근") } else { entry.provider };
-            if last_group != Some(group) {
-                label.push_str("  ·  ");
-                label.push_str(group);
-                last_group = Some(group);
+                label.push_str(" (current)");
             }
             if self.role == Role::Advisor && lead_provider.is_some_and(|lead| lead != entry.provider) {
-                label.push_str(self.tr(
-                    "  ·  another provider — the conversation goes there too",
-                    "  ·  다른 공급자 · 대화가 그쪽으로도 갑니다",
-                ));
+                label.push_str("  ·  another provider — the conversation goes there too");
             }
-            self.view.rows.push(PickerRow {
-                label,
-                description: String::new(),
-                dim: item.unlisted_since.is_some() || item.pick != Pick::Takes,
-            });
+            let description = self.row_description(index, entry);
+            self.view.rows.push(PickerRow { label, description, dim: false });
         }
         self.view.selected = self
             .visible
@@ -229,29 +213,46 @@ impl ModelMenu {
         self.refresh();
     }
 
+    fn row_description(&self, index: usize, entry: &IndexedChoice) -> String {
+        let mut parts = Vec::new();
+        if !entry.inline_meta.is_empty() {
+            parts.push(entry.inline_meta.clone());
+        }
+        if let Some(pct) = entry.provider_kind.and_then(|kind| {
+            self.provider_quotas
+                .iter()
+                .find_map(|(k, pct)| (*k == kind).then_some(*pct))
+                .flatten()
+        }) {
+            parts.push(format!("{pct}% left"));
+        }
+        if index < self.recent_count {
+            parts.push("Recent".to_string());
+        }
+        parts.join(" · ")
+    }
+
     fn selected(&self) -> Option<Row> {
         self.visible.get(self.view.selected).copied()
     }
 
+    fn selected_effective_id(&self) -> Option<&str> {
+        let Row::Model(i) = self.selected()? else {
+            return None;
+        };
+        Some(self.models[i].choice.id.as_str())
+    }
+
     fn take_row(&mut self) -> Result<(), String> {
         match self.selected() {
-            None => {
-                return Err(self
-                    .tr("No matching models", "일치하는 모델이 없습니다")
-                    .into())
-            }
+            None => return Err("No matching models".into()),
             Some(Row::Off) => self.draft.advisor = None,
             Some(Row::Automatic) if self.role == Role::Advisor => {
                 choose(&mut self.draft.advisor, core_types::tool_names::ADVISOR_AUTO);
             }
             Some(Row::Automatic) => self.draft.helper = None,
             Some(Row::Model(i)) => {
-                let item = &self.models[i].choice;
-                let model = match &item.pick {
-                    Pick::Takes => item.id.clone(),
-                    Pick::LandsOn(actual) => actual.clone(),
-                    Pick::Refused => return Err(format!("{} · {}", item.id, item.description)),
-                };
+                let model = self.models[i].choice.id.clone();
                 match self.role_choice() {
                     None => self.draft.model = model,
                     Some(slot) => choose(slot, &model),
@@ -265,17 +266,26 @@ impl ModelMenu {
         if self.take_row().is_err() {
             return;
         }
+        let effective_id = self.selected_effective_id().map(str::to_owned);
         if self.role == Role::Lead {
-            let levels = Effort::ALL;
-            let i = levels
-                .iter()
-                .position(|e| *e == self.draft.effort)
-                .unwrap_or(0);
-            self.draft.effort = levels[adjacent(i, levels.len(), forward)];
+            let levels = lead_efforts_for(effective_id.as_deref());
+            let target = match (self.draft.effort.level(), effective_id.as_deref()) {
+                (Some(level), Some(id)) if !levels.contains(&self.draft.effort) => {
+                    let clamped = api::effective_effort_for_model(level, id);
+                    Effort::from_token(clamped.label()).unwrap_or(self.draft.effort)
+                }
+                _ => self.draft.effort,
+            };
+            self.draft.effort = if !levels.contains(&self.draft.effort) && !forward {
+                target
+            } else {
+                let i = levels.iter().position(|e| *e == target).unwrap_or(0);
+                levels[adjacent(i, levels.len(), forward)]
+            };
         } else if let Some(helper) = self.role_choice().and_then(Option::as_mut) {
             // A helper or advisor with no requested effort inherits the
             // existing routing rule.
-            let levels = api::EffortLevel::LADDER;
+            let levels = helper_efforts_for(effective_id.as_deref());
             let current = helper_level(helper.effort.as_deref())
                 .and_then(|level| levels.iter().position(|l| *l == level))
                 .map_or(0, |i| i + 1);
@@ -287,62 +297,54 @@ impl ModelMenu {
 
     fn refresh(&mut self) {
         let scope = if self.draft.scope == SelectionScope::Session {
-            self.tr("this chat only", "이번 대화만")
+            "this chat only"
         } else {
-            self.tr("this chat + new chats", "현재·새 대화 기본값")
+            "this chat + new chats"
         };
         let role = match self.role {
-            Role::Lead => self.tr("Lead", "주 모델 (Lead)"),
-            Role::Helper => self.tr("Sidekick", "보조 모델 (Sidekick)"),
-            Role::Advisor => self.tr("Advisor", "조언 모델 (Advisor)"),
+            Role::Lead => "Lead",
+            Role::Helper => "Sidekick",
+            Role::Advisor => "Advisor",
         };
-        self.view.title = format!("{role}  ·  {} {scope}", self.tr("Save:", "저장"));
+        self.view.title = format!("{role}  ·  Save: {scope}");
+        if !self.waiting.is_empty() {
+            let _ = write!(self.view.title, "  ·  list coming: {}", self.waiting.join(", "));
+        }
         let effort = match self.role {
             Role::Lead => self.draft.effort.canonical(),
             Role::Helper => self.draft.helper.as_ref().and_then(|h| helper_level(h.effort.as_deref())).map_or("auto", api::EffortLevel::label),
             Role::Advisor => self.draft.advisor.as_ref().and_then(|a| helper_level(a.effort.as_deref())).map_or("auto", api::EffortLevel::label),
         };
-        let filter = if self.query.is_empty() && self.input_mode == InputMode::Search {
-            self.tr("search…", "검색…")
-        } else if self.query.is_empty() {
-            self.tr("type to search", "이름·공급자 검색")
+        let filter = if self.query.is_empty() {
+            "type to search"
         } else {
             self.query.as_str()
         };
         self.view.note = format!("/ {filter}   ·   ‹ {effort} ›");
         self.view.preview.clear();
         if self.width < 80 && self.details {
-            self.view.preview.push(Line::from_text(self.tr(
-                "↑↓ model  ←→ effort  Ctrl+S save scope", "↑↓ 모델  ←→ 강도  Ctrl+S 저장 범위"
-            )));
+            self.view
+                .preview
+                .push(Line::from_text("↑↓ model  ←→ effort  Ctrl+S save scope"));
         }
         let Some(row) = self.selected() else {
-            self.view.note = format!(
-                "/ {}   ·   {}",
-                self.query,
-                self.tr("No matches", "일치 없음")
-            );
+            self.view.note = format!("/ {}   ·   No matches", self.query);
             return;
         };
         if row == Row::Off {
-            self.view.preview.push(Line::from_text(self.tr(
-                "No advice: no request carries the Advisor tool.",
-                "조언 끔: 어떤 요청에도 Advisor 도구가 실리지 않습니다.",
-            )));
+            self.view.preview.push(Line::from_text("No advice: no request carries the Advisor tool."));
             return;
         }
         if row == Row::Automatic && self.role == Role::Advisor {
-            self.view.preview.push(Line::from_text(self.tr(
+            self.view.preview.push(Line::from_text(
                 "When advice is asked: the top model connected at the asking model's own provider.",
-                "조언을 부를 때, 부른 모델의 공급자에서 접속한 최상위 모델을 씁니다.",
-            )));
+            ));
             return;
         }
         if row == Row::Automatic {
-            self.view.preview.push(Line::from_text(self.tr(
+            self.view.preview.push(Line::from_text(
                 "The existing router selects an eligible helper when work is delegated.",
-                "위임할 일이 생기면 기존 라우터가 가능한 모델을 고릅니다.",
-            )));
+            ));
             return;
         }
         let Row::Model(index) = row else {
@@ -354,22 +356,10 @@ impl ModelMenu {
     fn describe_selected(&mut self, index: usize) {
         let entry = &self.models[index];
         let item = &entry.choice;
-        let effective_id = match &item.pick {
-            Pick::LandsOn(id) => id.as_str(),
-            _ => item.id.as_str(),
-        };
-        let detail = if let Some(since) = item.unlisted_since {
-            super::strings::unlisted_since(&models::local_clock(since))
-        } else {
-            item.description.clone()
-        };
-        if item.pick != Pick::Takes || item.unlisted_since.is_some() {
-            // The reason remains visible even where the optional preview gives way.
-            self.view.note = format!("{} · {detail}", item.id);
-        }
+        let effective_id = item.id.as_str();
         self.view.preview.push(Line::new(vec![
             Span::bold(entry.provider),
-            Span::dim(format!(" · {detail}")),
+            Span::dim(format!(" · {}", item.description)),
         ]));
         let requested = match self.role {
             Role::Lead => self.draft.effort.level(),
@@ -386,28 +376,25 @@ impl ModelMenu {
             let applied = api::effective_effort_for_model(level, effective_id);
             if applied != level {
                 self.view.preview.push(Line::from_text(format!(
-                    "{} {} → {}",
-                    self.tr("Requested effort", "요청 강도"), level.label(), applied.label()
+                    "Requested effort {} → {}",
+                    level.label(),
+                    applied.label()
                 )));
             }
         }
         if self.details {
             let profile = api::harness_profile_for_model(effective_id);
             self.view.preview.push(Line::from_text(format!(
-                "{} {} ({}) · {} {} ({})",
-                self.tr("Profile · prompt", "모델 프로파일 · 지시"),
+                "Profile · prompt {} ({}) · Tools {} ({})",
                 profile.prompt_set.key(),
                 profile.prompt_set_source.key(),
-                self.tr("Tools", "도구"),
                 profile.tool_set.key(),
                 profile.tool_set_source.key()
             )));
             self.view.preview.push(Line::from_text(format!(
-                "{} {} ({}) · {} {} ({})",
-                self.tr("Edit", "편집"),
+                "Edit {} ({}) · Finish {} ({})",
                 profile.edit_tool.key(),
                 profile.edit_tool_source.key(),
-                self.tr("Finish", "종료"),
                 profile.finish_rule.key(),
                 profile.finish_rule_source.key()
             )));
@@ -424,7 +411,6 @@ impl ModelMenu {
 
     /// Pasted text is one search edit, including a single numeric character.
     pub(super) fn paste(&mut self, value: &str) {
-        self.input_mode = InputMode::Search;
         for c in value.chars().filter(|c| !c.is_control()) {
             if self.query.len() + c.len_utf8() > 256 {
                 break;
@@ -464,24 +450,13 @@ impl ModelMenu {
                 let passed_over = next(self.role) == Role::Helper && !self.helpers_available;
                 self.role = if passed_over { next(Role::Helper) } else { next(self.role) };
                 self.query.clear();
-                self.input_mode = InputMode::Shortcuts;
                 self.filter();
                 if passed_over {
-                    return Action::Note(
-                        self.tr(
-                            "Delegation is disabled for this session.",
-                            "이 세션은 위임 도구가 비활성화되어 있습니다.",
-                        )
-                        .into(),
-                    );
+                    return Action::Note("Delegation is disabled for this session.".into());
                 }
             }
             KeyCode::Char('?') => {
                 self.details = !self.details;
-                self.refresh();
-            }
-            KeyCode::Char('/') if self.query.is_empty() => {
-                self.input_mode = InputMode::Search;
                 self.refresh();
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
@@ -499,17 +474,6 @@ impl ModelMenu {
             KeyCode::Backspace if !self.query.is_empty() => {
                 self.query.pop();
                 self.filter();
-            }
-            KeyCode::Char(c)
-                if c.is_ascii_digit() && self.query.is_empty() && key.modifiers.is_empty()
-                    && self.input_mode == InputMode::Shortcuts =>
-            {
-                if self
-                    .view
-                    .select_number(c.to_digit(10).unwrap_or_default() as usize)
-                {
-                    return self.confirm();
-                }
             }
             KeyCode::Char(c)
                 if (key.modifiers - KeyModifiers::SHIFT).is_empty()
@@ -531,7 +495,8 @@ impl ModelMenu {
                     && self.draft.scope == SelectionScope::NewSessions;
                 let explicit = promoting || !self.query.is_empty();
                 self.draft.chose_lead = self.draft.model != self.initial.model
-                    || self.draft.effort != self.initial.effort || (explicit && self.role == Role::Lead);
+                    || self.draft.effort != self.initial.effort
+                    || (explicit && self.role == Role::Lead);
                 self.draft.chose_helper = self.draft.helper != self.initial.helper
                     || (explicit && self.role == Role::Helper);
                 self.draft.chose_advisor = self.draft.advisor != self.initial.advisor
@@ -549,6 +514,35 @@ fn choose(slot: &mut Option<tools::HelperModel>, model: &str) {
         Some(choice) => model.clone_into(&mut choice.model),
         None => *slot = Some(tools::HelperModel { model: model.to_owned(), effort: None }),
     }
+}
+
+fn lead_efforts_for(effective_id: Option<&str>) -> Vec<Effort> {
+    let Some(levels) = effective_id
+        .and_then(api::accepted_efforts)
+        .filter(|levels| !levels.is_empty())
+    else {
+        return Effort::ALL.to_vec();
+    };
+    let mut out = Vec::with_capacity(levels.len() + 2);
+    out.push(Effort::Off);
+    for level in levels {
+        if let Some(effort) = Effort::from_token(level.label()) {
+            if !out.contains(&effort) {
+                out.push(effort);
+            }
+        }
+    }
+    if !out.contains(&Effort::Smart) {
+        out.push(Effort::Smart);
+    }
+    out
+}
+
+fn helper_efforts_for(effective_id: Option<&str>) -> Vec<api::EffortLevel> {
+    effective_id
+        .and_then(api::accepted_efforts)
+        .filter(|levels| !levels.is_empty())
+        .unwrap_or_else(|| api::EffortLevel::LADDER.to_vec())
 }
 
 /// The tier a helper's saved effort word asks for, read as the delegated call
@@ -572,20 +566,20 @@ mod tests {
     use super::{Action, ModelMenu};
     use crate::effort::Effort;
     use crate::session::model_setup::{ModelSetup, SelectionScope};
-    use crate::tui::models::{IndexedChoice, ModelChoice, Pick};
+    use crate::tui::models::{IndexedChoice, ModelChoice};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    fn menu(helpers: bool) -> ModelMenu {
-        let model = |id: &str, provider, pick| IndexedChoice {
+    fn entry(id: &str, provider: &'static str) -> IndexedChoice {
+        IndexedChoice {
             search: format!("{id} {provider}").to_lowercase(),
             provider,
-            choice: ModelChoice {
-                id: id.into(),
-                description: "catalog fact".into(),
-                pick,
-                unlisted_since: None,
-            },
-        };
+            provider_kind: None,
+            inline_meta: format!("{provider} · 128k · frontier"),
+            choice: ModelChoice { id: id.into(), description: "catalog fact".into() },
+        }
+    }
+
+    fn menu(helpers: bool) -> ModelMenu {
         let initial = ModelSetup {
             chose_lead: false,
             chose_helper: false,
@@ -598,9 +592,8 @@ mod tests {
         };
         ModelMenu::new(
             vec![
-                model("sample-a", "first", Pick::Takes),
-                model("sample-42", "second", Pick::Takes),
-                model("unavailable", "third", Pick::Refused),
+                entry("sample-a", "first"),
+                entry("sample-42", "second"),
             ],
             initial,
             &[],
@@ -618,14 +611,17 @@ mod tests {
     }
 
     #[test]
-    fn recent_and_provider_groups_keep_their_digit_shortcuts_after_search() {
+    fn recent_models_sort_first_and_digits_always_filter() {
         let mut menu = menu(true);
-        assert!(menu.view.rows[0].label.contains(menu.tr("Recent", "최근")));
-        assert!(menu.view.rows[1].label.contains("second"));
-        type_query(&mut menu, "sample-42");
-        assert!(menu.view.rows[0].label.contains("second"));
-        let mut menu = self::menu(true);
-        let Action::Apply(choice) = press(&mut menu, KeyCode::Char('2')) else { panic!("digit selects the model") };
+        assert!(menu.view.rows[0].description.contains("Recent"));
+        assert!(menu.view.rows[1].description.contains("second"));
+        assert!(matches!(press(&mut menu, KeyCode::Char('2')), Action::Stay));
+        assert_eq!(menu.query, "2");
+        assert_eq!(menu.view.rows.len(), 1);
+        assert_eq!(menu.view.rows[0].label, "sample-42");
+        let Action::Apply(choice) = press(&mut menu, KeyCode::Enter) else {
+            panic!("Enter applies filtered selection")
+        };
         assert_eq!(choice.model, "sample-42");
     }
 
@@ -644,6 +640,7 @@ mod tests {
             ("sample-42", Effort::Medium)
         );
     }
+
     #[test]
     fn filtered_digits_and_scope_apply_to_a_real_pair_without_changing_the_lead() {
         let mut m = menu(true);
@@ -662,6 +659,7 @@ mod tests {
         assert_eq!(helper.model, "sample-42");
         assert_eq!(helper.effort.as_deref(), Some("low"));
     }
+
     #[test]
     fn compact_footer_keeps_apply_and_cancel_visible_when_the_window_resizes() {
         let mut m = menu(true);
@@ -715,10 +713,10 @@ mod tests {
         let mut m = menu(true);
         let _ = press(&mut m, KeyCode::Tab);
         let _ = press(&mut m, KeyCode::Tab);
-        assert!(m.view.title.starts_with(m.tr("Advisor", "조언 모델 (Advisor)")), "{}", m.view.title);
-        assert_eq!(m.view.rows[0].label, m.tr("Off", "끔"));
+        assert!(m.view.title.starts_with("Advisor"), "{}", m.view.title);
+        assert_eq!(m.view.rows[0].label, "Off");
         assert_eq!(m.view.selected, 0, "off is the default");
-        let other = m.tr("another provider", "다른 공급자");
+        let other = "another provider";
         let row = |m: &ModelMenu, id: &str| m.view.rows.iter().find(|row| row.label.starts_with(id)).expect(id).label.clone();
         assert!(row(&m, "sample-42").contains(other), "{}", row(&m, "sample-42"));
         assert!(!row(&m, "sample-a").contains(other), "the lead's own provider says nothing");
@@ -739,14 +737,64 @@ mod tests {
     }
 
     #[test]
-    fn a_slash_starts_literal_search_even_when_the_first_character_is_a_number() {
-        let mut m = menu(true);
-        let _ = press(&mut m, KeyCode::Char('/'));
-        assert!(matches!(press(&mut m, KeyCode::Char('4')), Action::Stay));
-        assert_eq!(m.query, "4");
-        assert_eq!(m.view.rows.len(), 1);
-        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("filtered model") };
-        assert_eq!(setup.model, "sample-42");
+    fn effort_stepping_respects_accepted_efforts_for_the_selected_model() {
+        let _lock = crate::support::test_env_lock();
+        let initial = ModelSetup {
+            chose_lead: false,
+            chose_helper: false,
+            model: "claude-opus-5".into(),
+            effort: Effort::High,
+            helper: None,
+            scope: SelectionScope::NewSessions,
+            chose_advisor: false,
+            advisor: None,
+        };
+        let mut m = ModelMenu::new(
+            vec![
+                entry("claude-opus-5", "anthropic"),
+                entry("gemini-3.1-pro", "google"),
+            ],
+            initial,
+            &[],
+            true,
+            90,
+        );
+        let _ = press(&mut m, KeyCode::Right);
+        assert_eq!(m.draft.effort, Effort::Xhigh, "claude-opus-5 steps High -> Xhigh");
+        let _ = press(&mut m, KeyCode::Right);
+        assert_eq!(m.draft.effort, Effort::Max, "claude-opus-5 steps Xhigh -> Max");
+        let _ = press(&mut m, KeyCode::Right);
+        assert_eq!(
+            m.draft.effort,
+            Effort::Smart,
+            "anthropic skips unsupported Ultra and steps Max -> Smart"
+        );
+        let _ = press(&mut m, KeyCode::Left);
+        assert_eq!(m.draft.effort, Effort::Max);
+
+        // Google Gemini accepts Low/Medium/High: moving down onto gemini-3.1-pro
+        // snaps Max -> High on Left and skips Xhigh/Max/Ultra.
+        let _ = press(&mut m, KeyCode::Down);
+        let _ = press(&mut m, KeyCode::Left);
+        assert_eq!(m.draft.effort, Effort::High, "google snaps Max -> High on step down");
+        let _ = press(&mut m, KeyCode::Right);
+        assert_eq!(m.draft.effort, Effort::Smart, "google steps High -> Smart");
+    }
+
+    #[test]
+    fn inline_metadata_remains_visible_on_short_panes_without_preview() {
+        let m = menu(true);
+        assert!(m.view.rows[0].description.contains("first · 128k · frontier"));
+        let lines: Vec<String> = m
+            .view
+            .lines(90, 13)
+            .into_iter()
+            .map(|line| line.plain())
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.contains("first · 128k · frontier")),
+            "inline metadata must render even when short pane drops preview: {lines:?}"
+        );
     }
 
     #[test]
@@ -778,19 +826,26 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_empty_and_cancelled_selections_never_apply() {
+    fn empty_and_cancelled_selections_never_apply() {
         let mut m = menu(false);
         assert!(matches!(press(&mut m, KeyCode::Tab), Action::Note(_)));
-        type_query(&mut m, "third");
-        assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
-        type_query(&mut m, "-missing");
+        type_query(&mut m, "no-such-model");
         assert!(m.view.rows.is_empty());
         assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
         assert!(matches!(press(&mut m, KeyCode::Esc), Action::Close));
         // The advisor's role refuses what the lead's refuses.
         let mut m = menu(true);
         let _ = press(&mut m, KeyCode::BackTab);
-        type_query(&mut m, "third");
+        type_query(&mut m, "no-such-model");
         assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
+    }
+
+    /// t-148834: a provider whose list is still coming is named in the title,
+    /// in every role.
+    #[test]
+    fn the_title_names_the_lists_still_coming() {
+        let m = menu(true).waiting_for(vec!["anthropic"]);
+        assert!(m.view.title.ends_with("anthropic"), "{}", m.view.title);
+        assert!(!menu(true).view.title.contains("anthropic"));
     }
 }

@@ -148,6 +148,7 @@ impl Report<'_> {
                 "from": self.row_source(row),
                 "authRoute": row.auth_route,
                 "unlistedSince": self.unlisted_since(row),
+                "listed": self.listed(row),
                 "band": self.tier(row).map(|tier| tier.band.key()),
                 "rungs": self.tier(row).map(|tier| tier.rungs.iter().map(|rung| rung.key()).collect::<Vec<_>>()),
                 // Who placed the model in its band: the fact rule, the one
@@ -306,8 +307,12 @@ impl Report<'_> {
 
     /// When the provider's list stopped naming the row — a discovered row a
     /// session had selected, or a shipped row the provider withdrew (t-6248)
-    /// — the row stays, and says so.
+    /// — the row stays, and says so. Not under `pinned`: the shipped rows are
+    /// the list, whatever an earlier list withdrew (t-149288).
     fn unlisted_since(&self, row: &CatalogRow) -> Option<u64> {
+        if self.policy == UpdatePolicy::Pinned {
+            return None;
+        }
         if row.builtin {
             return model_discovery::withdrawn_since_in(self.catalog, &row.id);
         }
@@ -319,6 +324,21 @@ impl Report<'_> {
             .iter()
             .find(|model| model.id.eq_ignore_ascii_case(&row.id))
             .and_then(|model| model.unlisted_since)
+    }
+
+    /// Whether the row's provider's list names it today (t-148834) — what the
+    /// window offers a row on. One the list left out is not; a shipped row is
+    /// only while its provider's list names it, unless `pinned` — or a
+    /// credential no list asks with, `model_discovery::lists_shipped` — makes
+    /// the shipped rows the list; a row the person's own overlay declares is.
+    fn listed(&self, row: &CatalogRow) -> bool {
+        if self.unlisted_since(row).is_some() {
+            return false;
+        }
+        if !row.builtin || self.policy == UpdatePolicy::Pinned {
+            return true;
+        }
+        model_discovery::lists_shipped(self.catalog, row.provider.kind(), &row.id) != Some(false)
     }
 
     /// What an alias line adds: a moved alias says where it came from; one
@@ -348,12 +368,13 @@ impl Report<'_> {
     }
 
     /// Discovered rows of a provider this catalog screen does not carry —
-    /// the models another login lists (xAI, Kimi Code).
+    /// the models another login lists (xAI, Kimi Code) today: not one its
+    /// list left out, kept for a session that selected it (t-149288).
     fn other_logins(&self) -> Vec<&model_discovery::DiscoveredModel> {
         self.catalog
             .models
             .iter()
-            .filter(|model| CatalogProvider::from_key(&model.provider).is_none())
+            .filter(|model| CatalogProvider::from_key(&model.provider).is_none() && model.unlisted_since.is_none())
             .collect()
     }
 
@@ -666,6 +687,150 @@ mod tests {
         assert_eq!(json["aliasesWithoutRelease"][0]["alias"], "spark");
     }
 
+    /// t-148834: every row says whether its provider's list names it today
+    /// (`listed`) — what the window offers a row on. A shipped row the list
+    /// does not name, and every shipped row of a provider whose list has not
+    /// answered, is not listed; under `pinned` the shipped rows are the list.
+    #[test]
+    fn every_row_says_whether_its_providers_list_names_it_today() {
+        use runtime::model_catalog::ModelCatalog;
+        use runtime::model_discovery::{DiscoveredCatalog, DiscoveredModel, Overlay, SourceReport, UpdatePolicy};
+        let home = tempfile::tempdir().expect("an overlay home");
+        let user = ModelCatalog::load_from_home(home.path()).expect("an empty overlay");
+        let rows = user.rows(&super::ALL_PROVIDERS, false);
+        let shipped = |provider: &str| -> Vec<String> {
+            rows.iter().filter(|row| row.builtin && row.provider.key() == provider).map(|row| row.id.clone()).collect()
+        };
+        let (openai, claude) = (shipped("openai"), shipped("claude"));
+        assert!(openai.len() >= 2 && !claude.is_empty(), "the shipped catalog carries OpenAI and Anthropic rows");
+        let catalog = DiscoveredCatalog {
+            fetched_at: 1_796_000_000,
+            reports: vec![SourceReport {
+                provider: "openai".to_string(),
+                source: runtime::model_discovery::OPENAI_SOURCE.to_string(),
+                ok: true,
+                count: 1,
+                fetched_at: 1_796_000_000,
+                ..SourceReport::default()
+            }],
+            models: vec![DiscoveredModel {
+                provider: "openai".to_string(),
+                id: openai[0].clone(),
+                display_name: openai[0].clone(),
+                source: runtime::model_discovery::OPENAI_SOURCE.to_string(),
+                ..DiscoveredModel::default()
+            }],
+            ..Default::default()
+        };
+        let overlay = Overlay::default();
+        let listed = |policy: UpdatePolicy| -> serde_json::Value {
+            let report = super::Report {
+                policy,
+                catalog: &catalog,
+                user: &user,
+                rows: &rows,
+                overlay: &overlay,
+                merged: None,
+                tiers: &[],
+                now: 1_796_000_060,
+            };
+            serde_json::from_str(&report.json().expect("json")).unwrap()
+        };
+        let auto = listed(UpdatePolicy::Auto);
+        let row = |json: &serde_json::Value, id: &str| -> serde_json::Value {
+            json["models"].as_array().unwrap().iter().find(|row| row["id"] == id).cloned().expect("the row")
+        };
+        assert_eq!(row(&auto, &openai[0])["listed"], true, "the row the list names");
+        assert_eq!(row(&auto, &openai[1])["listed"], false, "a shipped row the list does not name");
+        assert_eq!(row(&auto, &claude[0])["listed"], false, "a shipped row of a provider whose list has not answered");
+        let pinned = listed(UpdatePolicy::Pinned);
+        assert_eq!(row(&pinned, &openai[1])["listed"], true, "pinned: the shipped rows are the list");
+        assert_eq!(row(&pinned, &claude[0])["listed"], true, "pinned: the shipped rows are the list");
+    }
+
+    /// t-149288: under `pinned` the shipped rows are the list — one an
+    /// earlier list withdrew too, a mark the cache kept from before the
+    /// person pinned. The row is listed and carries no `unlistedSince`, which
+    /// the window leaves out on its own.
+    #[test]
+    fn under_pinned_a_withdrawn_shipped_row_is_listed_and_unmarked() {
+        use runtime::model_catalog::ModelCatalog;
+        use runtime::model_discovery::{DiscoveredCatalog, Overlay, UpdatePolicy, Withdrawn};
+        let home = tempfile::tempdir().expect("an overlay home");
+        let user = ModelCatalog::load_from_home(home.path()).expect("an empty overlay");
+        let rows = user.rows(&super::ALL_PROVIDERS, false);
+        let since = 1_790_121_000;
+        let catalog = DiscoveredCatalog {
+            fetched_at: since,
+            withdrawn: vec![Withdrawn {
+                provider: "openai".to_string(),
+                id: "gpt-5.3-codex-spark".to_string(),
+                source: runtime::model_discovery::OPENAI_SOURCE.to_string(),
+                since,
+            }],
+            ..Default::default()
+        };
+        let overlay = Overlay::default();
+        let report = super::Report {
+            policy: UpdatePolicy::Pinned,
+            catalog: &catalog,
+            user: &user,
+            rows: &rows,
+            overlay: &overlay,
+            merged: None,
+            tiers: &[],
+            now: since + 60,
+        };
+        let json: serde_json::Value = serde_json::from_str(&report.json().expect("json")).unwrap();
+        let spark = json["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "gpt-5.3-codex-spark")
+            .expect("the spark row");
+        assert_eq!(spark["listed"], true, "pinned: a withdrawn shipped row is out of the list");
+        assert!(spark["unlistedSince"].is_null(), "pinned: the row still says it left the list: {spark}");
+    }
+
+    /// t-149288: a model another login's list left out — kept with
+    /// `unlisted_since` for a session that selected it — is not among that
+    /// login's models: the chip menu and the login line read `otherLogins`.
+    #[test]
+    fn another_logins_model_its_list_left_out_is_not_among_its_models() {
+        use runtime::model_catalog::ModelCatalog;
+        use runtime::model_discovery::{DiscoveredCatalog, DiscoveredModel, Overlay, UpdatePolicy};
+        let home = tempfile::tempdir().expect("an overlay home");
+        let user = ModelCatalog::load_from_home(home.path()).expect("an empty overlay");
+        let rows = user.rows(&super::ALL_PROVIDERS, false);
+        let xai = |id: &str, unlisted_since: Option<u64>| DiscoveredModel {
+            provider: "xai".to_string(),
+            id: id.to_string(),
+            display_name: id.to_string(),
+            source: runtime::model_discovery::XAI_SOURCE.to_string(),
+            unlisted_since,
+            ..Default::default()
+        };
+        let catalog = DiscoveredCatalog {
+            fetched_at: 1_790_121_000,
+            models: vec![xai("grok-4", None), xai("grok-3", Some(1_790_000_000))],
+            ..Default::default()
+        };
+        let overlay = Overlay::default();
+        let report = super::Report {
+            policy: UpdatePolicy::Auto,
+            catalog: &catalog,
+            user: &user,
+            rows: &rows,
+            overlay: &overlay,
+            merged: None,
+            tiers: &[],
+            now: 1_790_121_060,
+        };
+        let json: serde_json::Value = serde_json::from_str(&report.json().expect("json")).unwrap();
+        let ids: Vec<&str> = json["otherLogins"].as_array().unwrap().iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(ids, ["grok-4"], "a model xAI's list left out is offered as one of its models");
+    }
+
     /// C5 (t-6248): the models another login lists — xAI's for a Grok login
     /// — are seen in `zo models`, under the source that listed them, and kept
     /// out of the rows the window offers as picks.
@@ -717,6 +882,7 @@ mod tests {
     fn every_row_carries_its_band_rungs_and_accepted_efforts() {
         use runtime::model_catalog::ModelCatalog;
         use runtime::model_discovery::{DiscoveredCatalog, Overlay, UpdatePolicy};
+        let _lock = crate::support::test_env_lock();
         let home = tempfile::tempdir().expect("an overlay home");
         let user = ModelCatalog::load_from_home(home.path()).expect("an empty overlay");
         let rows = user.rows(&super::ALL_PROVIDERS, false);

@@ -6128,17 +6128,17 @@ async fn e2e_sigterm_ends_the_session_and_hands_the_terminal_back() {
     );
 }
 
-/// (e) t-3054: a session whose selected model the discovery list no longer
-/// carries still offers it in `/model` — dimmed, with the reason and the
-/// local clock of the first refresh that missed it — instead of the row
-/// vanishing under the person ("astra 모델이 갑자기 안 보임", 09-07 23:20).
+/// (e) t-148834 (the person, 12-04: 「비활성화 오래된 모델은 아애 표시
+/// 안되게」): a model its provider's list stopped naming is not offered in
+/// `/model` — not even dimmed — though the session still has it selected;
+/// the selection itself is left as it was (t-3054 kept the row dimmed).
 ///
 /// The discovery cache is the one the connection rule would have written:
 /// the OpenAI row for `gpt-6-astra` stamped `unlisted_since`. Discovery
 /// itself stays off (the harness pins `ZO_DISABLE_MODEL_DISCOVERY`), so the
 /// picker shows exactly what the cache says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_model_picker_keeps_the_selected_model_its_source_stopped_listing() {
+async fn e2e_model_picker_leaves_out_the_selected_model_its_source_stopped_listing() {
     let layout = Layout::new();
     let service = ScriptedAnthropicService::text("unused\n")
         .await
@@ -6201,28 +6201,76 @@ async fn e2e_model_picker_keeps_the_selected_model_its_source_stopped_listing() 
     let picker_at = run.output_len();
     run.send(b"/model\r").expect("open model picker");
     run.wait_for_screen_after(MODEL_MENU_TITLE, 40, picker_at, TEST_TIMEOUT);
-    run.wait_for_after("gpt-6-astra (current)", picker_at, TEST_TIMEOUT);
-    run.wait_for_after("gpt-6-astra · 공급자 목록에서 빠짐 · 09-0", picker_at, TEST_TIMEOUT);
-    // The selection wears the menu's focus band; one row down, the unlisted
-    // row is drawn as every other unselected row is.
-    let moved_at = run.output_len();
-    run.send(b"\x1b[B").expect("move off the unlisted row");
-    run.wait_for_after("gpt-6-astra (current)", moved_at, TEST_TIMEOUT);
+    run.wait_for_after("gpt-5.6-sol", picker_at, TEST_TIMEOUT);
+    run.wait_for_after(MODEL_MENU_FOOTER_END, picker_at, TEST_TIMEOUT);
     run.send(b"\x1b").expect("close model picker");
-    run.wait_for_after("Ask zo to do anything", moved_at, TEST_TIMEOUT);
+    run.wait_for_after("Ask zo to do anything", picker_at, TEST_TIMEOUT);
     let capture = run.finish();
 
-    // The picker paints one row per cursor move (`ESC[<row>;1H`) and closes
-    // its styling with `ESC[0m`; that pair bounds the row's own bytes.
-    let screen = String::from_utf8_lossy(&capture[moved_at..]);
-    let label_at = screen.find("gpt-6-astra (current)").expect("the unlisted row is offered");
-    let row_start = screen[..label_at].rfind(";1H").map_or(0, |at| at + 3);
-    let row_end = screen[label_at..].find("\x1b[0m").map_or(screen.len(), |at| label_at + at);
-    let row = &screen[row_start..row_end];
-    assert!(
-        row.contains("\x1b[2m") && !row.contains("\x1b[1m"),
-        "the unlisted row is dim, not bold: {row:?}"
-    );
+    let screen = String::from_utf8_lossy(&capture[picker_at..]);
+    assert!(!screen.contains("gpt-6-astra (current)"), "the unlisted row is offered: {screen:?}");
+    assert!(!screen.contains("공급자 목록에서 빠짐"), "the picker names an unlisted row: {screen:?}");
+    assert_eq!(service.request_bodies().await.len(), 0);
+}
+
+/// t-149288: under `modelUpdatePolicy: pinned` the shipped rows are the
+/// list — a shipped row a list withdrew before the person pinned is offered
+/// in `/model`, though the cache still holds that list's mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_model_picker_under_pinned_offers_a_shipped_row_an_earlier_list_withdrew() {
+    let layout = Layout::new();
+    layout.set_preference("modelUpdatePolicy", serde_json::json!("pinned"));
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start picker provider");
+    let since = 1_788_791_108_u64;
+    let cache_dir = layout.home.join("cache").join("model-catalog");
+    fs::create_dir_all(&cache_dir).expect("discovery cache dir");
+    fs::write(
+        cache_dir.join("discovered.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "fetched_at": since,
+            "reports": [{
+                "provider": "openai",
+                "source": "chatgpt-backend",
+                "ok": true,
+                "detail": "1 model(s)",
+                "count": 1,
+                "fetched_at": since,
+                "origin": "live"
+            }],
+            "models": [{
+                "provider": "openai",
+                "id": "gpt-5.6-sol",
+                "display_name": "GPT-5.6-Sol",
+                "prominence": 1,
+                "source": "chatgpt-backend"
+            }],
+            "withdrawn": [{"provider": "openai", "id": "gpt-5.3-codex-spark", "source": "chatgpt-backend", "since": since}]
+        }))
+        .expect("serialize the discovery cache"),
+    )
+    .expect("write the discovery cache");
+    let args = ["--permission-mode", "danger-full-access", "--model", "gpt-5.3-codex-spark"];
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[("OPENAI_API_KEY", "openai-picker-test-key"), ENGLISH_MENU],
+    )
+    .expect("spawn zo in PTY");
+
+    run.wait_for(READY, TEST_TIMEOUT);
+    let picker_at = run.output_len();
+    run.send(b"/model\r").expect("open model picker");
+    run.wait_for_screen_after(MODEL_MENU_TITLE, 40, picker_at, TEST_TIMEOUT);
+    run.wait_for_screen_after("gpt-5.3-codex-spark (current)", 40, picker_at, TEST_TIMEOUT);
+    run.send(b"\x1b").expect("close model picker");
+    run.wait_for_after("Ask zo to do anything", picker_at, TEST_TIMEOUT);
+    let _ = run.finish();
     assert_eq!(service.request_bodies().await.len(), 0);
 }
 
