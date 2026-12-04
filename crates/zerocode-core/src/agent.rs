@@ -639,6 +639,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::Flag("--effort")),
                 efforts: crate::capabilities::ZO_EFFORT_LEVELS,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalogAll,
             quota: QuotaGauge::ModelFamily,
@@ -771,6 +772,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::Flag("--effort")),
                 efforts: CLAUDE_EFFORT_LADDER,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalog("claude"),
             quota: QuotaGauge::Own("claude"),
@@ -856,6 +858,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::ConfigKv("model_reasoning_effort")),
                 efforts: CODEX_EFFORT_LADDER,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalog("openai"),
             quota: QuotaGauge::Own("codex"),
@@ -923,6 +926,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             models: ModelSource::OwnList(ListRoad {
                 words: &["models", "list", "--format", "json"],
@@ -1208,6 +1212,14 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::Flag("--effort")),
                 efforts: crate::capabilities::ANTIGRAVITY_EFFORT_LADDER,
+                // The person, 2026-12-04 (t-148144): 「agy를 어디서 부르든
+                // Neon 팀으로」. Orchestrator plans on Neon and hands the
+                // steps to its executor (Hydrogen unless agy's settings name
+                // another), picked by this name (antigravity.google/docs/models
+                // 115-118). It takes no `--effort` (ibid. 123): its planner and
+                // executor think at high unless those settings say otherwise
+                // (agy 1.5.15's changelog).
+                default_model: Some("Orchestrator (Neon)"),
             }),
             models: ModelSource::ZoCatalog("google"),
             ..Harness::PLAIN
@@ -1337,6 +1349,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             models: ModelSource::OwnList(ListRoad {
                 words: &["chat", "--list-models", "--format", "json"],
@@ -1529,6 +1542,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             ..Harness::PLAIN
         },
@@ -1641,6 +1655,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             ..Harness::PLAIN
         },
@@ -1793,6 +1808,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             models: ModelSource::ZoOtherLogin("xai"),
             quota: QuotaGauge::Own("grok"),
@@ -2222,7 +2238,7 @@ pub const CLAUDE_SPINNER_VERBS: &[&str] = &[
 /// The model road itself — `/model <id>` on the line, or a picker the chip
 /// only shows — is the row's `moves.model` in the capability table, not a
 /// second spelling here.
-const AGENT_VOICES: [(&str, AgentVoice); 4] = [
+const AGENT_VOICES: [(&str, AgentVoice); 5] = [
     (
         "claude",
         AgentVoice {
@@ -2421,7 +2437,50 @@ const AGENT_VOICES: [(&str, AgentVoice); 4] = [
             steer_road: None,
         },
     ),
+    (
+        "devin",
+        AgentVoice {
+            glyph: "◈",
+            glyph_cycle: &[],
+            busy_word: "Thinking…",
+            permission_road: None,
+            permission_modes: &[],
+            wire: None,
+            exit_command: None,
+            plan_tool: None,
+            compact_command: None,
+            rewind_command: None,
+            read_offset_base: None,
+            interrupt_key: None,
+            spinner_verbs: &[],
+            todo_tool: None,
+            helper_stop: None,
+            steer_road: None,
+        },
+    ),
 ];
+
+/// Deterministic fallback console for any cataloged CLI in [`AGENT_SPECS`]
+/// that has no bespoke entry in [`AGENT_VOICES`]. Keeps a visible status mark
+/// and word without inventing unmeasured slash commands or wire protocols.
+const DEFAULT_AGENT_VOICE: AgentVoice = AgentVoice {
+    glyph: "○",
+    glyph_cycle: &[],
+    busy_word: "Working…",
+    permission_road: None,
+    permission_modes: &[],
+    wire: None,
+    exit_command: None,
+    plan_tool: None,
+    compact_command: None,
+    rewind_command: None,
+    read_offset_base: None,
+    interrupt_key: None,
+    spinner_verbs: &[],
+    todo_tool: None,
+    helper_stop: None,
+    steer_road: None,
+};
 
 /// The silent console — no mark, no word, no roads.
 const SILENT_CONSOLE: AgentVoice = AgentVoice {
@@ -2443,14 +2502,18 @@ const SILENT_CONSOLE: AgentVoice = AgentVoice {
     steer_road: None,
 };
 
-/// One agent's console, or the silent one for an agent the table does not
-/// name.
+/// One agent's console: its bespoke row in `AGENT_VOICES`, a deterministic
+/// fallback console for any other cataloged CLI in [`AGENT_SPECS`], or the
+/// silent console when `id` is unknown.
 #[must_use]
 pub fn agent_voice(id: &str) -> AgentVoice {
-    AGENT_VOICES
-        .iter()
-        .find(|(said, _)| *said == id)
-        .map_or(SILENT_CONSOLE, |(_, voice)| *voice)
+    if let Some((_, voice)) = AGENT_VOICES.iter().find(|(said, _)| *said == id) {
+        return *voice;
+    }
+    if agent_spec(id).is_some() {
+        return DEFAULT_AGENT_VOICE;
+    }
+    SILENT_CONSOLE
 }
 
 /// The endings of a file Windows starts by its name, in the order cmd's
@@ -2565,6 +2628,7 @@ pub fn agent_presence(path_var: Option<&std::ffi::OsStr>, os: &str) -> Vec<Agent
                 .iter()
                 .copied()
                 .find(|needed| !on_path(path_var, needed));
+            let voice = agent_voice(spec.id);
             AgentPresence {
                 support: crate::capabilities::AgentSupport::for_agent(spec),
                 id: spec.id,
@@ -2577,9 +2641,9 @@ pub fn agent_presence(path_var: Option<&std::ffi::OsStr>, os: &str) -> Vec<Agent
                 missing_requirement,
                 takes_a_paste: spec.takes_a_paste(),
                 ready: spec.ready,
-                glyph: agent_voice(spec.id).glyph,
-                glyph_cycle: agent_voice(spec.id).glyph_cycle,
-                busy_word: agent_voice(spec.id).busy_word,
+                glyph: voice.glyph,
+                glyph_cycle: voice.glyph_cycle,
+                busy_word: voice.busy_word,
                 // The provider key the composer's model menu lists rows of —
                 // the row's model source ([`ModelSource::zo_provider`]); `None`
                 // for zo, which lists every row, and for every agent whose
@@ -2591,21 +2655,19 @@ pub fn agent_presence(path_var: Option<&std::ffi::OsStr>, os: &str) -> Vec<Agent
                     .moves
                     .model
                     .is_some_and(|road| matches!(road, MoveRoad::Line(_))),
-                permission_road: agent_voice(spec.id).permission_road,
-                permission_modes: agent_voice(spec.id).permission_modes,
-                wire: agent_voice(spec.id).wire.map(|road| road.protocol),
-                wire_resumes: agent_voice(spec.id)
-                    .wire
-                    .is_some_and(|road| road.resume.is_some())
-                    && agent_voice(spec.id).exit_command.is_some(),
-                compact_command: agent_voice(spec.id).compact_command,
-                rewind_command: agent_voice(spec.id).rewind_command,
-                read_offset_base: agent_voice(spec.id).read_offset_base,
-                interrupt_key: agent_voice(spec.id).interrupt_key,
-                spinner_verbs: agent_voice(spec.id).spinner_verbs,
-                todo_tool: agent_voice(spec.id).todo_tool,
-                helper_stop: agent_voice(spec.id).helper_stop,
-                steer_road: agent_voice(spec.id).steer_road,
+                permission_road: voice.permission_road,
+                permission_modes: voice.permission_modes,
+                wire: voice.wire.map(|road| road.protocol),
+                wire_resumes: voice.wire.is_some_and(|road| road.resume.is_some())
+                    && voice.exit_command.is_some(),
+                compact_command: voice.compact_command,
+                rewind_command: voice.rewind_command,
+                read_offset_base: voice.read_offset_base,
+                interrupt_key: voice.interrupt_key,
+                spinner_verbs: voice.spinner_verbs,
+                todo_tool: voice.todo_tool,
+                helper_stop: voice.helper_stop,
+                steer_road: voice.steer_road,
             }
         })
         .collect()
@@ -2740,6 +2802,19 @@ mod tests {
         assert!(super::wire_road("zo").is_none());
         let silent = super::agent_voice("nobody");
         assert_eq!(silent, super::SILENT_CONSOLE);
+        // Every cataloged agent in AGENT_SPECS — including devin and every
+        // other CLI without a bespoke row — receives a deterministic non-empty
+        // voice with glyph and busy_word.
+        for spec in &super::AGENT_SPECS {
+            let voice = super::agent_voice(spec.id);
+            assert!(
+                !voice.glyph.is_empty() && !voice.busy_word.is_empty(),
+                "{} fell back to silent voice",
+                spec.id
+            );
+        }
+        assert_eq!(super::agent_voice("devin").glyph, "◈");
+        assert_eq!(super::agent_voice("devin").busy_word, "Thinking…");
         let claude = super::agent_spec("claude").expect("claude is in the catalog");
         assert_eq!(claude.harness.models.zo_provider(), Some("claude"));
     }

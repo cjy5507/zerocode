@@ -146,14 +146,14 @@ if kind in ('stalled', 'resumed_in'):
     if (base/'more').exists(): events.append(stop('failed-again','turn_failed',3001,{'turnEndedMs':3000,'error':'fixture error'}))
     if (base/'again').exists(): events.append(stop('failed-third','turn_failed',4001,{'turnEndedMs':4000,'error':'fixture error'}))
     if (base/'release').exists(): events.append(message('worker_done'))
-if verb == 'run-current': out = {'runId':'run-1', 'seated':False}
+if verb == 'run-current': out = {'runId':'run-1','seated':False,'coordinator':{'seat':'team-9/%1','held':True}}  # a worker in another's run (t-147295)
 elif verb == 'agent-list': out = {'agents':[{'id':'codex','takesModel':True,'takesEffort':True,'installed':'yes'}]}
 elif verb == 'task-create': out = {'taskId':'t-4'}
 elif verb == 'dispatch-show':
     if not (base/'started').exists(): out = {'dispatchId':None,'lifecycle':[]}
     else:
         ended = kind in ('observed_death','observed_done') or (base/'stopped').exists()
-        out = {'dispatchId':'dp-3','open':not ended,'lifecycle':events if (base/'peeked').exists() else []}
+        out = {'dispatchId':'dp-3','open':not ended,'lifecycle':[e for e in events if e['type'] in ('went_quiet','turn_failed','resumed') or (base/'peeked').exists()]}  # the chair's news of the attempt from the first (t-147295)
 elif verb == 'worker-start':
     if kind == 'cut_once' and not (base/'cut').exists():
         (base/'cut').write_text('yes')
@@ -179,9 +179,6 @@ elif verb == 'check':
         (base/'peeked').write_text('yes')
         listed = [e for e in events if '--types' not in args or e['type'] in args[args.index('--types') + 1].split(',')]
         out = {'messages':[] if kind.startswith('observed_') or kind == 'timeout' else listed, 'deliveryId':'delivery-' + base.name}
-elif verb == 'inbox':  # the run's mail history from a moment on, newest first, read or not
-    assert args[args.index('--address')+1] == 'run:run-1' and int(args[args.index('--since')+1]) > 0, args
-    out = {'messages':list(reversed(events)),'count':len(events),'nextCursor':None}
 elif verb == 'worker-show':  # the window's rest of the worker's lead: since when, or none while it works
     rest = (base/'rest').read_text().strip() if (base/'rest').exists() else '2000'
     out = {'workerId':'w-2','state':'active','idleSinceMs':None if rest == 'none' else int(rest)}
@@ -763,7 +760,7 @@ fn stalled_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCompletion>, 
 /// A watch's memory of stops, as `watch` begins it.
 #[cfg(unix)]
 fn fresh_heard() -> Heard {
-    Heard { since_ms: 1, ..Heard::default() }
+    Heard::default()
 }
 
 /// t-146950 review 3: one silence is told once, whichever letters speak of it (a failed turn,
@@ -776,6 +773,8 @@ fn a_silence_is_told_once_and_a_new_one_after_the_worker_worked_again() {
     let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempfile::tempdir().unwrap();
     let client = fake_door(root.path(), "stalled", true);
+    // The seat's worker was started: its attempt has a record.
+    std::fs::write(root.path().join("started"), "yes").unwrap();
     let manifest = running_manifest(root.path());
     let mut rx = super::super::register_agent_completion_channel();
     super::super::mark_background_agent(manifest.agent_id.clone());
@@ -809,6 +808,45 @@ fn a_silence_is_told_once_and_a_new_one_after_the_worker_worked_again() {
     assert!(calls.lines().all(|call| !call.contains("--ack")), "a stop letter was acknowledged: {calls}");
 }
 
+/// Review t-147804 14: one silence has one stop, on the screen as to the main model — the one it
+/// was told; a later letter of the same silence changes neither — and a stop after the last
+/// continuation is dated by the rest it came at, not by the continuation's letter before it.
+#[cfg(unix)]
+#[test]
+fn the_screen_keeps_the_stop_the_main_model_was_told_dated_by_its_rest() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    // The seat's worker was started: its attempt has a record (the stops are read from it, t-147295).
+    std::fs::write(root.path().join("started"), "yes").unwrap();
+    let manifest = running_manifest(root.path());
+    let mut rx = super::super::register_agent_completion_channel();
+    super::super::mark_background_agent(manifest.agent_id.clone());
+    let mut heard = fresh_heard();
+    heed_stops(&client, &seat(), &manifest, &mut heard);
+    let told = stalled_told(&mut rx, &manifest.agent_id);
+    // A later letter of the same silence (the worker still rests since 2000).
+    std::fs::write(root.path().join("more"), "yes").unwrap();
+    heed_stops(&client, &seat(), &manifest, &mut heard);
+    let told_again = stalled_told(&mut rx, &manifest.agent_id);
+    let stored = stored_manifest(&manifest);
+    // A last continuation that went in (its letter at 1500), and the rest after it (1600).
+    let resumed_root = tempfile::tempdir().unwrap();
+    std::fs::write(resumed_root.path().join("rest"), "1600").unwrap();
+    let resumed_client = fake_door(resumed_root.path(), "resumed_in", true);
+    std::fs::write(resumed_root.path().join("started"), "yes").unwrap();
+    let resumed = running_manifest(resumed_root.path());
+    heed_stops(&resumed_client, &seat(), &resumed, &mut fresh_heard());
+    let resumed_stored = stored_manifest(&resumed);
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert_eq!(told.len(), 1, "{told:#?}");
+    assert!(told[0].starts_with("went quiet without reporting"), "{told:#?}");
+    assert!(told_again.is_empty(), "{told_again:#?}");
+    assert_eq!(stored["ledgerStop"], json!({"kind":"went_quiet","atMs":1007}), "the stop it was told: {stored}");
+    assert_eq!(resumed_stored["ledgerStop"], json!({"kind":"resume_ceiling","atMs":1600}), "{resumed_stored}");
+}
+
 /// t-146950: a main model blocked on the `Agent` call cannot read a notice, so none is told
 /// while it waits; the manifest has the stop for the screen at once, and the stop is told
 /// once the call is in the background.
@@ -818,6 +856,7 @@ fn a_stop_waits_for_the_main_model_to_stop_waiting_on_the_call() {
     let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempfile::tempdir().unwrap();
     let client = fake_door(root.path(), "stalled", true);
+    std::fs::write(root.path().join("started"), "yes").unwrap();
     let manifest = running_manifest(root.path());
     let mut rx = super::super::register_agent_completion_channel();
     let mut heard = fresh_heard();
@@ -834,9 +873,11 @@ fn a_stop_waits_for_the_main_model_to_stop_waiting_on_the_call() {
     assert_eq!(in_background.len(), 1, "{in_background:#?}");
 }
 
-/// t-146950: the watch tells the main model of a stopped worker once while it runs, reading its
-/// run's mail history from its own start, and the worker's report still settles the call
-/// afterwards; no stop letter is acknowledged on the way.
+/// t-146950, t-147295: the watch tells the main model of a stopped worker once while it runs, and
+/// the worker's report still settles the call afterwards; no stop letter is acknowledged on the
+/// way. This zo works in another's run, so the ledger's letters about the worker it summoned are
+/// that run's chair's mail: the watch reads them in the attempt's record and never reads the
+/// chair's mail.
 #[cfg(unix)]
 #[test]
 fn a_worker_that_stopped_and_then_reported_is_told_once_and_still_completes() {
@@ -868,7 +909,7 @@ fn a_worker_that_stopped_and_then_reported_is_told_once_and_still_completes() {
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0].status, "completed", "{results:?}");
     let calls: Vec<Vec<String>> = std::fs::read_to_string(root.path().join("argv.jsonl")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert!(calls.iter().any(|call| call[0] == "inbox" && call.join(" ").contains("--address run:run-1 --limit 100")), "{calls:?}");
+    assert!(calls.iter().all(|call| call[0] != "inbox"), "the watch read the chair's mail: {calls:?}");
     assert!(calls.iter().filter(|call| call.contains(&"--ack".to_owned())).all(|call| !call.join(" ").contains("went_quiet")), "{calls:?}");
 }
 

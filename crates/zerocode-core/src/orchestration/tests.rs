@@ -28879,6 +28879,124 @@ fn a_row_the_settings_screen_wrote_is_what_the_summons_launches() {
     }
 }
 
+/// Antigravity's Orchestrator, the Neon team, as its docs spell it for
+/// `--model` (antigravity.google/docs/models, t-148144 FINDINGS ①).
+const NEON_TEAM: &str = "Orchestrator (Neon)";
+
+/// The person, 2026-12-04 (t-148144): 「agy를 어디서 부르든 Neon 팀으로」. A
+/// summons of antigravity that names neither a model nor an effort runs at
+/// the row's own default in the lineup's place, and says so; one that names
+/// a model runs that model; one that names an effort alone runs it as
+/// written on the CLI's own model, since the default takes no effort; and a
+/// model the person wrote for the difficulty stands.
+#[test]
+fn an_antigravity_summons_that_names_nothing_runs_its_own_default() {
+    let default = NEON_TEAM;
+    let low = crate::summon_difficulty::LADDER[0].0;
+    let written = serde_json::json!({"smart": {"summonProfiles": {
+        "antigravity": {low: {"model": "example-fast"}}
+    }}});
+    for (root, flags, model, effort, from) in [
+        (serde_json::Value::Null, "", Some(default), None, "agent"),
+        (
+            serde_json::Value::Null,
+            "--model example-fast",
+            Some("example-fast"),
+            None,
+            DIALS_FROM_REQUEST,
+        ),
+        (
+            serde_json::Value::Null,
+            "--effort low",
+            None,
+            Some("low"),
+            DIALS_FROM_CLI_DEFAULT,
+        ),
+        (written, "", Some("example-fast"), None, DIALS_FROM_PERSON),
+    ] {
+        let launcher = RowsOf {
+            root,
+            lineup: crate::summon_difficulty::lineup::Lineup::from_catalog(
+                &serde_json::json!({"models": [
+                    {"provider": "google", "id": "example-fast", "band": "second",
+                     "rungs": ["easy", "medium", "hard"]},
+                ]}),
+                "google",
+            ),
+            chosen: low,
+            tuning: std::sync::Mutex::default(),
+        };
+        let mut bench = Bench::new();
+        bench.json("run-create --name neon-team");
+        let planned = planned_on(
+            &mut bench.ledger,
+            &mut bench.team,
+            &launcher,
+            &format!("worker-start --agent antigravity --prompt translate {flags}"),
+            bench.clock + 1,
+        );
+        assert_eq!(planned.reply.exit_code, 0, "{}", planned.reply.stderr);
+        let reply: serde_json::Value = serde_json::from_str(&planned.reply.stdout).unwrap();
+        assert_eq!(
+            (reply["model"].as_str(), reply["effort"].as_str()),
+            (model, effort),
+            "{flags}: {reply}"
+        );
+        assert_eq!(reply["dials"]["modelFrom"], from, "{flags}: {reply}");
+        let tuning = launcher.tuning.lock().unwrap().clone();
+        let mut launched = Vec::new();
+        if let Some(model) = model {
+            launched.extend(["--model".to_string(), model.to_string()]);
+        }
+        if let Some(effort) = effort {
+            launched.extend(["--effort".to_string(), effort.to_string()]);
+        }
+        assert_eq!(tuning, launched, "{flags}");
+        if effort.is_some() {
+            assert_eq!(
+                reply["dials"]["cliDefault"]["why"],
+                CLI_DEFAULT_EFFORT_ALONE
+            );
+        }
+    }
+}
+
+/// A pane the window opens naming neither a model nor an effort runs the
+/// agent's own default (t-148144); a model or an effort picked, or a model
+/// the launch line already names, is theirs; and an agent whose row names
+/// no default gets no words.
+#[test]
+fn a_pane_the_window_opens_naming_nothing_runs_the_agents_default() {
+    let default = NEON_TEAM;
+    let words = |model, effort, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        opening_words("antigravity", model, effort, &args).unwrap()
+    };
+    assert_eq!(words(None, None, &["agy"]), ["--model", default]);
+    assert_eq!(
+        words(Some("example-fast"), None, &[]),
+        ["--model", "example-fast"]
+    );
+    assert_eq!(words(None, Some("low"), &[]), ["--effort", "low"]);
+    assert!(words(None, None, &["agy", "--model", "example-fast"]).is_empty());
+    assert!(words(None, None, &["agy", "--model=example-fast"]).is_empty());
+    assert_eq!(
+        words(None, None, &["agy", "--models"]),
+        ["--model", default]
+    );
+    // A launch line that already names an effort is theirs too: the default
+    // model takes none, so adding it would drop that effort (t-148144).
+    assert!(words(None, None, &["agy", "--effort", "high"]).is_empty());
+    assert!(words(None, None, &["agy", "--effort=high"]).is_empty());
+    assert_eq!(
+        words(None, None, &["agy", "--efforts"]),
+        ["--model", default]
+    );
+    assert_eq!(default_model("antigravity"), Some(NEON_TEAM));
+    assert!(default_model("claude").is_none());
+    assert!(opening_words("claude", None, None, &[]).unwrap().is_empty());
+}
+
 /// A launcher whose rows are `lineup::row_at` over the settings `root` and
 /// `lineup` it holds, whose difficulty answer is always `chosen`, and which
 /// keeps the launch words of the last command it built.
@@ -28892,7 +29010,7 @@ struct RowsOf {
 impl Launcher for RowsOf {
     fn command_for(&self, agent: &str, prompt: &str, tuning: &[String]) -> Result<String, String> {
         *self.tuning.lock().unwrap() = tuning.to_vec();
-        Catalog(&["codex", "claude"]).command_for(agent, prompt, tuning)
+        Catalog(&["codex", "claude", "antigravity"]).command_for(agent, prompt, tuning)
     }
     fn difficulty_profile(
         &self,
@@ -29279,6 +29397,118 @@ fn dispatch_show_exposes_lifecycle_without_delivering_coordinator_mail() {
     assert_eq!(ended["lifecycle"][0]["type"], "worker_done");
     assert_eq!(ended["lifecycle"][0]["messageId"], done["messageId"]);
     assert_eq!(ended["lifecycle"][0]["from"], worker_address(&worker));
+}
+
+/// t-147295: a worker that summoned another reads that one's stops in `dispatch-show` — a turn
+/// its CLI failed, a continuation the window typed, the stall seat's reading of its silence — as
+/// it reads its report there. They stay the run chair's mail: the summoner is handed none of
+/// them, the chair is handed the same three and acknowledges them as before, and the row a
+/// silence keeps for a quiet turn is no news of the attempt.
+#[test]
+fn dispatch_show_tells_the_summoner_the_stops_that_stay_the_chairs_mail() {
+    const STOPS: &str = "went_quiet,turn_failed,resumed";
+    let mut bench = Bench::new();
+    let run = bench.json("run-create --name stops")["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_task = bench.json("task-create --spec supervise")["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, parent_pane) = bench.seat(&format!(
+        "worker-start --agent claude --task {parent_task} --prompt supervise"
+    ));
+    let task = bench.json_at(&parent_pane, "task-create --spec child")["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (worker, child_pane) = bench.seat_at(
+        &parent_pane,
+        &format!("worker-start --agent codex --task {task} --prompt child"),
+    );
+    let seat = ("team-1", child_pane.as_str());
+    let at = bench.clock;
+    assert!(
+        bench
+            .ledger
+            .worker_fell_silent(seat, at + 100, false, at + 101)
+            .is_some()
+    );
+    assert!(
+        bench
+            .ledger
+            .worker_turn_failed(seat, at + 200, "overloaded", at + 201)
+            .is_some()
+    );
+    bench.json("handover-policy --on-transient-error resume");
+    let plan = resume_plan(
+        &bench.ledger.runs()[0],
+        &worker,
+        &a_transient_marker("k1"),
+        at + 300,
+    )
+    .expect("a continuation");
+    let typed = bench
+        .ledger
+        .resume_begin(&plan, at + 300)
+        .expect("reserved");
+    let went_in = ResumeOutcome {
+        submitted: true,
+        typed: true,
+        detail: Text::from("typed and entered"),
+    };
+    bench
+        .ledger
+        .resume_settled(&run, &typed, &went_in, at + 301)
+        .expect("settled");
+    let reading = StallJudged {
+        worker: worker.clone(),
+        stalled_since_ms: at + 400,
+        cause: "finished_without_report".to_string(),
+        confidence: 0.9,
+    };
+    assert_eq!(bench.ledger.stall_causes_judged(&[reading], at + 500), 1);
+
+    let shown = bench.json_at(&parent_pane, &format!("dispatch-show --task {task}"));
+    let news: Vec<(String, serde_json::Value)> = shown["lifecycle"]
+        .as_array()
+        .expect("a lifecycle")
+        .iter()
+        .map(|letter| {
+            assert_eq!(letter["source"], "ledger", "{letter}");
+            assert_eq!(letter["dispatchId"], shown["dispatchId"], "{letter}");
+            let body: serde_json::Value =
+                serde_json::from_str(letter["body"].as_str().expect("a body")).expect("JSON");
+            assert_eq!(body["workerId"], worker, "{letter}");
+            (letter["type"].as_str().expect("a type").to_string(), body)
+        })
+        .collect();
+    let kinds: Vec<&str> = news.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["turn_failed", "resumed", "went_quiet"], "{shown}");
+    assert_eq!(news[1].1["status"], RESUME_SUBMITTED);
+    assert_eq!(news[2].1["reason"], STALL_JUDGED_REASON);
+    assert_eq!(
+        bench.json_at(&parent_pane, &format!("check --peek --types {STOPS}"))["count"],
+        0,
+        "the summoner was handed the chair's mail"
+    );
+    assert_eq!(
+        bench.json(&format!("check --peek --types {STOPS}"))["count"],
+        3
+    );
+    let mail = bench.json(&format!("check --types {STOPS}"));
+    let delivery = mail["deliveryId"].as_str().expect("a delivery").to_string();
+    bench.json(&format!("check --ack {delivery}"));
+    assert_eq!(
+        bench.json(&format!("check --peek --types {STOPS}"))["count"],
+        0
+    );
+    let kept = bench.json_at(&parent_pane, &format!("dispatch-show --task {task}"));
+    assert_eq!(
+        kept["lifecycle"], shown["lifecycle"],
+        "a stop the chair acknowledged is still the attempt's news"
+    );
 }
 
 #[test]
@@ -30945,4 +31175,24 @@ fn a_sweep_that_expires_a_receipt_counts_it_once_and_moves_the_stamp() {
     assert_eq!(swept.receipts_expired, filed);
     assert!(bench.ledger.served.iter().all(Served::is_tombstone));
     assert_ne!(bench.ledger.served.edit(), before);
+}
+
+/// The ledger's road asks the same question as the window's: launch words
+/// the agent's own default would add are left off where the saved launch
+/// line already names a model or an effort, and stand where it names
+/// neither; words a summons wrote are never taken off (t-148144).
+#[test]
+fn the_agents_default_is_left_off_where_the_saved_line_chose() {
+    let line = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let default = line(&["--model", NEON_TEAM]);
+    let kept = |saved: &[&str], tuning: &[String]| {
+        tuning_after_saved_args("antigravity", &line(saved), tuning)
+    };
+    assert_eq!(kept(&["--yolo"], &default), default);
+    assert!(kept(&["--model", "example-fast"], &default).is_empty());
+    assert!(kept(&["--model=example-fast"], &default).is_empty());
+    assert!(kept(&["--effort", "high"], &default).is_empty());
+    let written = line(&["--model", "example-fast"]);
+    assert_eq!(kept(&["--model", "other"], &written), written);
+    assert!(kept(&["--model", "other"], &[]).is_empty());
 }

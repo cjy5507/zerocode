@@ -16914,6 +16914,10 @@ body.mod-held .term-link,
 .newchat-view[data-agent="antigravity"],
 .worker-view[data-agent="antigravity"] { --chat-accent: var(--agent-accent-antigravity); }
 
+.worker-view.has-beside .chat-head .chat-head-review {
+  display: none;
+}
+
 .is-chat-page .worker-head {
   flex: none;
   margin: 0;
@@ -20123,9 +20127,9 @@ details[open] > .helper-cap::after {
  * way. */
 .chat-foot-door {
   position: absolute;
-  right: var(--chat-turn-rail-w);
+  right: calc(var(--chat-turn-rail-w) + var(--chat-dock-inset) + var(--chat-beside-room));
   bottom: calc(var(--chat-dock-h) + var(--chat-dock-inset) + var(--space-2));
-  left: 0;
+  left: var(--chat-dock-inset);
   z-index: 3;
   display: inline-flex;
   align-items: center;
@@ -33221,6 +33225,13 @@ select {
     grid-row: 3;
   }
 
+  /* When a conversation pane is open on a narrow screen, keep stacked
+   * sidebars compact so the conversation surface keeps generous height. */
+  .body:not(.is-sidebar-rail):has(.pane-chat:not([hidden])) .threads,
+  .body:not(.is-sidebar-rail):has(.pane-chat:not([hidden])) .files {
+    max-height: var(--panel-folded-chat-height);
+  }
+
   /* Stacked, so a fold takes the panel's row rather than its column — and the
    * four-column fold rules must not reassert themselves down here. The row
    * collapses to nothing but the panel stays in the DOM, and its titlebar
@@ -33238,6 +33249,12 @@ select {
     padding-top: 0;
     padding-bottom: 0;
     border-top-width: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .body:not(.is-sidebar-rail):has(.pane-chat:not([hidden])) {
+    grid-template-rows: minmax(54dvh, 1fr) auto auto;
   }
 }
 
@@ -41026,8 +41043,7 @@ details.task-board-section > summary {
   margin-top: var(--space-5);
 }
 
-/* 「에이전트 대화 N」(11-08 시안 v3): 원장이 있는 창의 기록 탭에서 옛 목록을 그 밑에 접는 한 줄. 원장이 없는 창은
- * 이 줄 없이 목록이 판 전체다. */
+/* 기록 탭에서 전체 대화 목록을 펼치는 줄. */
 .task-board-agents-fold {
   display: flex;
   align-items: center;
@@ -41058,11 +41074,7 @@ details.task-board-section > summary {
   transform: rotate(90deg);
 }
 
-.task-board-surface[data-board-ledger="none"] .task-board-agents-fold {
-  display: none;
-}
-
-.task-board-surface[data-board-ledger="on"][data-board-tab="history"][data-agents-open="off"] :is(.task-board-tally, .task-board-filters, .task-board-sections, .task-board-empty) {
+.task-board-surface[data-board-tab="history"][data-agents-open="off"] :is(.task-board-tally, .task-board-filters, .task-board-sections, .task-board-empty) {
   display: none;
 }
 
@@ -43207,15 +43219,11 @@ details.task-board-section > summary {
  * tokens.css의 역할과 Geist 묶음 글꼴(`--type-*`)이다. 파랑은 당신 차례에만 쓴다. 치수는
  * 시안의 것 그대로다(reports/t-67561/b.html, 사람 10-22 「시안대로」). */
 
-/* 탭이 보이는 블록을 정한다 — 블록마다 제 탭(`data-board-tab-of`), 표면에 고른 탭
- * 하나(`data-board-tab`). 원장이 없는 창에는 나눌 것이 없어 탭도 머리 문장도 서지
- * 않고, 에이전트 작업 목록이 예전처럼 판 전체에 선다. */
-.task-board-surface[data-board-ledger="on"][data-board-tab="now"] [data-board-tab-of]:not([data-board-tab-of="now"]),
-.task-board-surface[data-board-ledger="on"][data-board-tab="schedule"] [data-board-tab-of]:not([data-board-tab-of="schedule"]),
-.task-board-surface[data-board-ledger="on"][data-board-tab="workers"] [data-board-tab-of]:not([data-board-tab-of="workers"]),
-.task-board-surface[data-board-ledger="on"][data-board-tab="history"] [data-board-tab-of]:not([data-board-tab-of="history"]),
-.task-board-surface[data-board-ledger="none"] .board-now-tabs,
-.task-board-surface[data-board-ledger="none"] .task-board-intro {
+/* 표면의 선택 탭(`data-board-tab`)과 블록이 속한 탭(`data-board-tab-of`)이 맞을 때 보인다. */
+.task-board-surface[data-board-tab="now"] [data-board-tab-of]:not([data-board-tab-of="now"]),
+.task-board-surface[data-board-tab="schedule"] [data-board-tab-of]:not([data-board-tab-of="schedule"]),
+.task-board-surface[data-board-tab="workers"] [data-board-tab-of]:not([data-board-tab-of="workers"]),
+.task-board-surface[data-board-tab="history"] [data-board-tab-of]:not([data-board-tab-of="history"]) {
   display: none;
 }
 
@@ -43724,6 +43732,20 @@ details.task-board-section > summary {
 /* 시안의 발 한 줄: 「오늘 끝난 일 6개 · 기록에서 보기」 — 글과 문이 한 글줄로 흐른다. */
 .board-runs-foot {
   display: block;
+}
+
+.board-runs-away .board-link {
+  display: inline-flex;
+  max-width: 100%;
+  gap: var(--space-1);
+  vertical-align: bottom;
+}
+
+.board-runs-away .board-link + .board-link { margin-inline-start: var(--space-2); }
+.board-runs-away .board-link > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 발의 체크 원 — 시안의 회색 16px 아이콘(gray-700). 끝남의 색이 아니라 「더 없음」의 표시다. */
@@ -45121,7 +45143,7 @@ button.board-build-failure-part:focus-visible {
  * 가리킨 행은 옅은 바탕. 행을 누르면 그 밑에 자세히가 펼쳐지고 첫 칸의 꺾쇠가 돈다. 상태는 낱말
  * 곁의 채운 점(`.board-state`, 지금 탭의 점과 같은 규칙)이다. 좁은 판(1012 미만)에서는 시안처럼
  * 판·과업·수의 칸(`.is-wide`)이 물러난다. 누적·소식·과업 흐름은 지금 탭의 카드와 같은 재질이다. */
-.task-board-surface[data-board-ledger="on"]:is([data-board-tab="workers"], [data-board-tab="history"]) .task-board-desk {
+.task-board-surface:is([data-board-tab="workers"], [data-board-tab="history"]) .task-board-desk {
   margin-top: var(--space-5);
 }
 
@@ -64398,6 +64420,41 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 }
 
+/* At <= 520px keep the conversation title readable by folding non-essential
+ * header badges/labels while keeping every control reachable by icon/aria. */
+@container pane-chat (max-width: 520px) {
+  .is-chat-page .worker-head.chat-head {
+    flex-wrap: nowrap;
+    gap: var(--space-1);
+    padding-inline: var(--space-3);
+  }
+
+  .chat-head .chat-heading {
+    flex: 1 1 auto;
+    min-width: 5.5rem;
+  }
+
+  .chat-head .chat-heading-branch,
+  .chat-head .chat-head-review {
+    display: none;
+  }
+
+  .chat-head > .worker-meta {
+    flex-wrap: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .chat-head .chat-view > :is(.chat-view-name, .chat-view-mode, .worker-composer-chevron),
+  .chat-head .chat-head-find > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 @container pane-chat (max-width: 400px) {
   .chat-head > .worker-meta > .chat-model {
     display: none;
@@ -65848,5 +65905,26 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   color: var(--ink-mist);
   font: var(--type-label-12);
   font-variant-numeric: tabular-nums;
+}
+
+.antigravity-login-panel {
+  display: grid;
+  gap: var(--space-2);
+  margin-block: var(--space-2);
+  padding: var(--space-3);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-md);
+  background: var(--surface-deck);
+}
+
+.antigravity-login-submit-row {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.antigravity-login-submit-row > input {
+  flex: 1;
+  min-width: 0;
 }
 

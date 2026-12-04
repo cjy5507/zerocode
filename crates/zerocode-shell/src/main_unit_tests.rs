@@ -3798,7 +3798,8 @@ fn a_new_conversation_runs_in_a_pane_unless_the_person_chose_the_wire() {
 /// The 「새 대화」 start screen's model and effort reach the CLI in the measured
 /// launch table's spelling (2026-11-08): a pane takes both; a fresh wire takes
 /// them only on Claude's stream-json, and Codex's app-server refuses rather than
-/// drops them; neither picked is no words at all.
+/// drops them; neither picked is no words at all, but on a pane whose agent's
+/// row names its own default model (t-148144).
 #[test]
 fn the_start_screen_dials_are_the_launch_tables_words() {
     use zerocode_core::orchestration::tuning_words;
@@ -3817,7 +3818,7 @@ fn the_start_screen_dials_are_the_launch_tables_words() {
     assert!(
         launch.contains("model: Option<String>")
             && launch.contains("effort: Option<String>")
-            && launch.contains("zerocode_core::orchestration::tuning_words("),
+            && launch.contains("zerocode_core::orchestration::opening_words("),
         "a pane launch no longer takes the start screen's dials:\n{launch}"
     );
     let wire = block_after(backend, "fn wire_tuning(");
@@ -8132,8 +8133,8 @@ fn the_status_bar_record_is_the_persons_and_the_login_decides_only_the_rest() {
         "the window's load does not ask this machine's login"
     );
     assert!(
-        backend.contains("&[(\"antigravity\", google_login::on_this_machine)]"),
-        "the Antigravity gauge's login is not the Google login the card makes"
+        backend.contains("const STATUS_BAR_LOGINS: &[(&str, LoginOnFile)] = &[];"),
+        "the status bar still gates defaults by a shared Google login"
     );
     let setter = block_after(backend, "fn set_status_bar_item(");
     assert!(
@@ -8197,6 +8198,11 @@ fn a_refusal_on_file_is_not_held_by_a_new_process() {
         seeded_antigravity_usage(&on_file("refused")),
         None,
         "the old build's refusal held the new process's gauge"
+    );
+    assert_eq!(
+        seeded_antigravity_usage(&on_file("disabled")),
+        None,
+        "a disabled snapshot should not seed over an enabled setting"
     );
     for status in ["ok", "no_project", "signed_out", "error"] {
         assert_eq!(
