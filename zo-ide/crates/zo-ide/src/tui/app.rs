@@ -1364,7 +1364,6 @@ fn turn_separator(
     if agent_count > 0 {
         parts.push(format!("agents {agent_count}"));
     }
-    parts.extend(tally.roles.iter().cloned());
     let width = super::style::current().reading_width(width);
     turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
 }
@@ -1463,11 +1462,12 @@ fn turn_outcome_line(
             super::strings::TOOL_RETRIED_RESULT
         )));
     }
-    if full_view_checks.is_none() && spans.len() > outcome_start && spans.iter().map(Span::width).sum::<usize>() > width {
-        let outcome = spans.split_off(outcome_start);
-        let available = width.saturating_sub(outcome.iter().map(Span::width).sum::<usize>());
-        spans = Line::new(spans).truncated(available).spans;
-        spans.extend(outcome);
+    let roles_start = spans.len();
+    for role in &tally.roles {
+        spans.push(super::ansi::Span::dim(format!(" · {role}")));
+    }
+    if full_view_checks.is_none() && spans.iter().map(Span::width).sum::<usize>() > width {
+        fit_outcome_and_roles(&mut spans, outcome_start, roles_start, width);
     }
     // If every call was refused, the transcript can explain why, but this
     // turn has no work to find, diff or rewind.
@@ -1476,6 +1476,30 @@ fn turn_outcome_line(
     // Laid out for `width`: a narrower screen takes its padding, not a row.
     row.fill = true;
     row
+}
+
+fn fit_outcome_and_roles(
+    spans: &mut Vec<super::ansi::Span>,
+    outcome_start: usize,
+    roles_start: usize,
+    width: usize,
+) {
+    use super::ansi::Span;
+    let roles = spans.split_off(roles_start);
+    let outcome = spans.split_off(outcome_start);
+    let outcome_width: usize = outcome.iter().map(Span::width).sum();
+    let prefix_width: usize = spans.iter().map(Span::width).sum();
+    if prefix_width + outcome_width > width {
+        let available = width.saturating_sub(outcome_width);
+        *spans = Line::new(std::mem::take(spans)).truncated(available).spans;
+        spans.extend(outcome);
+    } else {
+        spans.extend(outcome);
+        let remaining = width.saturating_sub(prefix_width + outcome_width);
+        if !roles.is_empty() && remaining > 0 {
+            spans.extend(Line::new(roles).truncated(remaining).spans);
+        }
+    }
 }
 
 /// Reserve the left-hand verdict before fitting the view hint and shortcuts.
@@ -4028,6 +4052,20 @@ impl Ui {
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
+    fn queue_deferred_choice(&mut self, mut setup: ModelSetup) {
+        if let Some(existing) = self.deferred.iter_mut().find_map(|work| match work {
+            Deferred::Choice(choice) => Some(choice),
+            _ => None,
+        }) {
+            setup.chose_lead |= existing.chose_lead;
+            setup.chose_helper |= existing.chose_helper;
+            setup.chose_advisor |= existing.chose_advisor;
+            *existing = setup;
+        } else {
+            self.deferred.push(Deferred::Choice(setup));
+        }
+    }
+
     /// The footer's model field and its note: the model on the wire with the
     /// footer's word for the swap while one stands, else the session model
     /// with the Google login's word on it, if any (t-71998).
@@ -5139,11 +5177,13 @@ impl Ui {
 
     fn choose_during_turn(&mut self, key: KeyEvent) {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
-            self.show_choice(&setup.model, setup.effort);
+            if setup.chose_lead {
+                self.show_choice(&setup.model, setup.effort);
+            }
             self.helper_model.clone_from(&setup.helper);
             self.advisor_model.clone_from(&setup.advisor);
             self.selection_scope = setup.scope;
-            self.deferred.push(Deferred::Choice(setup));
+            self.queue_deferred_choice(setup);
         }
     }
 
@@ -7838,7 +7878,9 @@ impl App {
         if let Err(error) = result {
             self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
         } else {
-            self.ui.show_choice(&setup.model, setup.effort);
+            if setup.chose_lead {
+                self.ui.show_choice(&setup.model, setup.effort);
+            }
             self.ui.note(SystemLevel::Info, &setup.summary());
         }
         self.resync_model_display();
@@ -7906,6 +7948,7 @@ impl App {
                     )
                 });
                 let agent_completion_pump = session.start_agent_completion_pump();
+                session.set_background_agent_default(true);
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
                 self.active_effort = self.session().active_effort_receiver();
@@ -8098,6 +8141,7 @@ impl App {
                 // session retired its marks, so a queued late completion
                 // cannot cross the `/resume` boundary.
                 let agent_completion_pump = session.start_agent_completion_pump();
+                session.set_background_agent_default(true);
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
                 self.active_effort = self.session().active_effort_receiver();
@@ -13406,6 +13450,30 @@ mod tests {
         let tally = TurnTally { roles: vec!["sidekick sample/helper".to_string()], ..TurnTally::default() };
         let row = turn_separator(80, 18, 1, TurnEndKind::Completed, &tally, &[], Some(&[]));
         assert_eq!(row.plain(), "✓ Done in 18s · agents 1 · sidekick sample/helper");
+
+        let failed_with_advisor = TurnTally {
+            calls: 47,
+            added: 14,
+            removed: 5,
+            overflow_failed: 1,
+            roles: vec![
+                "sidekick sample-fast".to_string(),
+                "advisor sample-top".to_string(),
+            ],
+            ..TurnTally::default()
+        };
+        let row = turn_separator(140, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], Some(&[]));
+        let plain = row.plain();
+        assert_eq!(
+            plain,
+            "✗ Ended in 14m 05s · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top"
+        );
+        assert!(
+            plain.find("1 failed").expect("failed") < plain.find("advisor sample-top").expect("advisor"),
+            "failure count must precede advisor role: {plain}"
+        );
+        let narrow = turn_separator(60, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], None).plain();
+        assert!(narrow.contains("1 failed"), "narrow pane keeps outcome before roles: {narrow}");
     }
 
     /// The marks look ends a work turn on a line, not a rule.
@@ -14043,6 +14111,24 @@ mod tests {
             matches!(ui.tools.get("advice-2").map(|pending| &pending.kind), Some(super::ToolKind::Advisor { model: None })),
             "the call runs on the advisor the turn began with"
         );
+
+        let second = crate::session::model_setup::ModelSetup {
+            chose_lead: false,
+            chose_helper: true,
+            model: ui.model.clone(),
+            effort: crate::session::plain_session::DEFAULT_EFFORT,
+            helper: Some(tools::HelperModel { model: "sample/helper".to_string(), effort: None }),
+            scope: ui.selection_scope,
+            chose_advisor: false,
+            advisor: Some(tools::HelperModel { model: "sample/other".to_string(), effort: None }),
+        };
+        ui.queue_deferred_choice(second);
+        let choices: Vec<&crate::session::model_setup::ModelSetup> = ui.deferred.iter().filter_map(|item| match item {
+            super::Deferred::Choice(setup) => Some(setup),
+            _ => None,
+        }).collect();
+        assert_eq!(choices.len(), 1, "consecutive Deferred::Choice entries coalesce");
+        assert!(choices[0].chose_advisor && choices[0].chose_helper);
     }
 
     /// The sidekick is what the helper's own record says, not a model name

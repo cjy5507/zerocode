@@ -4784,8 +4784,8 @@ pub fn known_effort_ceiling(model: &str) -> Option<crate::types::EffortLevel> {
 
 /// Heavy-reasoning intent keywords (EN + KO), matched as substrings/stems of
 /// the last user message. Single source of truth for per-request difficulty
-/// classification — [`band_difficulty_for_request`] is its only consumer; do
-/// not duplicate it elsewhere.
+/// classification — `band_difficulty_from` is its only consumer; do not
+/// duplicate it elsewhere.
 pub(crate) const HEAVY_INTENT: &[&str] = &[
     "analy",
     "debug",
@@ -4828,32 +4828,6 @@ pub(crate) fn message_plain_text(message: &crate::types::InputMessage) -> String
     text
 }
 
-/// The most recent user-authored message's plain text, or empty if none.
-pub(crate) fn last_user_message_text(request: &crate::types::MessageRequest) -> String {
-    request
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .map(message_plain_text)
-        .unwrap_or_default()
-}
-
-/// Total plain-text character count across every message — the large-context
-/// difficulty proxy (~6k tokens at the 24_000-char threshold).
-pub(crate) fn total_message_text_chars(request: &crate::types::MessageRequest) -> usize {
-    use crate::types::InputContentBlock;
-    request
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|block| match block {
-            InputContentBlock::Text { text, .. } => Some(text.len()),
-            _ => None,
-        })
-        .sum()
-}
-
 /// Per-request difficulty signals for the dynamic ultra band: a heavy-intent
 /// keyword hit on the last user message, a large accumulated context
 /// (>`24_000` chars, ~6k tokens), and a long single ask (>600 chars). Mirrors
@@ -4874,20 +4848,58 @@ impl BandDifficulty {
     }
 }
 
-/// Classify a request's difficulty signals from its message content — the
-/// single source [`resolve_effort_band`] and the GPT auto-effort ladder both
-/// read, so a heavy-intent Korean prompt escalates identically whether it
-/// rides the dynamic ultra band or the legacy Auto ladder.
-#[must_use]
-pub fn band_difficulty_for_request(request: &crate::types::MessageRequest) -> BandDifficulty {
-    let last_user = last_user_message_text(request);
-    let total_chars = total_message_text_chars(request);
+/// The difficulty signals of one ask (`last_user`) read against the text volume
+/// of the whole slice — the body both classifiers below share.
+fn band_difficulty_from(last_user: &str, messages: &[crate::types::InputMessage]) -> BandDifficulty {
+    use crate::types::InputContentBlock;
+
+    let total_chars: usize = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            InputContentBlock::Text { text, .. } => Some(text.len()),
+            _ => None,
+        })
+        .sum();
     let lower = last_user.to_lowercase();
     BandDifficulty {
         heavy_intent: HEAVY_INTENT.iter().any(|kw| lower.contains(kw)),
         large_context: total_chars > 24_000,
         long_ask: last_user.chars().count() > 600,
     }
+}
+
+/// Classify a conversation slice for dynamic Advisor effort scaling. The ask is
+/// the newest user message that carries text, so the tool results the advisor
+/// call sits behind do not hide the person's request.
+#[must_use]
+pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> BandDifficulty {
+    let last_user = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+        .map(message_plain_text)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    band_difficulty_from(&last_user, messages)
+}
+
+/// Classify a request's difficulty signals from its message content — the
+/// single source [`resolve_effort_band`] and the GPT auto-effort ladder both
+/// read, so a heavy-intent Korean prompt escalates identically whether it
+/// rides the dynamic ultra band or the legacy Auto ladder. The ask is the
+/// newest user message as it stands: a request that ends in tool results reads
+/// no ask, so a tool loop's later requests stay at the band's floor.
+#[must_use]
+pub fn band_difficulty_for_request(request: &crate::types::MessageRequest) -> BandDifficulty {
+    let last_user = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(message_plain_text)
+        .unwrap_or_default();
+    band_difficulty_from(&last_user, &request.messages)
 }
 
 /// Env var kill switch for the dynamic ultra band: `ZO_ULTRA_BAND=off`
@@ -7580,8 +7592,36 @@ mod tests {
     }
 
     #[test]
+    fn a_request_ending_in_tool_results_reads_no_ask_while_the_advisor_slice_reads_the_person() {
+        // The main model's band reads the newest user message as it stands: in a
+        // tool loop that is the tool results, so the person's heavy ask lifts only
+        // the turn's first request. The advisor's slice skips text-less user
+        // messages and still reads the ask.
+        let mut request = request_with_text("gpt-5.5", "please refactor this module");
+        request.messages.push(crate::types::InputMessage {
+            role: "assistant".to_string(),
+            content: vec![crate::types::InputContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "read_file".to_string(),
+                input: serde_json::json!({}),
+                cache_control: None,
+            }],
+            thought_signature: None,
+            reasoning_replay: None,
+        });
+        request
+            .messages
+            .push(crate::types::InputMessage::user_tool_result("t1", "fn main() {}", false));
+
+        assert_eq!(band_difficulty_for_request(&request), BandDifficulty::default());
+        assert!(super::band_difficulty_for_messages(&request.messages).heavy_intent);
+    }
+
+    #[test]
     fn resolve_effort_band_examples_sol_fable_luna() {
         use crate::types::EffortLevel::{Max, Ultra, Xhigh};
+        // The kill-switch test flips ULTRA_BAND_ENV under this lock.
+        let _lock = crate::test_env_lock();
 
         let none = BandDifficulty::default();
         let one = BandDifficulty {
@@ -7623,6 +7663,8 @@ mod tests {
     #[test]
     fn resolve_effort_band_gemini_collapses_to_its_own_ceiling() {
         use crate::types::EffortLevel::{High, Ultra, Xhigh};
+        // The kill-switch test flips ULTRA_BAND_ENV under this lock.
+        let _lock = crate::test_env_lock();
         // Gemini's declared ceiling is High regardless of signal count, so the
         // band degenerates to a single rung — matching the pre-band static
         // projection (`EffortLevel::gemini()` already collapses everything

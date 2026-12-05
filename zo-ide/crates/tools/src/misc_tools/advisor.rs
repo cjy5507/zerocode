@@ -60,6 +60,115 @@ const STILL_RUNNING: &str = "Still running when advice was asked; no result yet.
 /// is the bound Gemini Code Assist's own generation request keeps.
 const ADVICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Dynamic reasoning-effort band when advisor effort is `auto` (`None`):
+/// 0 difficulty signals -> `Low`, 1 signal -> `Medium`, 2+ signals -> `High`.
+const ADVISOR_AUTO_FLOOR: api::EffortLevel = api::EffortLevel::Low;
+const ADVISOR_AUTO_CEILING: api::EffortLevel = api::EffortLevel::High;
+/// Conversation + tool-result trace threshold matching `band_difficulty_for_messages`.
+const ADVISOR_LARGE_TRACE_CHARS: usize = 24_000;
+
+/// Prose output allowance requested on top of any thinking budget.
+const ADVISOR_PROSE_TOKENS: u32 = 4_096;
+
+/// Upper bound on non-streaming `max_tokens` for Anthropic advisor calls so
+/// `send_message` (`stream: false`) is not rejected as a >10m operation.
+const ADVISOR_NON_STREAM_MAX_TOKENS: u32 = 16_384;
+
+/// Minimum output tokens left for prose above legacy thinking `budget_tokens`.
+const ADVISOR_MIN_PROSE_HEADROOM: u32 = 1_024;
+
+fn conversation_before_advisor_ask(messages: &[api::InputMessage]) -> &[api::InputMessage] {
+    let has_ask_tail = messages.last().is_some_and(|message| {
+        message.role == "user"
+            && matches!(
+                message.content.as_slice(),
+                [api::InputContentBlock::Text { text, .. }] if text == ASK
+            )
+    });
+    if has_ask_tail {
+        &messages[..messages.len() - 1]
+    } else {
+        messages
+    }
+}
+
+fn advisor_difficulty(messages: &[api::InputMessage]) -> api::BandDifficulty {
+    let conversation = conversation_before_advisor_ask(messages);
+    let mut difficulty = api::band_difficulty_for_messages(conversation);
+    if !difficulty.large_context {
+        let trace_chars: usize = conversation
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                api::InputContentBlock::Text { text, .. } => text.len(),
+                api::InputContentBlock::ToolResult { content, .. } => content
+                    .iter()
+                    .map(|part| match part {
+                        api::ToolResultContentBlock::Text { text } => text.len(),
+                        _ => 0,
+                    })
+                    .sum(),
+                _ => 0,
+            })
+            .sum();
+        difficulty.large_context = trace_chars > ADVISOR_LARGE_TRACE_CHARS;
+    }
+    difficulty
+}
+
+fn resolve_advisor_effort(
+    raw: Option<&str>,
+    model: &str,
+    difficulty: api::BandDifficulty,
+) -> Option<api::EffortLevel> {
+    let trimmed = raw.map(str::trim).filter(|word| !word.is_empty());
+    match trimmed {
+        Some(word) if word.eq_ignore_ascii_case("off") || word.eq_ignore_ascii_case("none") => {
+            None
+        }
+        Some(word) => match api::parse_effort_level(word) {
+            Some(level) => Some(api::effective_effort_for_model(level, model)),
+            None => Some(api::effective_effort_for_model(
+                api::resolve_effort_band(ADVISOR_AUTO_FLOOR, ADVISOR_AUTO_CEILING, model, difficulty),
+                model,
+            )),
+        },
+        None => Some(api::effective_effort_for_model(
+            api::resolve_effort_band(ADVISOR_AUTO_FLOOR, ADVISOR_AUTO_CEILING, model, difficulty),
+            model,
+        )),
+    }
+}
+
+fn advisor_thinking_and_max_tokens(
+    model: &str,
+    effort: Option<api::EffortLevel>,
+) -> (Option<api::ThinkingConfig>, u32) {
+    let model_cap = api::max_tokens_for_model(model).max(ADVISOR_MIN_PROSE_HEADROOM);
+    if api::detect_provider_kind(model) == api::ProviderKind::Anthropic {
+        let max_tokens = model_cap.min(ADVISOR_NON_STREAM_MAX_TOKENS);
+        let thinking = if api::uses_adaptive_thinking(model) {
+            None
+        } else {
+            effort.and_then(|level| {
+                let headroom = max_tokens.saturating_sub(ADVISOR_MIN_PROSE_HEADROOM);
+                (headroom >= 1_024).then(|| {
+                    let budget = level.preset_budget_tokens().min(headroom).max(1_024);
+                    api::ThinkingConfig::enabled(budget)
+                })
+            })
+        };
+        (thinking, max_tokens)
+    } else {
+        let budget = effort.map_or(0, api::EffortLevel::preset_budget_tokens);
+        let max_tokens = budget
+            .saturating_add(ADVISOR_PROSE_TOKENS)
+            .min(model_cap)
+            .max(ADVISOR_MIN_PROSE_HEADROOM);
+        (None, max_tokens)
+    }
+}
+
 /// Run one `Advisor` call for the agent `ctx` belongs to.
 ///
 /// # Errors
@@ -98,24 +207,33 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
     let tools: Vec<api::ToolDefinition> =
         source.tools.into_iter().filter(|tool| tool.name != ADVISOR).collect();
     let messages = carried_calls(messages, &tools, &model);
+    let mut wire_messages =
+        runtime::convert_messages_for(&messages, runtime::WireTarget::for_model(&model));
+    runtime::mark_conversation_cache_breakpoints_short_lived(&mut wire_messages);
+    let difficulty = advisor_difficulty(&wire_messages);
+    let resolved_effort = resolve_advisor_effort(choice.effort.as_deref(), &model, difficulty);
+    let (thinking, max_tokens) = advisor_thinking_and_max_tokens(&model, resolved_effort);
     let request = api::MessageRequest {
         model: api::wire_model_id(&model),
-        max_tokens: api::max_tokens_for_model(&model),
-        messages: runtime::convert_messages_for(&messages, runtime::WireTarget::for_model(&model)),
+        max_tokens,
+        messages: wire_messages,
         system: Some(runtime::split_system_with_identity(&source.system_prompt.join("\n\n"))),
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: Some(api::ToolChoice::None),
         stream: false,
-        thinking: None,
+        thinking,
         output_config: None,
-        effort: choice.effort.as_deref().and_then(api::parse_effort_level),
+        effort: resolved_effort,
         effort_band_ceiling: None,
     };
+    let cancel_watch = ctx
+        .tool_cancel_signal()
+        .map(|signal| signal.watch());
     // The sub-agent client, on the login the session is on where the advisor
     // runs at the session's provider (named for the fast model, its first
     // caller; nothing in it is about speed).
     let client = super::build_provider_client_for_the_sessions_fast_model(&model, &caller)?;
-    let response = within(ADVICE_DEADLINE, client.send_message(&request))
+    let response = within(ADVICE_DEADLINE, cancel_watch, client.send_message(&request))
         .map_err(|error| kept_from_the_advisor(&format!("The advisor `{model}` could not answer: {error}")))?;
     let usage = response.usage.token_usage();
     let advice = kept_from_the_advisor(
@@ -129,8 +247,16 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
             .collect::<Vec<_>>()
             .join("\n"),
     );
+    if advice.trim().is_empty() {
+        return Err(ToolError::Execution(format!(
+            "The advisor `{model}` returned no advice text."
+        )));
+    }
     let mut result = json!({
-        "advisor": { "model": &model, "effort": &choice.effort },
+        "advisor": {
+            "model": &model,
+            "effort": resolved_effort.map(api::EffortLevel::key),
+        },
         "inputTokens": usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens,
         "outputTokens": usage.output_tokens,
         "advice": advice,
@@ -150,15 +276,30 @@ fn kept_from_the_advisor(text: &str) -> String {
     zerocode_core::private_data::mask(text).text
 }
 
-/// `answer`, waited for at most `deadline`. Past it the request is dropped,
-/// which closes its connection, and the call fails with why.
+/// `answer`, waited for at most `deadline` or until `cancel` fires. Past either
+/// the future is dropped, closing its connection, and the call returns why.
 fn within<T, E: std::fmt::Display>(
     deadline: std::time::Duration,
+    cancel: Option<runtime::ToolCancelWatch>,
     answer: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    api::sync_bridge::run_blocking(async { tokio::time::timeout(deadline, answer).await })
-        .map_err(|_| format!("no answer within {}s", deadline.as_secs()))?
-        .map_err(|error| error.to_string())
+    api::sync_bridge::run_blocking(async move {
+        match cancel {
+            Some(mut watch) => {
+                tokio::select! {
+                    biased;
+                    () = watch.cancelled() => Err("Advice cancelled.".to_string()),
+                    res = tokio::time::timeout(deadline, answer) => res
+                        .map_err(|_| format!("no answer within {}s", deadline.as_secs()))?
+                        .map_err(|error| error.to_string()),
+                }
+            }
+            None => tokio::time::timeout(deadline, answer)
+                .await
+                .map_err(|_| format!("no answer within {}s", deadline.as_secs()))?
+                .map_err(|error| error.to_string()),
+        }
+    })
 }
 
 /// The model advice runs on for an agent on `caller`: the person's choice,
@@ -469,10 +610,129 @@ mod tests {
         let started = std::time::Instant::now();
         let answer = within(
             std::time::Duration::from_millis(50),
+            None,
             std::future::pending::<Result<(), String>>(),
         );
         assert!(matches!(&answer, Err(text) if text.contains("no answer within")), "{answer:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "it gave up near the deadline");
+    }
+
+    #[test]
+    fn an_advisor_aborts_when_tool_cancel_signal_fires() {
+        let signal = runtime::ToolCancelSignal::new();
+        let watch = signal.watch();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            signal.cancel_running_tools();
+        });
+        let started = std::time::Instant::now();
+        let answer = within(
+            std::time::Duration::from_secs(30),
+            Some(watch),
+            std::future::pending::<Result<(), String>>(),
+        );
+        let _ = trigger.join();
+        assert!(matches!(&answer, Err(text) if text.contains("cancelled")), "{answer:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn advisor_effort_scales_with_difficulty_and_caps_non_stream_tokens() {
+        let low_diff = api::BandDifficulty::default();
+        let one_signal = api::BandDifficulty { heavy_intent: true, ..Default::default() };
+        let two_signals = api::BandDifficulty {
+            heavy_intent: true,
+            large_context: true,
+            long_ask: false,
+        };
+        let model = "claude-opus-4-6";
+        assert_eq!(resolve_advisor_effort(None, model, low_diff), Some(api::EffortLevel::Low));
+        assert_eq!(resolve_advisor_effort(Some("  "), model, low_diff), Some(api::EffortLevel::Low));
+        assert_eq!(resolve_advisor_effort(Some("auto"), model, low_diff), Some(api::EffortLevel::Low));
+        assert_eq!(resolve_advisor_effort(None, model, one_signal), Some(api::EffortLevel::Medium));
+        assert_eq!(resolve_advisor_effort(None, model, two_signals), Some(api::EffortLevel::High));
+        assert_eq!(resolve_advisor_effort(Some("smart"), model, one_signal), Some(api::EffortLevel::Medium));
+        assert_eq!(resolve_advisor_effort(Some("off"), model, two_signals), None);
+        assert_eq!(resolve_advisor_effort(Some("none"), model, two_signals), None);
+        assert_eq!(resolve_advisor_effort(Some("max"), model, low_diff), Some(api::EffortLevel::Max));
+        assert_eq!(resolve_advisor_effort(Some("low"), model, two_signals), Some(api::EffortLevel::Low));
+
+        let (adaptive_thinking, adaptive_max) =
+            advisor_thinking_and_max_tokens("claude-opus-4-6", Some(api::EffortLevel::High));
+        assert_eq!(adaptive_thinking, None);
+        assert!(adaptive_max <= ADVISOR_NON_STREAM_MAX_TOKENS);
+
+        let (legacy_low, low_max) =
+            advisor_thinking_and_max_tokens("claude-opus-4-1", Some(api::EffortLevel::Low));
+        let (legacy_med, med_max) =
+            advisor_thinking_and_max_tokens("claude-opus-4-1", Some(api::EffortLevel::Medium));
+        let (legacy_high, high_max) =
+            advisor_thinking_and_max_tokens("claude-opus-4-1", Some(api::EffortLevel::High));
+        let low_b = legacy_low.and_then(|t| t.budget_tokens).expect("low budget");
+        let med_b = legacy_med.and_then(|t| t.budget_tokens).expect("med budget");
+        let high_b = legacy_high.and_then(|t| t.budget_tokens).expect("high budget");
+        assert!(low_b < med_b && med_b < high_b, "{low_b} < {med_b} < {high_b}");
+        assert!(low_max > low_b && med_max > med_b && high_max > high_b);
+
+        let (legacy_max_thinking, legacy_max) =
+            advisor_thinking_and_max_tokens("claude-opus-4-1", Some(api::EffortLevel::Max));
+        let budget = legacy_max_thinking.and_then(|t| t.budget_tokens).expect("legacy budget");
+        assert!(legacy_max > budget, "max_tokens ({legacy_max}) must exceed budget_tokens ({budget})");
+    }
+
+    #[test]
+    fn advisor_difficulty_strips_ask_tail_and_counts_tool_trace() {
+        let user_msg = |text: &str| api::InputMessage {
+            role: "user".to_string(),
+            content: vec![api::InputContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            thought_signature: None,
+            reasoning_replay: None,
+        };
+        let simple = vec![user_msg("hi"), user_msg(ASK)];
+        assert_eq!(advisor_difficulty(&simple), api::BandDifficulty::default());
+
+        let heavy = vec![user_msg("아키텍처 분석해줘"), user_msg(ASK)];
+        assert_eq!(
+            advisor_difficulty(&heavy),
+            api::BandDifficulty { heavy_intent: true, ..Default::default() }
+        );
+
+        let long_ask = vec![user_msg(&"x".repeat(601)), user_msg(ASK)];
+        assert_eq!(
+            advisor_difficulty(&long_ask),
+            api::BandDifficulty { long_ask: true, ..Default::default() }
+        );
+
+        let big_trace = vec![
+            user_msg("아키텍처 분석해줘"),
+            api::InputMessage {
+                role: "user".to_string(),
+                content: vec![api::InputContentBlock::ToolResult {
+                    tool_use_id: "t1".to_string(),
+                    content: vec![api::ToolResultContentBlock::Text {
+                        text: "z".repeat(ADVISOR_LARGE_TRACE_CHARS + 1),
+                    }],
+                    is_error: false,
+                    cache_control: None,
+                }],
+                thought_signature: None,
+                reasoning_replay: None,
+            },
+            user_msg(ASK),
+        ];
+        let diff = advisor_difficulty(&big_trace);
+        assert!(diff.heavy_intent && diff.large_context, "{diff:?}");
+        assert_eq!(resolve_advisor_effort(None, "claude-opus-4-6", diff), Some(api::EffortLevel::High));
+
+        let mut session_msgs = vec![ConversationMessage::user_text("아키텍처 분석해줘"), call("a1", ADVISOR)];
+        answer_pending_calls(&mut session_msgs);
+        let carried = carried_calls(session_msgs, &[], "claude-opus-4-6");
+        let wire = runtime::convert_messages_for(&carried, runtime::WireTarget::for_model("claude-opus-4-6"));
+        let wired_diff = advisor_difficulty(&wire);
+        assert!(wired_diff.heavy_intent, "wire ToolResult(ASKED) must not mask real prompt: {wired_diff:?}");
     }
 
     #[test]
