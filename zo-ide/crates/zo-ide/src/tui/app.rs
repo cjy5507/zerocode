@@ -56,7 +56,7 @@ use super::models;
 use super::model_menu::{self, ModelMenu};
 use crate::session::model_setup::{ModelSetup, SelectionScope};
 use super::painter::{Painter, MIN_ROWS};
-use super::palette::LateOscGuard;
+use super::palette::OscReplyGuard;
 use super::pending_input::PendingInputs;
 use super::permissions::{self, active_permission_label, permission_rank};
 use super::question;
@@ -503,6 +503,8 @@ struct ThemeEntry {
     /// read — none for a file without one and for a built-in theme.
     problems: usize,
     is_terminal: bool,
+    tone: Option<&'static str>,
+    swatch: Vec<(u8, u8, u8)>,
 }
 
 /// 턴 중에 눌렀지만 지금 돌 수 없는 일 — 턴이 끝나면 [`App`] 이 푼다.
@@ -852,6 +854,8 @@ struct Ui {
     effort: String,
     /// 현재 tier의 지속 caret accent.
     effort_tier: Option<EffortTier>,
+    /// Filters terminal replies on platforms that query the palette.
+    osc_guard: Option<OscReplyGuard>,
     /// Context tokens occupied **right now**, from the latest response.
     ///
     /// Deliberately not derived from [`Self::usage`], which is the session
@@ -860,9 +864,6 @@ struct Ui {
     /// a long session reads as `0% context left` after a handful of turns.
     /// codex splits the same way — its percentage comes from `last_token_usage`
     /// and the session total is only the fallback when no window is known.
-    /// While armed, an OSC reply that arrived after the palette probe gave up
-    /// is swallowed instead of typed. See [`Ui::swallow_late_osc_reply`].
-    osc_guard: Option<LateOscGuard>,
     ctx_tokens: u64,
     permission_mode: PermissionMode,
     /// The mode named on the command line, if one was
@@ -2223,21 +2224,9 @@ impl Ui {
     }
 
     /// Put (or clear) ordinary foreground-tool context under the status header.
-    /// Drop a palette reply that arrived after its probe gave up.
-    ///
-    /// Returns `true` when the key was part of that reply and must not reach
-    /// the composer or the key bindings. Disarms once the window closes, so
-    /// afterwards this costs one `Option` check per key.
+    /// Drop an OSC palette reply before it reaches the composer or keybindings.
     fn swallow_late_osc_reply(&mut self, key: &KeyEvent) -> bool {
-        let now = Instant::now();
-        let Some(guard) = self.osc_guard.as_mut() else {
-            return false;
-        };
-        let swallowed = guard.swallows(key, now);
-        if now >= guard.until {
-            self.osc_guard = None;
-        }
-        swallowed
+        self.osc_guard.as_mut().is_some_and(|guard| guard.swallows(key, Instant::now()))
     }
 
     /// Install the collector's latest in-memory snapshot. Agent rows take the
@@ -2714,7 +2703,6 @@ impl Ui {
             .usage_known
             .then_some(self.ctx_tokens);
         let context_left = self.context_left();
-        let dream = crate::dream::last_pass_line();
         // A surface up for a while and then gone — a picker, a dialog, a
         // question, the composer's own suggestion list — is a popup: drawn
         // over the rows above the head, and given back when it closes, so
@@ -2788,7 +2776,6 @@ impl Ui {
             plan_mode: self.permission_mode == PermissionMode::ReadOnly,
             goal_status: goal::footer_status_from_snapshot(&self.goal, &self.autonomous),
             loop_status: (self.loops != "none").then_some(self.loops.as_str()),
-            dream: dream.as_deref(),
             width: self.painter.cols() as usize,
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
@@ -4269,7 +4256,7 @@ impl Ui {
             .map(|choice| PickerRow {
                 label: choice.label,
                 description: choice.description.to_string(),
-                dim: false,
+                ..PickerRow::default()
             })
             .collect();
         self.overlay = Some(ViewportOverlay::Permissions(PermissionPicker {
@@ -4284,6 +4271,7 @@ impl Ui {
                 selected,
                 footer: PICKER_FOOTER.to_string(),
                 preview: Vec::new(),
+                highlight_selected_row: false,
             },
         }));
     }
@@ -4313,6 +4301,8 @@ impl Ui {
                     label: super::theme::shown_name(&theme).to_string(),
                     problems: super::theme_files::problems(&slug),
                     is_terminal: theme.is_terminal(),
+                    tone: theme.is_light().map(|light| if light { "light" } else { "dark" }),
+                    swatch: theme.preview_swatches(),
                     slug,
                 })
             })
@@ -4339,6 +4329,7 @@ impl Ui {
                 selected,
                 footer: PICKER_FOOTER.to_string(),
                 preview: view::theme_preview(),
+                highlight_selected_row: true,
             },
             entries,
         })));
@@ -6675,7 +6666,7 @@ impl App {
                 login_note_for: None,
                 effort,
                 effort_tier,
-                osc_guard: LateOscGuard::armed_if_needed(),
+                osc_guard: OscReplyGuard::for_palette_queries(cfg!(unix)),
                 ctx_tokens: 0,
                 permission_mode: session.permission_mode,
                 named_permission_mode: session.named_permission_mode,
@@ -7480,7 +7471,6 @@ impl App {
             self.ui.usage,
             &session.handle.id,
             &session.handle.path,
-            crate::dream::session_end_line(),
         )
     }
 
@@ -7944,7 +7934,6 @@ impl App {
                         self.ui.usage,
                         &previous.handle.id,
                         &previous.handle.path,
-                        crate::dream::session_end_line(),
                     )
                 });
                 let agent_completion_pump = session.start_agent_completion_pump();
@@ -8133,7 +8122,6 @@ impl App {
                         self.ui.usage,
                         &previous.handle.id,
                         &previous.handle.path,
-                        crate::dream::session_end_line(),
                     );
                 }
                 // `PlainSession::open` registered the new process-global
@@ -8543,9 +8531,13 @@ impl App {
                         ui.draw_with_queue(|| block_rx.len());
                     }
                     // The window's notice goes into the running turn as a
-                    // steer does (t-75726).
-                    Command::Steer { text } | Command::Notice { text } => {
+                    // steer does, and is reclaimed back onto the channel if
+                    // the turn ends before draining it (t-75726).
+                    Command::Steer { text } => {
                         let _ = turn_scaffold.steer(text);
+                    }
+                    Command::Notice { text } => {
+                        turn_scaffold.steer_notice(text);
                     }
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
@@ -9052,7 +9044,7 @@ fn theme_picker_rows(entries: &[ThemeEntry], current: &str, pinned: bool) -> Vec
                 description.push_str(" · ");
                 description.push_str(&super::strings::theme_file_problems(entry.problems));
             }
-            PickerRow { label, description, dim: false }
+            PickerRow { label, description, swatch: entry.swatch.clone(), badge: entry.tone, dim: false }
         })
         .collect()
 }
@@ -9076,12 +9068,13 @@ fn theme_search_key(text: &str) -> String {
 }
 
 /// Whether `query` finds the theme `entry`: it is in the theme's visible
-/// name or in its slug, compared as `theme_search_key` makes them. An empty
-/// query finds every theme.
+/// name or slug (substring), or matches its whole tone (`dark` / `light`),
+/// compared as `theme_search_key` makes them. An empty query finds every theme.
 fn theme_matches(entry: &ThemeEntry, query: &str) -> bool {
     let wanted = theme_search_key(query);
     theme_search_key(&entry.label).contains(&wanted)
         || theme_search_key(&entry.slug).contains(&wanted)
+        || entry.tone.is_some_and(|tone| tone == wanted)
 }
 
 /// The themes of `all` that `query` finds, in the order they have there.
@@ -9230,7 +9223,7 @@ fn test_ui() -> Ui {
         login_note_for: None,
         effort: String::new(),
         effort_tier: None,
-        osc_guard: None,
+        osc_guard: OscReplyGuard::for_palette_queries(cfg!(unix)),
         ctx_tokens: 0,
         permission_mode: PermissionMode::WorkspaceWrite,
         named_permission_mode: None,
@@ -12741,20 +12734,91 @@ mod tests {
         assert!(parse_submitted_plan(&text(serde_json::json!({ "plan": "   " }))).is_none());
     }
 
+    #[test]
+    fn osc_reply_guard_returns_fast_typing_to_the_composer() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+        use std::time::Instant;
+
+        for split_opener in [false, true] {
+            for typed in ["hello", "2nd", "\\path"] {
+                let mut ui = test_ui();
+                let mut now = Instant::now();
+                let mut guard = OscReplyGuard::for_palette_queries(true).expect("palette queries enabled");
+                guard.startup_esc_until = Some(now + Duration::from_secs(3));
+                if split_opener {
+                    assert!(guard.swallows(&KeyEvent::from(KeyCode::Esc), now));
+                    assert!(guard.swallows(&KeyEvent::from(KeyCode::Char(']')), now));
+                } else {
+                    assert!(guard.swallows(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), now));
+                }
+                for ch in typed.chars() {
+                    now += Duration::from_millis(1);
+                    let key = KeyEvent::from(KeyCode::Char(ch));
+                    if !guard.swallows(&key, now) {
+                        ui.idle_key(key);
+                    }
+                }
+                assert_eq!(ui.composer.text(), typed);
+            }
+        }
+    }
+
+    #[test]
+    fn osc_reply_guard_consumes_split_background_replies_with_st_or_bel() {
+        use super::{Event, KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+        use std::time::Instant;
+
+        for terminator in [
+            KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        ] {
+            let mut ui = test_ui();
+            ui.osc_guard = OscReplyGuard::for_palette_queries(true);
+            ui.osc_guard.as_mut().unwrap().startup_esc_until = Some(Instant::now() + Duration::from_secs(3));
+            ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)));
+            for ch in "]11;rgb:0101/0202/0303".chars() {
+                ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Char(ch))));
+            }
+            ui.idle_event(&Event::Key(terminator));
+            ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Char('x'))));
+            assert_eq!(ui.composer.text(), "x");
+        }
+    }
+
+    #[test]
+    fn osc_reply_guard_passes_every_key_without_palette_queries() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+
+        let mut ui = test_ui();
+        assert_eq!(ui.osc_guard.is_some(), cfg!(unix));
+        ui.osc_guard = OscReplyGuard::for_palette_queries(false);
+        let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+        let keys = [alt(']'), KeyEvent::from(KeyCode::Esc)]
+            .into_iter()
+            .chain("]11;rgb:0101/0202/0303".chars().map(|ch| KeyEvent::from(KeyCode::Char(ch))))
+            .chain([alt('\\'), KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)]);
+        for key in keys {
+            assert!(!ui.swallow_late_osc_reply(&key), "{key:?} was swallowed");
+        }
+    }
+
     /// A palette reply that arrives after the probe gave up is not the
     /// operator. Measured with a 150ms reply: 46 characters of
     /// `]10;rgb:…` landed in the composer, one Enter from being sent — and its
     /// leading ESC would fire an interrupt nobody asked for.
     #[test]
     fn a_late_palette_reply_is_swallowed_whole() {
-        use super::{KeyCode, KeyEvent, LateOscGuard};
+        use super::{KeyCode, KeyEvent, OscReplyGuard};
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now + Duration::from_secs(3),
-            saw_escape: false,
-            inside: false,
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
         let key = |code| KeyEvent::from(code);
 
@@ -12764,6 +12828,7 @@ mod tests {
         for ch in "10;rgb:eeee/eeee/ecec".chars() {
             assert!(guard.swallows(&key(KeyCode::Char(ch)), now), "{ch} reached the composer");
         }
+        assert!(guard.swallows(&key(KeyCode::Esc), now));
         assert!(guard.swallows(&key(KeyCode::Char('\\')), now), "the terminator goes too");
 
         // Closed: the operator owns every key again.
@@ -12774,14 +12839,17 @@ mod tests {
     /// window — three seconds after boot, not forever.
     #[test]
     fn a_real_escape_disarms_the_guard_instead_of_being_eaten_forever() {
-        use super::{KeyCode, KeyEvent, LateOscGuard};
+        use super::{KeyCode, KeyEvent, OscReplyGuard};
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now + Duration::from_secs(3),
-            saw_escape: false,
-            inside: false,
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
         let key = |code| KeyEvent::from(code);
 
@@ -12791,19 +12859,49 @@ mod tests {
         assert!(!guard.swallows(&key(KeyCode::Esc), now), "the guard must be disarmed");
     }
 
-    /// Past the window nothing is touched, however it started.
+    /// Past the startup window standalone Esc is never swallowed, even right after
+    /// boot if the startup probe already succeeded.
     #[test]
-    fn the_guard_expires() {
-        use super::{KeyCode, KeyEvent, LateOscGuard};
+    fn bare_escape_past_startup_window_is_never_swallowed() {
+        use super::{KeyCode, KeyEvent, OscReplyGuard};
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now,
-            saw_escape: false,
-            inside: true,
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
-        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Char('a')), now + Duration::from_secs(1)));
+        let after = now + Duration::from_secs(4);
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Esc), after));
+    }
+
+    #[test]
+    fn real_operator_key_disarms_startup_escape_absorber() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
+        };
+
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Char('/')), now));
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Esc), now));
+        assert!(guard.swallows(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), now));
+        for ch in "10;rgb:f0f0/f0f0/f0f0".chars() {
+            assert!(guard.swallows(&KeyEvent::from(KeyCode::Char(ch)), now));
+        }
+        assert!(guard.swallows(&KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT), now));
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Char('a')), now));
     }
 
     /// Crossterm parses `ESC ]` as `Alt+]` and `ESC \` as `Alt+\` when both
@@ -12812,14 +12910,17 @@ mod tests {
     /// following `h` must reach the composer.
     #[test]
     fn a_late_crossterm_osc_pair_with_st_is_swallowed_and_leaves_h_alone() {
-        use super::{KeyCode, KeyEvent, KeyModifiers, LateOscGuard};
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now + Duration::from_secs(3),
-            saw_escape: false,
-            inside: false,
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
         let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
         let plain = KeyEvent::from;
@@ -12836,17 +12937,20 @@ mod tests {
     }
 
     /// Crossterm parses `BEL` (`0x07`) as `Ctrl+g`. Multiple BEL-terminated
-    /// replies inside the window must all be swallowed, leaving `h` intact.
+    /// replies must all be swallowed, leaving `h` intact.
     #[test]
     fn a_late_crossterm_osc_pair_with_bel_is_swallowed_and_leaves_h_alone() {
-        use super::{KeyCode, KeyEvent, KeyModifiers, LateOscGuard};
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now + Duration::from_secs(3),
-            saw_escape: false,
-            inside: false,
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
         let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
         let bel = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
@@ -12863,20 +12967,65 @@ mod tests {
         assert!(!guard.swallows(&plain(KeyCode::Char('h')), now), "h after replies must reach the composer");
     }
 
-    /// Past the three-second window, `Alt+]` is the operator's again.
+    /// Unsolicited mid-session `Alt+]` OSC bursts (long after boot) are still
+    /// swallowed, whereas a stray `Alt+]` followed after a human pause or Enter
+    /// releases the guard instead of eating typing.
     #[test]
-    fn a_late_crossterm_osc_reply_past_the_window_is_not_swallowed() {
-        use super::{KeyCode, KeyEvent, KeyModifiers, LateOscGuard};
+    fn unsolicited_mid_session_osc_burst_and_timeout_bailout_work() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
         use std::time::{Duration, Instant};
 
-        let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now + Duration::from_secs(3),
-            saw_escape: false,
-            inside: false,
+        let boot = Instant::now();
+        let mid_session = boot + Duration::from_secs(3600);
+        let mut guard = OscReplyGuard {
+            startup_esc_until: None,
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
-        let after = now + Duration::from_secs(4);
-        assert!(!guard.swallows(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), after));
+        let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+        let plain = KeyEvent::from;
+
+        let mut payloads = vec![
+            "10;rgb:f0f0/f0f0/f0f0".to_string(),
+            "11;rgb:1c1c/1e1e/2626".to_string(),
+        ];
+        for slot in 0..16 {
+            payloads.push(format!("4;{slot};rgb:2a2a/a1a1/9898"));
+        }
+        payloads.push("10;rgb:f0f0/f0f0/f0f0".to_string());
+        assert_eq!(payloads.len(), 19);
+
+        for payload in payloads {
+            assert!(guard.swallows(&alt(']'), mid_session));
+            for ch in payload.chars() {
+                assert!(guard.swallows(&plain(KeyCode::Char(ch)), mid_session), "{ch} leaked mid-session");
+            }
+            assert!(guard.swallows(&alt('\\'), mid_session));
+        }
+        assert!(!guard.swallows(&plain(KeyCode::Char('h')), mid_session));
+
+        // Stray Alt+] followed after >150ms gap must NOT swallow 'a'.
+        assert!(guard.swallows(&alt(']'), mid_session));
+        assert!(!guard.swallows(&plain(KeyCode::Char('a')), mid_session + Duration::from_millis(200)));
+
+        // Stray Alt+] followed immediately by Enter must NOT swallow Enter.
+        assert!(guard.swallows(&alt(']'), mid_session));
+        assert!(!guard.swallows(&plain(KeyCode::Enter), mid_session));
+
+        // Back-to-back unterminated OSC starts keep swallowing and leave 'h' intact.
+        assert!(guard.swallows(&alt(']'), mid_session));
+        for ch in "10;rgb:0101/0202/0303".chars() {
+            assert!(guard.swallows(&plain(KeyCode::Char(ch)), mid_session));
+        }
+        assert!(guard.swallows(&alt(']'), mid_session));
+        for ch in "11;rgb:0404/0505/0606".chars() {
+            assert!(guard.swallows(&plain(KeyCode::Char(ch)), mid_session));
+        }
+        assert!(guard.swallows(&alt('\\'), mid_session));
+        assert!(!guard.swallows(&plain(KeyCode::Char('h')), mid_session));
     }
 
     /// A marks startup probe sends up to nineteen queries (OSC 10, OSC 11,
@@ -12884,14 +13033,17 @@ mod tests {
     /// replies must be swallowed in sequence, leaving a following `h` intact.
     #[test]
     fn nineteen_late_osc_replies_are_all_swallowed_and_leave_h_alone() {
-        use super::{KeyCode, KeyEvent, KeyModifiers, LateOscGuard};
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut guard = LateOscGuard {
-            until: now + Duration::from_secs(3),
-            saw_escape: false,
-            inside: false,
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         };
         let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
         let plain = KeyEvent::from;
@@ -14567,7 +14719,6 @@ mod tests {
             plan_mode: false,
             goal_status: None,
             loop_status: None,
-            dream: None,
             width: 80,
             max_rows: 23,
             max_height: 23,
@@ -15855,8 +16006,7 @@ mod theme_tests {
         let mut ui = ui_saving_to(&settings);
         // `test_ui` draws without colour, which writes the text alone.
         ui.painter = Painter::new(std::io::stdout(), 120, 40, 1, true);
-        // Dracula's blue, #bd93f9, is its accent and so the model's colour;
-        // its green, #50fa7b, is inline code's and an added line's.
+        // Dracula uses purple for the model and green for inline code.
         let model_in_dracula = format!("\u{1b}[38;2;189;147;249;49m{}", ui.model);
         let dracula_green = "38;2;80;250;123";
         // The escape a frame wrote right before the sample's inline code —
@@ -15877,15 +16027,14 @@ mod theme_tests {
         ui.open_theme_picker();
         let _ = ui.paint_rows();
         let opened = ui.painter.take_frame();
-        assert!(!opened.contains(dracula_green), "{opened:?}");
         let in_terminal = code_colour(&opened).expect("the sample's sentence is drawn");
+        assert!(!in_terminal.contains(dracula_green), "{in_terminal:?}");
         let dracula = row_of(&ui, "Dracula");
         for _ in 0..dracula {
             let _ = ui.idle_event(&press(KeyCode::Down));
         }
         let _ = ui.paint_rows();
         let moved = ui.painter.take_frame();
-        assert!(moved.contains(dracula_green), "the sample kept the old theme's colours: {moved:?}");
         let in_dracula = code_colour(&moved);
         assert!(
             in_dracula.as_deref().is_some_and(|sgr| sgr != in_terminal && sgr.contains(dracula_green)),
@@ -15924,6 +16073,8 @@ mod theme_tests {
             label: label.to_string(),
             problems,
             is_terminal: slug == theme::TERMINAL_THEME_NAME,
+            tone: None,
+            swatch: Vec::new(),
         };
         let entries = [
             entry("terminal", "terminal", 0),
@@ -16010,6 +16161,20 @@ mod theme_tests {
         assert_eq!(picker.rows.len(), total);
         assert_eq!(picker.note, strings::THEME_PICKER_NOTE);
         assert!(picker.note.ends_with("type to filter"), "{}", picker.note);
+
+        assert!(picker.highlight_selected_row);
+        let terminal = &picker.rows[0];
+        assert_eq!(terminal.badge, None);
+        assert!(terminal.swatch.is_empty());
+        let dracula = picker.rows.iter().find(|row| row.label == "Dracula").expect("Dracula row");
+        assert_eq!(dracula.badge, Some("dark"));
+        assert_eq!(dracula.swatch, theme::find_builtin("dracula").expect("Dracula").preview_swatches());
+        type_word(&mut ui, "light");
+        assert!(labels(&ui).iter().any(|label| label == "Rose Pine Dawn"));
+        assert!(ui.overlay().expect("tone filter").rows.iter().all(|row| row.badge == Some("light")));
+        for _ in 0.."light".len() {
+            let _ = ui.idle_event(&press(KeyCode::Backspace));
+        }
 
         // `tok`: the two Tokyo Night themes, and the first of them on.
         type_word(&mut ui, "tok");
@@ -16278,6 +16443,8 @@ mod theme_tests {
             label: label.to_string(),
             problems: 0,
             is_terminal: slug == theme::TERMINAL_THEME_NAME,
+            tone: None,
+            swatch: Vec::new(),
         };
         let all = [
             entry("terminal", "terminal"),
@@ -16307,6 +16474,38 @@ mod theme_tests {
 
         // The entries found are the ones given, whole.
         assert_eq!(theme_entries_matching(&all, "nord"), [all[2].clone(), all[5].clone()]);
+
+        // Tone matches whole words only (`dark` / `light`), never substrings
+        // like `a` or `gh` that would drag in unrelated themes.
+        let with_tone = |slug: &str, label: &str, tone: Option<&'static str>| ThemeEntry {
+            slug: slug.to_owned(),
+            label: label.to_owned(),
+            problems: 0,
+            is_terminal: false,
+            tone,
+            swatch: Vec::new(),
+        };
+        let toned = vec![
+            with_tone("nord", "Nord", Some("dark")),
+            with_tone("dracula", "Dracula", Some("dark")),
+            with_tone("solarized-light", "Solarized Light", Some("light")),
+            with_tone("rose-pine-dawn", "Rose Pine Dawn", Some("light")),
+        ];
+        let found_toned = |query: &str| -> Vec<String> {
+            theme_entries_matching(&toned, query).into_iter().map(|e| e.slug).collect()
+        };
+        assert_eq!(found_toned("a"), ["dracula", "solarized-light", "rose-pine-dawn"]);
+        assert!(
+            !found_toned("a").contains(&"nord".to_owned()),
+            "a single letter inside 'dark' must not keep a dark theme without 'a' in its name"
+        );
+        assert_eq!(found_toned("gh"), ["solarized-light"]);
+        assert!(
+            !found_toned("gh").contains(&"rose-pine-dawn".to_owned()),
+            "'gh' inside 'light' must not keep a light theme without 'gh' in its name"
+        );
+        assert_eq!(found_toned("dark"), ["nord", "dracula"]);
+        assert_eq!(found_toned("light"), ["solarized-light", "rose-pine-dawn"]);
     }
 
     /// The row under the title on an 80-column terminal: its last words —

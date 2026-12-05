@@ -196,15 +196,6 @@ pub struct RuntimeFeatureConfig {
     /// defaults (80% Claude, 85% otherwise).
     auto_compact_threshold_percent: Option<u8>,
     auto_memory_enabled: bool,
-    auto_dream_enabled: bool,
-    /// Settings `autoImproveProposalsEnabled`: opt-in. When on (and dream
-    /// automation is on), the startup self-improve preflight does not stop at
-    /// the read-only fusion report — it runs the headless generator and parks a
-    /// gated patch **proposal** (`state: proposed`, quarantined) for review.
-    /// Applying still requires an explicit `/improve apply`; this only automates
-    /// the propose half a human used to trigger with `/improve`. Defaults off
-    /// because it spends a minutes-long `zo -p` turn in the background.
-    auto_improve_proposals_enabled: bool,
     /// Settings `specLiteralAutopatchEnabled`: opt-in (t-132606). When on, a
     /// finished turn rewrites a backticked literal of the request that a file
     /// this turn's own tools edited reproduced in the wrong case
@@ -264,8 +255,6 @@ impl Default for RuntimeFeatureConfig {
             auto_compact_enabled: true,
             auto_compact_threshold_percent: None,
             auto_memory_enabled: true,
-            auto_dream_enabled: true,
-            auto_improve_proposals_enabled: false,
             spec_literal_autopatch_enabled: false,
             team_inbox_digest_enabled: true,
             team_inbox_digest_max_updates: 8,
@@ -288,7 +277,7 @@ impl Default for RuntimeFeatureConfig {
 ///   list of literal tool names (`"Bash"`, `"Edit|Write"`).
 /// * `Regex` — anything else is a regular expression over the tool name
 ///   (`"mcp__.*"`, `"^Notebook"`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub enum HookMatcher {
     #[default]
     Any,
@@ -305,7 +294,7 @@ impl HookMatcher {
         }
         if raw
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|')
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '|')
         {
             return Self::Exact(
                 raw.split('|')
@@ -344,12 +333,18 @@ impl HookMatcher {
     }
 }
 
-/// A hook command paired with the tool-name matcher that gates it. A flat
-/// command string in settings.json parses to [`HookRule::any`].
+/// A hook command paired with the tool-name matcher and per-rule execution
+/// options that gate it. A flat command string in settings.json parses to
+/// [`HookRule::any`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRule {
     matcher: HookMatcher,
     command: String,
+    timeout_seconds: Option<u64>,
+    is_async: bool,
+    enabled: bool,
+    status_message: Option<String>,
+    once: bool,
 }
 
 impl HookRule {
@@ -359,6 +354,11 @@ impl HookRule {
         Self {
             matcher: HookMatcher::Any,
             command: command.into(),
+            timeout_seconds: None,
+            is_async: false,
+            enabled: true,
+            status_message: None,
+            once: false,
         }
     }
 
@@ -368,7 +368,42 @@ impl HookRule {
         Self {
             matcher,
             command: command.into(),
+            timeout_seconds: None,
+            is_async: false,
+            enabled: true,
+            status_message: None,
+            once: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_timeout_seconds(mut self, timeout_seconds: Option<u64>) -> Self {
+        self.timeout_seconds = timeout_seconds;
+        self
+    }
+
+    #[must_use]
+    pub fn with_async(mut self, is_async: bool) -> Self {
+        self.is_async = is_async;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_status_message(mut self, status_message: Option<String>) -> Self {
+        self.status_message = status_message;
+        self
+    }
+
+    #[must_use]
+    pub fn with_once(mut self, once: bool) -> Self {
+        self.once = once;
+        self
     }
 
     #[must_use]
@@ -379,6 +414,31 @@ impl HookRule {
     #[must_use]
     pub fn matcher(&self) -> &HookMatcher {
         &self.matcher
+    }
+
+    #[must_use]
+    pub fn timeout_seconds(&self) -> Option<u64> {
+        self.timeout_seconds
+    }
+
+    #[must_use]
+    pub fn is_async(&self) -> bool {
+        self.is_async
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_once(&self) -> bool {
+        self.once
     }
 }
 
@@ -418,6 +478,8 @@ pub struct RuntimeHookConfig {
     file_changed: Vec<HookRule>,
     notification: Vec<HookRule>,
     timeout_seconds: Option<u64>,
+    disabled_all: bool,
+    env: BTreeMap<String, String>,
 }
 
 /// One permission rule as a settings file wrote it: the file, the
@@ -905,6 +967,7 @@ impl ConfigLoader {
         let project_statusline_opt_in =
             enable_all_project_flag(&trusted_settings, "enableAllProjectStatusLine");
         let project_lsp_opt_in = enable_all_project_flag(&trusted_settings, "enableAllProjectLsp");
+        let disable_all_hooks = enable_all_project_flag(&trusted_settings, "disableAllHooks");
         // Whether the operator's trusted config is in ordered `rules` mode. If so,
         // an untrusted project's category deny/ask cannot coexist with it (the
         // strict parse rejects the combination and bricks the whole load), so it is
@@ -1133,7 +1196,7 @@ impl ConfigLoader {
         let merged_value = JsonValue::Object(merged.clone());
 
         let feature_config = RuntimeFeatureConfig {
-            hooks: parse_optional_hooks_config(&merged_value)?,
+            hooks: parse_optional_hooks_config(&merged_value)?.with_disabled_all(disable_all_hooks),
             plugins: parse_optional_plugin_config(&merged_value)?,
             review: parse_optional_review_config(&merged_value)?,
             ship: parse_optional_ship_config(&merged_value)?,
@@ -1154,11 +1217,6 @@ impl ConfigLoader {
             auto_compact_enabled: parse_enabled_flag(&merged_value, "autoCompactEnabled")?,
             auto_compact_threshold_percent: parse_auto_compact_threshold_percent(&merged_value)?,
             auto_memory_enabled: parse_enabled_flag(&merged_value, "autoMemoryEnabled")?,
-            auto_dream_enabled: parse_enabled_flag(&merged_value, "autoDreamEnabled")?,
-            auto_improve_proposals_enabled: parse_opt_in_flag(
-                &merged_value,
-                "autoImproveProposalsEnabled",
-            )?,
             spec_literal_autopatch_enabled: parse_opt_in_flag(
                 &merged_value,
                 "specLiteralAutopatchEnabled",
@@ -2863,19 +2921,6 @@ impl RuntimeConfig {
     }
 
     #[must_use]
-    pub fn auto_dream_enabled(&self) -> bool {
-        self.feature_config.auto_dream_enabled()
-    }
-
-    /// Opt-in: the startup preflight auto-generates a gated `/improve` proposal
-    /// (never applies). Only meaningful while `dream_automation_enabled` is
-    /// also on — that master switch still gates whether the preflight runs.
-    #[must_use]
-    pub fn auto_improve_proposals_enabled(&self) -> bool {
-        self.feature_config.auto_improve_proposals_enabled()
-    }
-
-    #[must_use]
     pub fn checkpoint_durable(&self) -> bool {
         self.feature_config.checkpoint_durable()
     }
@@ -2898,14 +2943,6 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn second_brain(&self) -> &RuntimeSecondBrainConfig {
         self.feature_config.second_brain()
-    }
-
-    /// Central kill switch for all Dreamer automation, including natural
-    /// self-improve pulses. Kept as an alias so callers express intent without
-    /// introducing another user-facing setting.
-    #[must_use]
-    pub fn dream_automation_enabled(&self) -> bool {
-        self.auto_dream_enabled()
     }
 }
 
@@ -2934,18 +2971,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn with_auto_compact_threshold_percent(mut self, percent: u8) -> Self {
         self.auto_compact_threshold_percent = Some(percent);
-        self
-    }
-
-    #[must_use]
-    pub fn with_auto_dream_enabled(mut self, enabled: bool) -> Self {
-        self.auto_dream_enabled = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_auto_improve_proposals_enabled(mut self, enabled: bool) -> Self {
-        self.auto_improve_proposals_enabled = enabled;
         self
     }
 
@@ -3038,16 +3063,6 @@ impl RuntimeFeatureConfig {
     }
 
     #[must_use]
-    pub fn auto_dream_enabled(&self) -> bool {
-        self.auto_dream_enabled
-    }
-
-    #[must_use]
-    pub fn auto_improve_proposals_enabled(&self) -> bool {
-        self.auto_improve_proposals_enabled
-    }
-
-    #[must_use]
     pub fn spec_literal_autopatch_enabled(&self) -> bool {
         self.spec_literal_autopatch_enabled
     }
@@ -3109,14 +3124,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub const fn second_brain(&self) -> &RuntimeSecondBrainConfig {
         &self.second_brain
-    }
-
-    /// Central kill switch for startup Dreamer, natural candidate pulses, and
-    /// future self-improve scheduler/runner work. This intentionally aliases the
-    /// existing `autoDreamEnabled` setting instead of adding another knob.
-    #[must_use]
-    pub fn dream_automation_enabled(&self) -> bool {
-        self.auto_dream_enabled()
     }
 }
 
@@ -3392,6 +3399,28 @@ impl RuntimeHookConfig {
         self
     }
 
+    #[must_use]
+    pub fn with_disabled_all(mut self, disabled_all: bool) -> Self {
+        self.disabled_all = disabled_all;
+        self
+    }
+
+    #[must_use]
+    pub fn is_disabled_all(&self) -> bool {
+        self.disabled_all
+    }
+
+    #[must_use]
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    #[must_use]
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
     /// Append `TurnEnd` (Stop) hook commands. A `TurnEnd` hook that returns a
     /// `followupMessage` drives the [`ConversationRuntime`](crate::ConversationRuntime)
     /// stop-loop (continue until done).
@@ -3433,6 +3462,27 @@ impl RuntimeHookConfig {
     #[must_use]
     pub fn with_file_changed(mut self, commands: Vec<String>) -> Self {
         self.file_changed
+            .extend(commands.into_iter().map(HookRule::any));
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_start(mut self, commands: Vec<String>) -> Self {
+        self.session_start
+            .extend(commands.into_iter().map(HookRule::any));
+        self
+    }
+
+    #[must_use]
+    pub fn with_pre_compact(mut self, commands: Vec<String>) -> Self {
+        self.pre_compact
+            .extend(commands.into_iter().map(HookRule::any));
+        self
+    }
+
+    #[must_use]
+    pub fn with_post_compact(mut self, commands: Vec<String>) -> Self {
+        self.post_compact
             .extend(commands.into_iter().map(HookRule::any));
         self
     }
@@ -3594,6 +3644,49 @@ impl RuntimeHookConfig {
         }
     }
 
+    /// Enabled rules for `event` whose matcher accepts `tool_name`. Pass `None`
+    /// for tool-agnostic lifecycle events (`SessionStart`, `UserPromptSubmit`, …).
+    #[must_use]
+    pub fn matching_rules(
+        &self,
+        event: crate::hooks::HookEvent,
+        tool_name: Option<&str>,
+    ) -> Vec<HookRule> {
+        if self.disabled_all {
+            return Vec::new();
+        }
+        self.rules_for_event(event)
+            .iter()
+            .filter(|rule| {
+                rule.enabled
+                    && match tool_name {
+                        Some(name) => rule.matcher.matches(name),
+                        None => true,
+                    }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether at least one enabled rule matches `event` and `tool_name`.
+    #[must_use]
+    pub fn has_matching_rules(
+        &self,
+        event: crate::hooks::HookEvent,
+        tool_name: Option<&str>,
+    ) -> bool {
+        if self.disabled_all {
+            return false;
+        }
+        self.rules_for_event(event).iter().any(|rule| {
+            rule.enabled
+                && match tool_name {
+                    Some(name) => rule.matcher.matches(name),
+                    None => true,
+                }
+        })
+    }
+
     /// Commands for `event` whose matcher accepts `tool_name`. Pass `None` for
     /// tool-agnostic lifecycle events (`SessionStart`, `UserPromptSubmit`, …)
     /// where the matcher is meaningless and every command runs — this mirrors
@@ -3604,13 +3697,9 @@ impl RuntimeHookConfig {
         event: crate::hooks::HookEvent,
         tool_name: Option<&str>,
     ) -> Vec<String> {
-        self.rules_for_event(event)
-            .iter()
-            .filter(|rule| match tool_name {
-                Some(name) => rule.matcher.matches(name),
-                None => true,
-            })
-            .map(|rule| rule.command.clone())
+        self.matching_rules(event, tool_name)
+            .into_iter()
+            .map(|rule| rule.command)
             .collect()
     }
 
@@ -3646,6 +3735,10 @@ impl RuntimeHookConfig {
         extend_unique(&mut self.notification, other.notification());
         if other.timeout_seconds.is_some() {
             self.timeout_seconds = other.timeout_seconds;
+        }
+        self.disabled_all |= other.disabled_all;
+        for (key, value) in &other.env {
+            self.env.insert(key.clone(), value.clone());
         }
     }
 }
@@ -3771,8 +3864,6 @@ mod feature_toggle_tests {
         let config = RuntimeFeatureConfig::default();
         assert!(config.auto_compact_enabled());
         assert!(config.auto_memory_enabled());
-        assert!(config.auto_dream_enabled());
-        assert!(config.dream_automation_enabled());
         assert!(config.team_inbox_digest_enabled());
         assert_eq!(config.team_inbox_digest_max_updates(), 8);
 
@@ -3785,35 +3876,10 @@ mod feature_toggle_tests {
         let mut object = BTreeMap::new();
         object.insert("autoCompactEnabled".to_string(), JsonValue::Bool(false));
         object.insert("autoMemoryEnabled".to_string(), JsonValue::Bool(false));
-        object.insert("autoDreamEnabled".to_string(), JsonValue::Bool(false));
         let value = JsonValue::Object(object);
 
         assert!(!parse_enabled_flag(&value, "autoCompactEnabled").unwrap());
         assert!(!parse_enabled_flag(&value, "autoMemoryEnabled").unwrap());
-        assert!(!parse_enabled_flag(&value, "autoDreamEnabled").unwrap());
-        assert!(!RuntimeFeatureConfig::default()
-            .with_auto_dream_enabled(false)
-            .dream_automation_enabled());
-    }
-
-    #[test]
-    fn auto_improve_proposals_is_opt_in_off_by_default() {
-        // Opt-in: absent key and empty settings both stay off, unlike the
-        // default-on flags above.
-        assert!(!RuntimeFeatureConfig::default().auto_improve_proposals_enabled());
-        let empty = JsonValue::Object(BTreeMap::new());
-        assert!(!super::parse_opt_in_flag(&empty, "autoImproveProposalsEnabled").unwrap());
-
-        let mut object = BTreeMap::new();
-        object.insert(
-            "autoImproveProposalsEnabled".to_string(),
-            JsonValue::Bool(true),
-        );
-        let value = JsonValue::Object(object);
-        assert!(super::parse_opt_in_flag(&value, "autoImproveProposalsEnabled").unwrap());
-        assert!(RuntimeFeatureConfig::default()
-            .with_auto_improve_proposals_enabled(true)
-            .auto_improve_proposals_enabled());
     }
 
     #[test]
@@ -3834,14 +3900,14 @@ mod feature_toggle_tests {
     fn auto_feature_flags_reject_non_booleans() {
         let mut object = BTreeMap::new();
         object.insert(
-            "autoDreamEnabled".to_string(),
+            "autoMemoryEnabled".to_string(),
             JsonValue::String("false".to_string()),
         );
         let value = JsonValue::Object(object);
 
-        let error = parse_enabled_flag(&value, "autoDreamEnabled")
+        let error = parse_enabled_flag(&value, "autoMemoryEnabled")
             .expect_err("non-bool flag should fail config parsing");
-        assert!(error.to_string().contains("autoDreamEnabled"));
+        assert!(error.to_string().contains("autoMemoryEnabled"));
     }
 
     #[test]

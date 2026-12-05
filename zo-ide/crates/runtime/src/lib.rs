@@ -173,7 +173,7 @@ pub use config::{
     write_local_settings_for_a_tool, local_settings_record_stamp, LocalSettingsWrite, LOCAL_RECORD_FILE,
     RECORDED_LOCAL_FILES,
 };
-pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver};
+pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver, WindowNotices};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
@@ -331,10 +331,8 @@ pub use model_router::{
     REPOSITORY_PIN_NOT_APPLIED,
 };
 pub use memory::{
-    dream_at_cwd, load_lexical_memory_retriever, load_memory_retriever, maybe_auto_dream,
-    parse_memory_index, record_auto_dream_failure, record_observation,
-    record_verified_check, render_recalled_memory_section, DreamReport, Dreamer,
-    LexicalMemoryRetriever,
+    load_lexical_memory_retriever, load_memory_retriever, parse_memory_index,
+    render_recalled_memory_section, LexicalMemoryRetriever,
 };
 pub use memory::recall_seat::{RecallSeat, TurnProgress};
 pub use mcp_oauth::open_browser;

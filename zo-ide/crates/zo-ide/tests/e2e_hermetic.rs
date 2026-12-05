@@ -11515,7 +11515,7 @@ async fn e2e_a_file_the_turn_read_stands_first_in_the_at_popup() {
 ///
 /// With `ZO_E2E_DUMP=<path>` each moment's screen is written to
 /// `<path>.<rows>x<cols>.<moment>.txt` before anything is asserted.
-/// `palette::LateOscGuard::WINDOW`.
+/// `palette::OscReplyGuard::STARTUP_WINDOW`.
 const LATE_OSC_WINDOW: Duration = Duration::from_secs(3);
 
 async fn footer_keys_open_their_views(rows: u16, cols: u16) {
@@ -11569,7 +11569,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     assert_eq!(card[card.len() - 1].trim_end(), "  ? / esc close", "{card:#?}");
 
     // The harness leaves the palette probe unanswered, so for its first three
-    // seconds zo reads an Esc as the head of a late reply (`LateOscGuard`).
+    // seconds zo reads an Esc as the head of a late reply (`OscReplyGuard`).
     std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
     let at = run.output_len();
     run.send(b"\x1b").expect("close the card");
@@ -11982,6 +11982,79 @@ async fn e2e_late_osc_colour_replies_never_reach_composer() {
     .await;
 }
 
+/// Unsolicited 19-reply OSC 10/11/4 bursts arriving long after the 3-second
+/// startup window (for instance when a subprocess shares the controlling TTY or
+/// the terminal re-emits palette replies mid-session) must never leak
+/// `]10;rgb:...` text into the composer, while normal typing right after works.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_unsolicited_mid_session_osc_palette_burst_never_reaches_composer() {
+    use std::fmt::Write as _;
+
+    let rows = 30;
+    let cols = 120;
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start provider");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_controlling_sized(
+        rows,
+        cols,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.send(b"\x1b[1;1R").expect("answer cursor position query");
+    run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+
+    // Wait past the 3s startup split-ESC window before sending an unsolicited burst.
+    std::thread::sleep(LATE_OSC_WINDOW + Duration::from_millis(200));
+
+    let mut burst = String::from("\x1b]10;rgb:f0f0/f0f0/f0f0\x1b\\\x1b]11;rgb:1c1c/1e1e/2626\x1b\\");
+    for slot in 0..16 {
+        let _ = write!(burst, "\x1b]4;{slot};rgb:2626/bbbb/d9d9\x1b\\");
+    }
+    burst.push_str("\x1b]10;rgb:f0f0/f0f0/f0f0\x1b\\");
+    run.send(burst.as_bytes()).expect("send unsolicited OSC burst");
+    wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
+
+    let visible = settled_screen(&run.snapshot_output(), rows).visible();
+    let joined = visible.join("\n");
+    assert!(
+        !joined.contains("]10;")
+            && !joined.contains("]11;")
+            && !joined.contains("]4;")
+            && !joined.contains("rgb:"),
+        "mid-session OSC burst leaked into composer:\n{joined}"
+    );
+    assert!(
+        visible.iter().any(|row| row.contains("Ask zo to do anything")),
+        "composer placeholder must remain empty after mid-session burst:\n{joined}"
+    );
+
+    assert!(
+        service.request_bodies().await.is_empty(),
+        "no leaked OSC bytes should trigger a turn"
+    );
+    run.send(b"hello").expect("type after burst");
+    run.wait_for_screen("hello", usize::from(rows), TEST_TIMEOUT);
+    // Clear the composer before `finish()` sends `/exit\r` so it does not
+    // submit `"hello/exit"` as a turn on shutdown.
+    run.send(b"\x15").expect("clear composer before exit");
+    wait_until_quiet(&run, Duration::from_millis(100), TEST_TIMEOUT);
+    let _ = run.finish();
+    assert!(
+        service.request_bodies().await.is_empty(),
+        "no leaked OSC bytes should trigger a turn"
+    );
+}
+
 /// `/theme` over a conversation (the person, 2026-11-18: 「theme 색상 글씨가
 /// 바꿔도 다똑같음」): the rows already written are drawn again in the theme
 /// chosen — the answer's code in Dracula's green (#50fa7b) — and the line that
@@ -12052,13 +12125,11 @@ async fn e2e_theme_draws_the_conversation_again_in_the_theme_chosen() {
 /// never read or written).
 ///
 /// The footer is told from the rest of the screen by its folder: only the
-/// footer's folder is drawn in the `cwd` role, Dracula's cyan (#8be9fd). The
-/// model's name stands before it on the same row in the accent (#bd93f9) —
-/// a colour the command word above also takes, so it is looked for on the
-/// footer's row, not anywhere.
+/// footer's folder is drawn in the `cwd` role, Dracula's green (#50fa7b). The
+/// model's name stands before it on the same row in purple (#bd93f9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_theme_command_draws_dracula_and_saves_to_settings() {
-    const FOOTER_CWD: &[u8] = b"\x1b[38;2;139;233;253;49m";
+    const FOOTER_CWD: &[u8] = b"\x1b[38;2;80;250;123;49m";
     const FOOTER_MODEL: &[u8] = b"\x1b[38;2;189;147;249;49m";
     let layout = Layout::new();
     let service = ScriptedAnthropicService::text("unused")
@@ -12096,12 +12167,12 @@ async fn e2e_theme_command_draws_dracula_and_saves_to_settings() {
         "/theme is zo's own command: {:?}",
         String::from_utf8_lossy(after)
     );
-    let folder = find_bytes(after, FOOTER_CWD).expect("the footer's folder in the theme's cyan");
+    let folder = find_bytes(after, FOOTER_CWD).expect("the footer's folder in the theme's green");
     let row = &after[..folder];
     let model = row
         .windows(FOOTER_MODEL.len())
         .rposition(|window| window == FOOTER_MODEL)
-        .expect("the footer's model name in the theme's accent, before its folder");
+        .expect("the footer's model name in the theme's purple, before its folder");
     // No cursor move (`ESC[<row>;<col>H`) between the two: one row.
     let between = &row[model..];
     let moved = between.windows(2).enumerate().any(|(index, pair)| {
@@ -12128,17 +12199,17 @@ async fn e2e_theme_command_draws_dracula_and_saves_to_settings() {
 
 /// The same `/theme dracula` on a terminal that answers no colour question,
 /// its background said to be light for the run (`ZO_TERMINAL_BACKGROUND`):
-/// the footer's folder and model are Dracula's cyan and accent with their
+/// the footer's folder and model are Dracula's green and purple with their
 /// lightness moved to keep 4.5:1 on the light stand-in ground (#d5d6db) —
-/// never the pastels themselves, which stand at 1.05:1 and 1.66:1 there. The
+/// never their original colours. The
 /// word is read where the screen starts, the setting's way, and reaches the
 /// writer that draws the footer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_be_light() {
-    const RAW_CWD: &[u8] = b"\x1b[38;2;139;233;253;49m";
+    const RAW_CWD: &[u8] = b"\x1b[38;2;80;250;123;49m";
     const RAW_MODEL: &[u8] = b"\x1b[38;2;189;147;249;49m";
-    const FITTED_CWD: &[u8] = b"\x1b[38;2;2;99;120;49m";
-    const FITTED_MODEL: &[u8] = b"\x1b[38;2;115;26;242;49m";
+    const FITTED_CWD: &[u8] = b"\x1b[38;2;0;108;40;49m";
+    const FITTED_MODEL: &[u8] = b"\x1b[38;2;115;72;167;49m";
     let layout = Layout::new();
     let service = ScriptedAnthropicService::text("unused")
         .await
@@ -12173,12 +12244,47 @@ async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_b
         "Dracula's own pastels on a ground said to be light: {:?}",
         String::from_utf8_lossy(after)
     );
-    let folder = find_bytes(after, FITTED_CWD).expect("the footer's folder in Dracula's cyan, fitted");
+    let folder = find_bytes(after, FITTED_CWD).expect("the footer's folder in Dracula's green, fitted");
     assert!(
         find_bytes(&after[..folder], FITTED_MODEL).is_some(),
-        "the footer's model in Dracula's accent, fitted, before its folder: {:?}",
+        "the footer's model in Dracula's purple, fitted, before its folder: {:?}",
         String::from_utf8_lossy(after)
     );
+    assert!(service.request_bodies().await.is_empty(), "/theme asked the model");
+}
+
+/// The picker must keep its text and current marker when it cannot show swatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_theme_picker_shows_the_preview_and_filters_by_tone_at_each_depth() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused").await.expect("start text script");
+    let args = interactive_args();
+    for (term, colorterm, no_color, swatches) in [
+        ("xterm", "truecolor", "", true),
+        ("xterm-256color", "", "", true),
+        ("xterm", "truecolor", "1", false),
+        ("xterm", "", "", false),
+    ] {
+        let mut run = PtyRun::spawn_sized(
+            40, 120, &layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(), &args,
+            &[("ZO_THEME", "dracula"), ("TERM", term), ("COLORTERM", colorterm), ("NO_COLOR", no_color), ("FORCE_COLOR", "1")],
+        ).expect("spawn zo in PTY");
+        run.wait_for("What should we do?", TEST_TIMEOUT);
+        run.send(b"/theme\r").expect("open /theme");
+        run.wait_for_screen("● warn", 40, TEST_TIMEOUT);
+        let mut screen = Screen::new(40);
+        screen.feed(&run.snapshot_output());
+        let visible = screen.visible();
+        let active = visible.iter().find(|row| row.contains("Dracula (current)")).expect("current theme row");
+        assert!(active.starts_with("› ") && active.ends_with("(dark)"), "{active:?}");
+        assert_eq!(active.contains("▪▪▪▪▪"), swatches, "{active:?}");
+        assert!(visible.iter().any(|row| row.contains("Heading  /theme")), "{visible:?}");
+        assert!(visible.iter().any(|row| row.contains("let msg = \"ok\"")), "{visible:?}");
+        run.send(b"light").expect("filter for light themes");
+        run.wait_for_screen("\"light\"", 40, TEST_TIMEOUT);
+        run.wait_for_screen("Rose Pine Dawn", 40, TEST_TIMEOUT);
+        let _ = run.finish();
+    }
     assert!(service.request_bodies().await.is_empty(), "/theme asked the model");
 }
 

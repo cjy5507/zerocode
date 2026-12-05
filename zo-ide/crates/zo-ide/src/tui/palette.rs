@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::ansi::{Color, Role, Style};
+use super::ground::{self, Ground};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedOscPalette {
@@ -213,6 +214,12 @@ impl TerminalPalette {
             }
         }
         self.foreground
+    }
+
+    /// Primary colours keep at least the contrast of the text around them,
+    /// up to the 4.5:1 target. Only dim text uses a share of that contrast.
+    pub(crate) fn primary_contrast_floor(self, background: (u8, u8, u8)) -> f64 {
+        contrast_ratio(self.foreground, background).min(MIN_SECONDARY_CONTRAST)
     }
 
     pub(crate) fn text_contrast_floor(self, background: (u8, u8, u8)) -> f64 {
@@ -489,20 +496,23 @@ pub(crate) fn is_light_background((red, green, blue): (u8, u8, u8)) -> bool {
 /// readability instead of merely asserting a hand-picked RGB triplet.
 #[must_use]
 pub fn contrast_ratio(foreground: (u8, u8, u8), background: (u8, u8, u8)) -> f64 {
-    fn luminance((red, green, blue): (u8, u8, u8)) -> f64 {
-        fn linear(component: u8) -> f64 {
-            let component = f64::from(component) / 255.0;
-            if component <= 0.040_45 {
-                component / 12.92
-            } else {
-                ((component + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
-    }
+    luminance_contrast(relative_luminance(foreground), relative_luminance(background))
+}
 
-    let foreground = luminance(foreground);
-    let background = luminance(background);
+pub(crate) fn srgb_to_linear(component: u8) -> f64 {
+    let component = f64::from(component) / 255.0;
+    if component <= 0.040_45 {
+        component / 12.92
+    } else {
+        ((component + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance((red, green, blue): (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_to_linear(red) + 0.7152 * srgb_to_linear(green) + 0.0722 * srgb_to_linear(blue)
+}
+
+fn luminance_contrast(foreground: f64, background: f64) -> f64 {
     (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
 }
 
@@ -543,6 +553,7 @@ struct ContrastCacheEntry {
     palette: TerminalPalette,
     color: (u8, u8, u8),
     background: (u8, u8, u8),
+    dimmed: bool,
     adjusted: (u8, u8, u8),
 }
 
@@ -572,16 +583,23 @@ pub(crate) fn cached_colour_entries() -> (usize, usize) {
     )
 }
 
-/// Cached contrast adjustment keyed by `(revision, palette, color, background)`.
-/// In `terminal` theme it blends toward `palette.foreground`; in a named theme
-/// it shifts HSL lightness while keeping hue and saturation. A miss drops the
-/// entries an earlier theme revision left, so switching themes keeps one
-/// revision's worth.
+/// Cached contrast adjustment. In `terminal` it blends toward body ink. A
+/// named theme moves OKLCH lightness to preserve its hue.
 #[must_use]
 pub(crate) fn ensure_text_contrast_cached(
     palette: TerminalPalette,
     color: (u8, u8, u8),
     background: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    fit_text_contrast_cached(palette, color, background, false)
+}
+
+/// The named-theme resolver also blends dimmed ink and uses the secondary floor.
+pub(crate) fn fit_text_contrast_cached(
+    palette: TerminalPalette,
+    color: (u8, u8, u8),
+    background: (u8, u8, u8),
+    dimmed: bool,
 ) -> (u8, u8, u8) {
     let revision = super::theme::revision();
     let named_theme = !super::theme::is_terminal();
@@ -592,12 +610,16 @@ pub(crate) fn ensure_text_contrast_cached(
                 && entry.palette == palette
                 && entry.color == color
                 && entry.background == background
+                && entry.dimmed == dimmed
         }) {
             return entry.adjusted;
         }
         #[cfg(test)]
         CONTRAST_COMPUTES.with(|count| count.set(count.get() + 1));
-        let adjusted = if named_theme {
+        let adjusted = if dimmed {
+            let blended = blend_rgb(color, background, SECONDARY_INK_START_SHARE);
+            super::theme::fit_lightness_to_floor(blended, background, palette.text_contrast_floor(background))
+        } else if named_theme {
             super::theme::fit_lightness(color, palette, background)
         } else {
             palette.ensure_text_contrast(color, background)
@@ -608,6 +630,7 @@ pub(crate) fn ensure_text_contrast_cached(
             palette,
             color,
             background,
+            dimmed,
             adjusted,
         });
         adjusted
@@ -632,6 +655,25 @@ pub(crate) fn ensure_marks_fg_contrast(
     let (red, green, blue) =
         ensure_text_contrast_cached(palette, (red, green, blue), background_of(palette));
     Color::Rgb(red, green, blue)
+}
+
+/// Fits syntax RGB even when only the terminal's lightness is known.
+#[must_use]
+pub(crate) fn ensure_marks_fg_contrast_on(
+    ground: Ground,
+    color: Color,
+    background_of: impl FnOnce(TerminalPalette) -> (u8, u8, u8),
+) -> Color {
+    match (ground, color) {
+        (Ground::Measured(palette), _) => ensure_marks_fg_contrast(Some(palette), color, background_of),
+        (Ground::Lightness { light }, Color::Rgb(red, green, blue))
+            if color_level_from_env() != ColorLevel::Ansi16 =>
+        {
+            let (red, green, blue) = ground::fit_without_body_ink((red, green, blue), ground::stand_in(light));
+            Color::Rgb(red, green, blue)
+        }
+        _ => color,
+    }
 }
 
 struct Ansi16InkCacheEntry {
@@ -745,89 +787,149 @@ pub(crate) fn resolved_ansi16_ink(
 static PROBE_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROBE_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `true` when a query was sent and never answered in time.
+/// `true` when a startup query went out and never finished in time.
 #[must_use]
 fn probe_reply_may_be_late() -> bool {
     use std::sync::atomic::Ordering;
     PROBE_SENT.load(Ordering::Acquire) && !PROBE_ANSWERED.load(Ordering::Acquire)
 }
 
-/// Swallows a palette reply that arrived after its probe gave up.
+/// Swallows OSC terminal replies (e.g. OSC 10/11/4 palette responses) before
+/// they leak into the composer as raw `]10;rgb:...` text.
 ///
-/// The probe closes its `/dev/tty` handle at the deadline, so a later reply
-/// stays in the terminal's input queue and the event stream reads it as
-/// keystrokes. Measured with a 150ms reply: 46 characters of
-/// `]10;rgb:eeee/eeee/ecec\]11;rgb:ffff/ffff/ffff\` landed in the composer,
-/// one Enter away from being sent as a prompt. Waiting longer cannot fix this —
-/// a reply can always be later than any budget — so the answer is to recognize
-/// it on the way in.
-///
-/// Armed only when a probe actually went unanswered, and only briefly: after
-/// the window it disarms and every key is the operator's again.
+/// On platforms that query the palette, the guard stays active after startup:
+/// - A child process sharing the pane PTY, tmux/SSH relays, or late theme
+///   notifications can emit unsolicited OSC replies mid-session long after the
+///   startup probe finished.
+/// - Crossterm delivers `\x1b]` arriving together as `Alt+]`, so catching
+///   `Alt+]` does not intercept standalone `Esc` once the startup window ends
+///   (keeping `Esc` interrupt instantaneous).
+/// - A palette response starts with `1` (OSC 10/11) or `4` (OSC 4). Once its
+///   first digit arrives, printable ASCII chars are absorbed until `ST` (`\x1b\\`
+///   -> `Alt+\` or `Esc` `\\`) or `BEL` (`\x07` -> `Ctrl+g`), bounded by a
+///   150ms inter-char gap, a 512-byte cap per sequence, and immediate bailout on
+///   any non-OSC key (`Enter`, `Backspace`, arrows, non-ASCII).
 #[derive(Debug)]
-pub(super) struct LateOscGuard {
-    pub(super) until: Instant,
-    pub(super) saw_escape: bool,
-    pub(super) inside: bool,
+pub(super) struct OscReplyGuard {
+    pub(super) startup_esc_until: Option<Instant>,
+    pub(super) saw_startup_esc: bool,
+    pub(super) inside_osc: bool,
+    pub(super) saw_st_esc: bool,
+    pub(super) last_osc_at: Option<Instant>,
+    pub(super) osc_bytes: usize,
 }
 
-impl LateOscGuard {
-    /// How long a reply is still plausibly in flight. Generous next to the
-    /// 100ms probe budget and short enough that a real `Esc` `]` typed later
-    /// is never touched.
-    const WINDOW: Duration = Duration::from_secs(3);
+impl OscReplyGuard {
+    const STARTUP_WINDOW: Duration = Duration::from_secs(3);
+    const OSC_CHAR_GAP: Duration = Duration::from_millis(150);
+    const MAX_OSC_BYTES: usize = 512;
 
-    pub(super) fn armed_if_needed() -> Option<Self> {
-        probe_reply_may_be_late().then(|| Self {
-            until: Instant::now() + Self::WINDOW,
-            saw_escape: false,
-            inside: false,
+    #[must_use]
+    pub(super) fn for_palette_queries(supported: bool) -> Option<Self> {
+        supported.then(|| Self {
+            startup_esc_until: probe_reply_may_be_late()
+                .then(|| Instant::now() + Self::STARTUP_WINDOW),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
         })
     }
 
-    /// Whether this key belongs to a late reply and should be dropped.
+    fn reset_osc(&mut self) {
+        self.inside_osc = false;
+        self.saw_st_esc = false;
+        self.last_osc_at = None;
+        self.osc_bytes = 0;
+    }
+
+    fn enter_osc(&mut self, now: Instant) {
+        self.inside_osc = true;
+        self.saw_st_esc = false;
+        self.last_osc_at = Some(now);
+        self.osc_bytes = 0;
+    }
+
+    /// Whether this key belongs to an OSC reply and should be dropped.
     pub(super) fn swallows(&mut self, key: &KeyEvent, now: Instant) -> bool {
-        if now >= self.until {
-            return false;
-        }
-        if self.inside {
-            // `ESC \` (parsed as `Alt+\` or `Esc` then `\`) or `BEL` (parsed
-            // as `Ctrl+g` by crossterm) closes this reply. Keep the guard
-            // armed until `self.until` because `query_default_colors` sends
-            // two queries (OSC 10 and 11) and multiple replies can follow.
-            let is_st = matches!(key.code, KeyCode::Char('\\'));
-            let is_bel = matches!(key.code, KeyCode::Char('\u{7}'))
-                || (matches!(key.code, KeyCode::Char('g'))
-                    && key.modifiers.contains(KeyModifiers::CONTROL));
-            if is_st || is_bel {
-                self.inside = false;
+        if self.inside_osc {
+            let timed_out = self
+                .last_osc_at
+                .is_some_and(|at| now.saturating_duration_since(at) > Self::OSC_CHAR_GAP);
+            if timed_out || self.osc_bytes >= Self::MAX_OSC_BYTES {
+                self.reset_osc();
+            } else {
+                // A fresh opener restarts even an empty or truncated reply.
+                if (self.saw_st_esc || key.modifiers.contains(KeyModifiers::ALT))
+                    && matches!(key.code, KeyCode::Char(']'))
+                {
+                    self.enter_osc(now);
+                    return true;
+                }
+                if self.osc_bytes == 0 && !matches!(key.code, KeyCode::Char('1' | '4')) {
+                    self.reset_osc();
+                    return false;
+                }
+                let is_bel = matches!(key.code, KeyCode::Char('\u{7}'))
+                    || (matches!(key.code, KeyCode::Char('g'))
+                        && key.modifiers.contains(KeyModifiers::CONTROL));
+                let is_st = matches!(key.code, KeyCode::Char('\\'))
+                    && (key.modifiers.contains(KeyModifiers::ALT)
+                        || self.saw_st_esc
+                        || key.modifiers.is_empty());
+                if is_bel || is_st {
+                    self.reset_osc();
+                    return true;
+                }
+                if matches!(key.code, KeyCode::Esc) {
+                    self.saw_st_esc = true;
+                    self.last_osc_at = Some(now);
+                    return true;
+                }
+                if matches!(key.code, KeyCode::Char(c) if (' '..='~').contains(&c))
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    self.saw_st_esc = false;
+                    self.last_osc_at = Some(now);
+                    self.osc_bytes += 1;
+                    return true;
+                }
+                // Any non-OSC control/navigation key belongs to the operator.
+                self.reset_osc();
+                return false;
             }
-            return true;
         }
-        if self.saw_escape {
-            self.saw_escape = false;
+
+        if self.saw_startup_esc {
+            self.saw_startup_esc = false;
             if matches!(key.code, KeyCode::Char(']')) {
-                self.inside = true;
+                self.enter_osc(now);
                 return true;
             }
-            // Not a reply after all. The Esc that opened this was already
-            // swallowed; disarm so the next one reaches the operator.
-            self.until = now;
+            // Not an OSC reply; disarm the startup split-ESC absorber.
+            self.startup_esc_until = None;
             return false;
         }
-        // Crossterm parses `ESC ]` arriving in one read as `Alt+]`.
+
         if matches!(key.code, KeyCode::Char(']')) && key.modifiers.contains(KeyModifiers::ALT) {
-            self.inside = true;
+            self.enter_osc(now);
             return true;
         }
-        if matches!(key.code, KeyCode::Esc) {
-            // The reply begins with ESC, and letting that through fires an
-            // interrupt the operator never asked for. Inside the window the Esc
-            // is swallowed too: losing one Esc in the three seconds after boot
-            // is a smaller harm than a spurious cancel plus 46 characters of
-            // escape codes in the prompt.
-            self.saw_escape = true;
-            return true;
+
+        if let Some(until) = self.startup_esc_until {
+            if now >= until {
+                self.startup_esc_until = None;
+            } else if matches!(key.code, KeyCode::Esc) {
+                self.saw_startup_esc = true;
+                return true;
+            } else {
+                // Once the operator starts interacting, disarm the startup
+                // split-ESC absorber so `Esc` (close menu / cancel / interrupt)
+                // is never eaten. Unsolicited `Alt+]` OSC replies remain guarded
+                // unconditionally above.
+                self.startup_esc_until = None;
+            }
         }
         false
     }
@@ -909,47 +1011,63 @@ const MARKS_OSC_QUERY: &[u8] = concat!(
 
 #[cfg(unix)]
 fn query_default_colors() -> Option<ParsedOscPalette> {
-    use std::fs::OpenOptions;
-    use std::io::{ErrorKind, Read as _, Write as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::io::Write as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::time::Instant;
 
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open("/dev/tty")
-        .ok()?;
-    tty.write_all(MARKS_OSC_QUERY).ok()?;
-    tty.flush().ok()?;
+    use nix::errno::Errno;
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
-    // The reply may still be in flight when the budget runs out — a tmux relay,
-    // an SSH hop, or a terminal still booting can all miss 100ms. Record that
-    // so the event loop can swallow the answer instead of typing it into the
-    // composer: measured, a reply that arrived at 150ms became 46 characters of
-    // `]10;rgb:…` sitting in the prompt, one Enter away from being sent.
+    // Query this process's own stdio rather than opening `/dev/tty` so a
+    // subprocess without its own controlling terminal never queries—and leaks
+    // OSC replies into—the parent shell or parent `zo` session.
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(MARKS_OSC_QUERY).ok()?;
+        out.flush().ok()?;
+    }
+
     PROBE_SENT.store(true, std::sync::atomic::Ordering::Release);
+    let stdin = std::io::stdin();
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut response = Vec::with_capacity(512);
     let mut chunk = [0u8; 256];
-    while Instant::now() < deadline {
-        match tty.read(&mut chunk) {
-            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            Ok(read) => {
-                response.extend_from_slice(&chunk[..read]);
-                let status = parse_osc_palette_response(&response);
-                if status.complete {
-                    PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
-                    return status.palette;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait_ms = u16::try_from(deadline.duration_since(now).as_millis()).unwrap_or(u16::MAX);
+        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(wait_ms)) {
+            Ok(0) => break,
+            Ok(_) => {
+                let readable = fds[0]
+                    .revents()
+                    .is_some_and(|revents| revents.contains(PollFlags::POLLIN));
+                if !readable {
+                    break;
                 }
-                if response.len() > 4_096 {
-                    response.drain(..response.len() - 4_096);
+                match nix::unistd::read(stdin.as_raw_fd(), &mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        response.extend_from_slice(&chunk[..read]);
+                        let status = parse_osc_palette_response(&response);
+                        if status.complete {
+                            PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
+                            return status.palette;
+                        }
+                        if response.len() > 4_096 {
+                            response.drain(..response.len() - 4_096);
+                        }
+                    }
+                    Err(Errno::EAGAIN | Errno::EINTR) => {}
+                    Err(_) => return parse_osc_palette_response(&response).palette,
                 }
             }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(_) => return None,
+            Err(Errno::EINTR) => {}
+            Err(_) => return parse_osc_palette_response(&response).palette,
         }
     }
     parse_osc_palette_response(&response).palette
@@ -1079,7 +1197,39 @@ pub(crate) fn nearest_xterm_index(target: (u8, u8, u8)) -> u8 {
         .unwrap_or(16)
 }
 
-fn xterm_rgb(index: u8) -> (u8, u8, u8) {
+/// Keeps the nearest xterm colour unless rounding puts it below `floor`.
+/// In that case, chooses the closest readable entry without guessing ANSI-16 colours.
+pub(crate) fn nearest_readable_xterm_index(
+    rgb: (u8, u8, u8),
+    background: (u8, u8, u8),
+    floor: f64,
+) -> u8 {
+    static LUMINANCE: OnceLock<[f64; 256]> = OnceLock::new();
+    let nearest = nearest_xterm_index(rgb);
+    let luminance = LUMINANCE.get_or_init(|| {
+        let mut entries = [0.0; 256];
+        for index in 16u8..=255 {
+            entries[usize::from(index)] = relative_luminance(xterm_rgb(index));
+        }
+        entries
+    });
+    let bg = relative_luminance(background);
+    let clears = |index: u8| luminance_contrast(luminance[usize::from(index)], bg) >= floor;
+    if clears(nearest) {
+        return nearest;
+    }
+    (16u8..=255)
+        .filter(|&index| clears(index))
+        .min_by_key(|&index| {
+            let (r, g, b) = xterm_rgb(index);
+            u32::from(rgb.0.abs_diff(r)).pow(2)
+                + u32::from(rgb.1.abs_diff(g)).pow(2)
+                + u32::from(rgb.2.abs_diff(b)).pow(2)
+        })
+        .unwrap_or(nearest)
+}
+
+pub(crate) fn xterm_rgb(index: u8) -> (u8, u8, u8) {
     const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
     match index {
         16..=231 => {
@@ -1121,6 +1271,34 @@ pub fn user_marker() -> Style {
 mod tests {
     use super::{Color, ColorLevel, TerminalPalette, parse_osc_color, soften_status_line_style};
     use crate::tui::ansi::Style;
+
+    #[test]
+    fn primary_contrast_matches_low_contrast_body_ink_instead_of_dim_ink() {
+        let solarized = TerminalPalette::new((101, 123, 131), (253, 246, 227), ColorLevel::TrueColor);
+        let bg = solarized.background();
+        let body = super::contrast_ratio(solarized.foreground(), bg);
+        assert!(body < super::MIN_SECONDARY_CONTRAST);
+        assert!((solarized.primary_contrast_floor(bg) - body).abs() < f64::EPSILON);
+        assert!(solarized.text_contrast_floor(bg) < solarized.primary_contrast_floor(bg));
+        let high_contrast = TerminalPalette::new((0, 0, 0), (255, 255, 255), ColorLevel::TrueColor);
+        assert!((high_contrast.primary_contrast_floor(high_contrast.background()) - super::MIN_SECONDARY_CONTRAST).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn xterm_rounding_chooses_the_nearest_readable_colour_when_needed() {
+        let floor = super::MIN_SECONDARY_CONTRAST;
+        let rgb = (92, 92, 92);
+        let bg = (213, 213, 213);
+        let nearest = super::nearest_xterm_index(rgb);
+        assert!(super::contrast_ratio(rgb, bg) >= floor);
+        assert!(super::contrast_ratio(super::xterm_rgb(nearest), bg) < floor);
+
+        let readable = super::nearest_readable_xterm_index(rgb, bg, floor);
+        assert_eq!(super::xterm_rgb(readable), (88, 88, 88));
+        assert!(super::contrast_ratio(super::xterm_rgb(readable), bg) >= floor);
+        assert_eq!(super::nearest_readable_xterm_index(rgb, (255, 255, 255), floor), nearest);
+        assert_eq!(super::nearest_readable_xterm_index(rgb, bg, 22.0), nearest);
+    }
 
     #[test]
     fn model_focus_meets_the_text_floor_on_light_dark_and_indexed_terminals() {

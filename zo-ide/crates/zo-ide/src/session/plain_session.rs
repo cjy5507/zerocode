@@ -52,7 +52,6 @@ pub fn is_spawn_family_tool(name: &str) -> bool {
 }
 
 const PERSISTENT_GOAL_REMINDER_PREFIX: &str = "[zo:persistent-goal]";
-const DREAMER_LAST_PASS_REMINDER_PREFIX: &str = "[zo:dreamer-last-pass]";
 
 /// `PlainSession::open` 입력.
 pub struct OpenOptions {
@@ -226,7 +225,6 @@ pub struct PlainSession {
     /// Whether the person's interrupt of the running turn sends the words
     /// they typed while it ran. Each turn's scaffold takes it lowered.
     send_words: SendWords,
-    idle_dreamer: crate::autonomy::dreaming::IdleDreamer,
     pending_scheduled_workflow: Option<serde_json::Value>,
     last_scheduled_workflow_status: Option<String>,
 }
@@ -1125,6 +1123,9 @@ impl PlainSession {
             options.remote_mcp.clone(),
         )?;
         crate::runtime_support::log_boot_stage("open/runtime", runtime_started);
+        if let Some(inner) = runtime.try_runtime_mut() {
+            inner.set_hook_session_context(handle.id.clone(), Some(handle.path.clone()));
+        }
         install_agent_registry(&runtime, &registry);
         if let Some(inner) = runtime.runtime.as_ref() {
             inner.tool_executor().tool_registry().context().set_person_model_pin(options.person_model_pin.as_deref()
@@ -1172,13 +1173,8 @@ impl PlainSession {
             autonomy.goal.reminder_state(),
             had_goal_reminder,
         );
-        sync_dreamer_model_reminder(&mut runtime, crate::dream::last_kept_line().as_deref());
         let agent_completion_receiver = register_for_surface(options.headless);
 
-        let idle_dreamer = crate::autonomy::dreaming::IdleDreamer::new(
-            runtime::memory::dreamer::automatic_dream_enabled(&cwd), now_unix_ms(),
-            autonomy.limits.idle_dream_delay_secs.saturating_mul(1000),
-        );
         let tool_cancel = runtime::ToolCancelSignal::new();
         if let Some(inner) = runtime.try_runtime_mut() {
             let context = inner.tool_executor().tool_registry().context();
@@ -1227,7 +1223,6 @@ impl PlainSession {
             active_effort: tokio::sync::watch::channel(None).0,
             continuity: TaskContinuity::default(),
             send_words: SendWords::default(),
-            idle_dreamer,
             pending_scheduled_workflow: None,
             last_scheduled_workflow_status: None,
         };
@@ -1553,7 +1548,6 @@ impl PlainSession {
         if let Some(plan) = plan_turn {
             plan.finish(&self.cwd, &self.handle.id, &result);
         }
-        self.idle_dreamer.activity(now_unix_ms());
         self.clear_notice_mark();
         self.end_task_continuity(origin, user_cancel_requested.load(Ordering::SeqCst));
         let mut summary = result?;
@@ -1597,7 +1591,6 @@ impl PlainSession {
         self.runtime.session_mut().push_user_text(notice).map_err(|e| e.to_string())?;
         self.persist().map_err(|e| e.to_string())?;
         let result = super::scheduled_workflow::run(registry, payload, blocks.clone(), stop, cancelled, timeout).await;
-        self.idle_dreamer.activity(now_unix_ms());
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -2090,7 +2083,7 @@ impl PlainSession {
             "session_id": self.handle.id,
         });
         self.runtime
-            .fire_lifecycle_hook(HookEvent::SessionStart, &payload);
+            .fire_session_start_hook(&payload);
     }
 
     pub fn fire_session_end(&mut self, reason: &str) {
@@ -2123,7 +2116,6 @@ impl PlainSession {
         });
         self.runtime
             .fire_lifecycle_hook(HookEvent::SessionEnd, &payload);
-        let _ = super::dreamer_hook::run_on_session_end(&self.cwd, &self.handle.id, &self.model);
     }
 
     /// Persist a recoverable host failure without turning it into model
@@ -2274,6 +2266,9 @@ impl PlainSession {
             self.remote_mcp.clone(),
         )?;
         install_agent_registry(&new_runtime, &self.registry);
+        if let Some(inner) = new_runtime.try_runtime_mut() {
+            inner.set_hook_session_context(self.handle.id.clone(), Some(self.handle.path.clone()));
+        }
         new_runtime.set_autonomous_surface(false);
         apply_active_model(&mut new_runtime, &model);
         sync_goal_reminder(
@@ -2581,18 +2576,10 @@ impl PlainSession {
             self.autonomy.goal.next_wakeup(),
             self.autonomy.loops.next_wakeup(),
             crons,
-            self.idle_dreamer.next_wakeup(self.permission_mode != PermissionMode::ReadOnly),
         ]
         .into_iter()
         .flatten()
         .min()
-    }
-
-    /// Called only when the shared driver has no due user automation left.
-    pub(crate) fn dream_when_idle(&self) {
-        if let Some(attempt) = self.idle_dreamer.begin(now_unix_ms(), self.permission_mode != PermissionMode::ReadOnly) {
-            super::dreamer_hook::spawn_on_idle(&self.cwd, &self.handle, &self.model, attempt);
-        }
     }
 
     /// The cron registry the session's tools write — fetched from the live
@@ -3146,6 +3133,9 @@ impl PlainSession {
         self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
+        if let (Some(old), Some(new)) = (self.runtime.try_runtime(), new_runtime.try_runtime_mut()) {
+            new.set_window_notices(old.window_notices());
+        }
         if let Some(old_queue) = self.steering_handle() {
             let migrated: Vec<String> = old_queue
                 .lock()
@@ -3332,30 +3322,6 @@ fn sync_goal_reminder(
             reminder.as_deref(),
         );
     }
-}
-
-/// Surface the most recent completed Dreamer pass through the runtime's
-/// once-until-persisted reminder seam. The first model request records the
-/// notice as stable transcript context; a resume sees the marker and does not
-/// append a second copy for the same session.
-fn sync_dreamer_model_reminder(runtime: &mut BuiltRuntime, line: Option<&str>) {
-    let reminder = dreamer_model_reminder(line);
-    if let Some(inner) = runtime.try_runtime_mut() {
-        inner.install_reminder_until_persisted(
-            DREAMER_LAST_PASS_REMINDER_PREFIX,
-            reminder.as_deref(),
-        );
-    }
-}
-
-fn dreamer_model_reminder(line: Option<&str>) -> Option<String> {
-    line.map(|line| {
-        format!(
-            "{DREAMER_LAST_PASS_REMINDER_PREFIX}\n<system-reminder>\nDreamer learning from a \
-             previous completed session is available as status, not a new task:\n{line}\n\
-             </system-reminder>"
-        )
-    })
 }
 
 fn goal_reminder(goal: Option<(&str, GoalPhase)>, had_reminder: bool) -> Option<String> {
@@ -3740,10 +3706,7 @@ fn build_runtime(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        dreamer_model_reminder, goal_reminder, permission_label, thinking_config_for,
-        DEFAULT_EFFORT,
-    };
+    use super::{goal_reminder, permission_label, thinking_config_for, DEFAULT_EFFORT};
     use crate::effort::Effort;
     use crate::goal::GoalPhase;
     use runtime::PermissionMode;
@@ -3791,26 +3754,6 @@ mod tests {
         assert!(goal_reminder(None, false).is_none());
         let cleared = goal_reminder(None, true).expect("clear override");
         assert!(cleared.contains("No persistent session goal is active"));
-    }
-
-    #[test]
-    fn the_last_dreamer_pass_uses_the_once_until_persisted_model_seam() {
-        let line = "dreamer: kept 2 lessons (now): gate-order, pty-lane-flush";
-        let reminder = dreamer_model_reminder(Some(line)).expect("a pass gets a reminder");
-        assert!(reminder.starts_with("[zo:dreamer-last-pass]"));
-        assert!(reminder.contains(line), "the model sees the exact status line");
-        assert!(reminder.contains("previous completed session"));
-        assert!(dreamer_model_reminder(None).is_none());
-
-        let production = include_str!("plain_session.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("production source precedes tests");
-        assert!(
-            production.contains("install_reminder_until_persisted")
-                && production.contains("DREAMER_LAST_PASS_REMINDER_PREFIX"),
-            "the host must use the runtime's once-per-session persisted-reminder seam"
-        );
     }
 
     /// A reopened conversation asks the advisor its own record names — none
