@@ -52,6 +52,7 @@ import { testArtifactTasks } from "./artifact-tasks.mjs";
 import { testArtifactReopen } from "./artifact-reopen.mjs";
 import { testArtifactDiagrams } from "./artifact-diagrams.mjs";
 import { testMarkdownDiagrams } from "./markdown-diagrams.mjs";
+import { testMarkdownReader } from "./markdown-reader.mjs";
 import { testArtifactStage2 } from "./artifact-stage2.mjs";
 import { testArtifactFlow } from "./artifact-flow.mjs";
 import { testArtifactGeist } from "./artifact-geist.mjs";
@@ -117,6 +118,7 @@ import { testTerminalRaster } from "./terminal-raster.mjs";
 import { testTerminalThroughput } from "./terminal-throughput.mjs";
 import { testTerminalPacing } from "./terminal-pacing.mjs";
 import { testTerminalCadence } from "./terminal-cadence.mjs";
+import { testTerminalLinkShimmer } from "./terminal-link-shimmer.mjs";
 import { testDimInk } from "./terminal-dim-ink.mjs";
 import { installHarnessWaits } from "./harness-waits.mjs";
 import { installBoardWaits, testBoardWaits } from "./board-waits.mjs";
@@ -764,6 +766,7 @@ suite("artifact-diagrams", ({ browser, origin, ok }) => testArtifactDiagrams(bro
 // The seven other Markdown views draw their ```mermaid fences too (t-58437): layouts asked two at a
 // time, once a source, the fences on screen first, and a layout already made drawn as the words are.
 suite("markdown-diagrams", ({ browser, origin, ok }) => testMarkdownDiagrams(browser, origin, ok));
+suite("markdown-reader", ({ browser, origin, ok }) => testMarkdownReader(browser, origin, ok));
 suite("artifact-stage2", ({ browser, origin, ok }) => testArtifactStage2(browser, origin, ok));
 // The tab's first view: the flow of the project in view (t-68458, draft p-4958d4720ba9e103 v3).
 suite("artifact-flow", ({ browser, origin, ok }) => testArtifactFlow(browser, origin, ok));
@@ -803,7 +806,7 @@ suite("board-schedule-week", ({ browser, origin, ok }) => testBoardScheduleWeek(
 suite("autonomy-board", ({ browser, origin, ok }) => testAutonomyBoard(browser, origin, ok));
 suite("connected-workbench", ({ browser, origin, ok }) => testConnectedWorkbench(browser, origin, ok));
 suite("workbench-responsive", ({ browser, origin, ok }) => testWorkbenchResponsive(browser, origin, ok));
-// The title bar's tab strip under sixty tabs at four widths (t-17078).
+// The primary pane's tab strip under sixty tabs at four widths (t-17078).
 suite("tabstrip-overflow", ({ browser, origin, ok }) => testTabstripOverflow(browser, origin, ok));
 suite("csv-find", ({ browser, origin, ok }) => testCsvFind(browser, origin, ok));
 suite("narrow-window", async ({ browser, origin, ok }) => { await testNarrowWindow(browser, origin, ok); });
@@ -23160,6 +23163,12 @@ const preview = await page.evaluate(async () => {
     "",
     "![로고](./logo.png)",
     "",
+    "## 설치",
+    "",
+    "[설계](./설계.md) · [절](#설치) · [깨짐](./%E0%A4%A.md)",
+    "",
+    "![그림](./그림.png)",
+    "",
     "[나쁨](javascript:alert(2))",
     "",
   ].join("\n");
@@ -23219,23 +23228,57 @@ const preview = await page.evaluate(async () => {
   seen.imageInlined =
     images.includes("/w/repo/logo.png") &&
     (page?.querySelector("img.md-image")?.src ?? "").startsWith("data:image/png");
+  seen.koreanImageInlined =
+    images.includes("/w/repo/그림.png") &&
+    ([...(page?.querySelectorAll("img.md-image") ?? [])]
+      .find((one) => one.alt === "그림")?.src ?? "").startsWith("data:image/png");
   const linkTo = (said) =>
     [...page.querySelectorAll(".md-link")].find((one) => one.textContent === said);
-  // 알 수 없는 스킴은 문이 아니다 — 글자는 남고 앵커 원소는 없으며, 눌러도
-  // 아무 문(탭)이 열리지 않는다.
+  // 알 수 없는 스킴은 문이 아니다 — 글자는 남고 링크 원소·앵커 원소는 없으며,
+  // 눌러도 아무 문(탭)이 열리지 않는다.
   {
     const wicked = linkTo("나쁨");
     const stoodTabs = tabs.length;
-    wicked?.click();
+    const wickedPara = [...page.querySelectorAll(".md-para")].find((one) =>
+      one.textContent.includes("[나쁨](javascript:alert(2))"),
+    );
+    wickedPara?.click();
     await new Promise((done) => setTimeout(done, 60));
     seen.badSchemeDisarmed =
-      Boolean(wicked) && page.querySelectorAll("a").length === 0 && tabs.length === stoodTabs;
+      wicked === undefined &&
+      Boolean(wickedPara) &&
+      page.querySelectorAll("a").length === 0 &&
+      tabs.length === stoodTabs;
   }
   // 문서 안의 앵커는 탭을 만들지 않는다.
   const stood = tabs.length;
   linkTo("위로")?.click();
   await new Promise((done) => setTimeout(done, 60));
   seen.anchorScrolls = tabs.length === stood && activeTabId === tab?.id;
+  // 한글 제목 조각도 문서 안의 해당 제목으로 스크롤된다.
+  {
+    const scrolled = [];
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (...args) {
+      scrolled.push(this);
+      return origScrollIntoView.apply(this, args);
+    };
+    const stoodKorean = tabs.length;
+    try {
+      linkTo("절")?.click();
+      await new Promise((done) => setTimeout(done, 60));
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+    const installHead = [...page.querySelectorAll("h2.md-head")].find(
+      (one) => one.textContent === "설치",
+    );
+    seen.koreanAnchorScrolls =
+      installHead?.id === "md-설치" &&
+      scrolled.includes(installHead) &&
+      tabs.length === stoodKorean &&
+      activeTabId === tab?.id;
+  }
   // 문서의 http 일반 클릭은 직행이다 — Link Routing 설정이 목적지를 정하고
   // (기본: 시스템), ⇧⌘클릭은 한 방향 탈출구라 이 역시 시스템이다. 설정이
   // 이 창을 가리키면 같은 일반 클릭이 브라우저 판으로 간다.
@@ -23267,6 +23310,14 @@ const preview = await page.evaluate(async () => {
   seen.neighborOpensInEditor =
     asked.includes("/w/repo/notes/next.md") &&
     tabs.some((one) => one.id === "file:/w/repo/notes/next.md");
+  // 한글 경로의 이웃 문서도 문서의 자리에서 재어 편집기로 열린다.
+  setActiveTab(tab.id);
+  await new Promise((done) => setTimeout(done, 60));
+  linkTo("설계")?.click();
+  await new Promise((done) => setTimeout(done, 200));
+  seen.koreanNeighborOpens =
+    asked.includes("/w/repo/설계.md") &&
+    tabs.some((one) => one.id === "file:/w/repo/설계.md");
   // 그리고 원본으로 돌아가는 문이 판 위에 있다.
   host.querySelector(".mdview-raw").click();
   await new Promise((done) => setTimeout(done, 200));
@@ -23275,6 +23326,7 @@ const preview = await page.evaluate(async () => {
     "mdview:/w/repo/README.md",
     "file:/w/repo/README.md",
     "file:/w/repo/notes/next.md",
+    "file:/w/repo/설계.md",
     "browser:browser-md1",
   ]) {
     closeTab(id);
@@ -23296,8 +23348,9 @@ ok(
   preview.menuOffersPreview && preview.previewTabStands && preview.headingAnchored &&
     preview.scriptStaysText && preview.fenceLabeled && preview.copyCopies &&
     preview.tasksTicked && preview.tableAligned && preview.imageInlined &&
-    preview.badSchemeDisarmed && preview.anchorScrolls && preview.httpLinkRidesTheBrowser &&
-    preview.neighborOpensInEditor && preview.rawReturns,
+    preview.koreanImageInlined && preview.badSchemeDisarmed && preview.anchorScrolls &&
+    preview.koreanAnchorScrolls && preview.httpLinkRidesTheBrowser &&
+    preview.neighborOpensInEditor && preview.koreanNeighborOpens && preview.rawReturns,
   JSON.stringify(preview),
 );
 
@@ -25151,6 +25204,153 @@ ok(
     planPanel.reset === planPanel.expectReset,
   JSON.stringify(planPanel),
 );
+
+const { page: usageRedesignPage } = await openWindowTestPage(browser, origin, { faults });
+try {
+  const error = "Grok could not refresh plan usage. Run the CLI once so it can refresh its session, then check the plan limits again.";
+  const refresh = await usageRedesignPage.evaluate(async (error) => {
+    const now = Date.now();
+    const bucket = (name, used_percent) => ({
+      name, used_percent, window_minutes: 300, resets_at: now + 210 * 60_000,
+    });
+    let fetching = true;
+    window.__ANSWER__.antigravity_usage = () => ({
+      usage: { provider: "antigravity", status: "ok", updated_at: now,
+        buckets: [bucket("Gemini 2.5 Pro", 82), bucket("Claude & GPT-OSS", 12)] },
+      fetching,
+    });
+    window.__ANSWER__.grok_usage = () => ({
+      usage: { provider: "grok", status: "error", failure_kind: "delegated-refresh-required",
+        error, updated_at: now },
+      fetching: false,
+    });
+    noteCliLoginRows([{ agent: "grok", program: "grok" }]);
+    const anti = usageProvider("antigravity");
+    await Promise.all([refreshProviderUsage(anti, false), refreshProviderUsage(usageProvider("grok"), false)]);
+    setUsageOpen(true);
+    const button = el("usage-refresh");
+    const busy = button.disabled && button.classList.contains("is-refreshing");
+    fetching = false;
+    await refreshProviderUsage(anti, false);
+    await document.fonts.ready;
+    const label = t("usage.refresh", "다시 확인");
+    return { busy, ready: !button.disabled && !button.classList.contains("is-refreshing"),
+      named: button.getAttribute("aria-label") === label && button.dataset.tip === label };
+  }, error);
+  ok("the popover refresh has a name and follows the pending usage read",
+    refresh.busy && refresh.ready && refresh.named, JSON.stringify(refresh));
+
+  const readRoster = async () => {
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const panel = el("usage-pop");
+    await Promise.allSettled(panel.getAnimations().map((animation) => animation.finished));
+    const pop = panel.getBoundingClientRect();
+    const body = el("usage-body");
+    const grok = body.querySelector('[data-provider="grok"]');
+    const sub = grok.querySelector(".usage-roster-says--sub");
+    const action = grok.querySelector(".usage-roster-signin");
+    const actionBox = action?.getBoundingClientRect();
+    const text = document.createRange();
+    if (sub) text.selectNodeContents(sub);
+    const lines = [...text.getClientRects()];
+    const metrics = [...body.querySelectorAll('[data-provider="antigravity"] .usage-roster-metric')]
+      .map((metric) => {
+        const label = metric.querySelector(".usage-roster-metric-label");
+        const bar = metric.querySelector(".usage-roster-metric-bar");
+        const tick = bar.querySelector('.usage-pace-tick[aria-hidden="true"]');
+        return { name: label.textContent, labelWidth: label.getBoundingClientRect().width,
+          labelFits: label.scrollWidth <= label.clientWidth, barWidth: bar.getBoundingClientRect().width,
+          tick: tick?.style.left, pace: tick?.dataset.pace, tip: metric.dataset.tip };
+      });
+    return { says: sub?.textContent, action: action?.textContent,
+      expectedAction: t("usage.runOnce", "{{program}} 한 번 실행", { program: "grok" }),
+      subLine: sub?.parentElement === grok && sub?.previousElementSibling === action,
+      wrap: lines.length > 1 && !!actionBox && lines.every((line) =>
+        line.top >= actionBox.bottom && line.left >= pop.left && line.right <= pop.right),
+      fits: pop.left >= 0 && pop.right <= innerWidth && pop.top >= 0 && body.scrollWidth <= body.clientWidth,
+      metrics };
+  };
+  const darkRoster = await usageRedesignPage.evaluate(readRoster);
+  await usageRedesignPage.setViewportSize({ width: 320, height: 320 });
+  await usageRedesignPage.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+  const lightRoster = await usageRedesignPage.evaluate(readRoster);
+  ok("the Grok error wraps below its action without leaving the popover in dark or narrow light windows",
+    [darkRoster, lightRoster].every((roster) => roster.says === error && roster.action === roster.expectedAction &&
+      roster.subLine && roster.wrap && roster.fits), JSON.stringify({ darkRoster, lightRoster }));
+  ok("the popover gives long bucket names room beside wide meters and marks elapsed time",
+    darkRoster.metrics.map((one) => one.name).join(",") === "Gemini 2.5 Pro,Claude & GPT-OSS" &&
+      darkRoster.metrics.map((one) => one.pace).join(",") === "fast,calm" &&
+      darkRoster.metrics.every((one) => one.labelWidth > 100 && one.labelFits && one.barWidth >= 80 &&
+        one.tick === "30%" && one.tip?.startsWith(`${one.name} · `)) &&
+      lightRoster.metrics.every((one) => one.labelFits && one.barWidth >= 80),
+    JSON.stringify({ dark: darkRoster.metrics, narrowLight: lightRoster.metrics }));
+
+  await usageRedesignPage.setViewportSize({ width: 1280, height: 860 });
+  await usageRedesignPage.locator("#usage-details").click();
+  await usageRedesignPage.locator('#settings-usage-strip [data-provider="antigravity"]').click();
+  const details = await usageRedesignPage.evaluate(() => {
+    const strip = el("settings-usage-strip");
+    const plan = el("settings-usage-body");
+    const pills = [...strip.querySelectorAll("button.usage-provider-pill")];
+    const pill = strip.querySelector('[data-provider="antigravity"]');
+    const read = () => ({
+      bucket: plan.querySelector(".usage-row-head .usage-row-label")?.textContent,
+      pace: plan.querySelector(".usage-pace-pill")?.dataset.pace,
+      tip: plan.querySelector(".usage-pace-pill")?.dataset.tip,
+      tick: plan.querySelector(".usage-pace-tick")?.style.left,
+      fill: plan.querySelector(".usage-row-fill")?.style.width,
+      spent: plan.querySelector(".usage-row-foot span")?.textContent,
+      expectedSpent: spokenUsagePercentage(82),
+    });
+    const used = read();
+    const meta = pill.querySelector(".usage-provider-pill-meta");
+    const counts = { input_tokens: 900, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0 };
+    const model = { label: "test-model", ...counts, sessions: 1, turns: 1, estimated_cost_usd: 0 };
+    usageStatsProvider = "claude";
+    usageStatsReports.claude = {
+      summary: { ...model, has_any_data: true, top_model: model.label }, daily: [],
+      model_breakdown: [model, { ...model, label: "small-model", input_tokens: 1, output_tokens: 0 }],
+      project_breakdown: [], recent_sessions: [],
+    };
+    paintUsageStats();
+    const breakdown = [...document.querySelectorAll(".usage-breakdown-row")].map((row) => ({
+      tokens: row.querySelector(".usage-breakdown-tokens").textContent,
+      width: row.querySelector(".usage-breakdown-bar > .usage-breakdown-fill")?.style.width,
+    }));
+    const before = { percent: meta.textContent, tone: meta.dataset.tone };
+    usagePercentageDisplay = "remaining";
+    paintStatsUsage();
+    return { ids: pills.map((one) => one.dataset.provider), selected: el("settings-usage-provider").value,
+      active: pills.filter((one) => one.getAttribute("aria-pressed") === "true").map((one) => one.dataset.provider),
+      focused: document.activeElement === pill, before, used, remaining: read(), breakdown,
+      expectedTokens: [formatTokens(1000), formatTokens(1)] };
+  });
+  ok("the plan pills select the provider and detail meters mirror the tick in remaining mode",
+    details.ids.join(",") === "claude,codex,antigravity,kimi,grok,opencode-go" &&
+      details.selected === "antigravity" && details.active.join(",") === "antigravity" && details.focused &&
+      details.before.percent === "82%" && details.before.tone === "hot" &&
+      details.used.bucket === "Gemini 2.5 Pro" && details.used.pace === "fast" &&
+      details.used.tip?.includes("30%") && details.used.tip.includes("82%") &&
+      details.used.tick === "30%" && details.used.fill === "82%" && details.used.spent === details.used.expectedSpent &&
+      details.remaining.tick === "70%" && details.remaining.fill === "18%" &&
+      details.remaining.spent === details.remaining.expectedSpent, JSON.stringify(details));
+  ok("the analytics breakdown keeps its token labels and gives the smallest usage a visible bar",
+    details.breakdown.length === 2 && details.breakdown[0].width === "100%" && details.breakdown[1].width === "2%" &&
+      details.breakdown.every((row, index) => row.tokens === details.expectedTokens[index]), JSON.stringify(details.breakdown));
+
+  await usageRedesignPage.evaluate(() => {
+    usageStatsProvider = "overview";
+    paintUsageStats();
+  });
+  await usageRedesignPage.locator('.usage-provider-row[role="button"][aria-labelledby="usage-overview-name-claude"]').press("Enter");
+  const opened = await usageRedesignPage.evaluate(() => ({
+    provider: usageStatsProvider, focus: document.activeElement.id,
+  }));
+  ok("the analytics overview opens an enabled provider from the keyboard",
+    opened.provider === "claude" && opened.focus === "usage-stats-provider", JSON.stringify(opened));
+} finally {
+  await usageRedesignPage.close();
+}
 
 const settingsUsage = await page.evaluate(async () => {
   setSettingsOpen(true);
@@ -29646,9 +29846,7 @@ const stageTree = await page.evaluate(async () => {
   const splitEl = document.querySelector("#stage > .stage-split");
   seen.split = splitEl?.className ?? "";
   seen.groupsAfterSplit = [...document.querySelectorAll("#stage .pane")].length;
-  // The first group's strip may be the titlebar's (group 0, Orca 1-b-3);
-  // the group the split grew carries its own, inside its pane.
-  seen.homeHoldsA = groupOf(stageGroups()[0]).strip.querySelector('.tab[data-tab="doc-a"]') !== null;
+  seen.homeHoldsA = home().querySelector(':scope > .tabstrip .tab[data-tab="doc-a"]') !== null;
   seen.grownHoldsB =
     [...splitEl.querySelectorAll('.pane .tab[data-tab="doc-b"]')].length === 1;
   // 2. Drag A to the BOTTOM edge of B's group: the tree deepens — a vertical
@@ -42898,6 +43096,7 @@ const booted = await popoutPage.evaluate(() => {
     tabs: document.querySelectorAll("#tabstrip .tab").length,
     // The chrome is folded, including the button that would open this window.
     titlebar: hidden(".titlebar"),
+    tabstrip: hidden("#tabstrip"),
     threads: hidden(".threads"),
     files: hidden(".files"),
     statusbar: hidden(".statusbar"),
@@ -42916,6 +43115,7 @@ ok(
     booted.badge === 0 &&
     booted.tabs === 0 &&
     booted.titlebar &&
+    booted.tabstrip &&
     booted.threads &&
     booted.files &&
     booted.statusbar &&
@@ -43104,8 +43304,7 @@ const titleDrag = await page.evaluate(async () => {
   // Two presses inside the interval — a real double-click — maximizes.
   press(1);
   const third = calls();
-  // A control inside that same drag surface keeps the gesture. The tab-strip
-  // plus is the live regression: if its mousedown reaches start_dragging, the
+  // The plus in the pane keeps the gesture. If its mousedown reaches start_dragging, the
   // OS consumes mouseup and neither its click nor the terminal row can run.
   const add = document.querySelector(".tab-new");
   const beforeControl = calls().length;
@@ -60359,6 +60558,16 @@ suite("term-osc8-links", async ({ browser, origin, ok }) => {
       ]),
       JSON.stringify(wrapped));
     ok("the OSC 8 link checks raised no errors", faults.length === 0, faults.join(" | "));
+  } finally {
+    await page.close();
+  }
+});
+
+suite("terminal-link-shimmer", async ({ browser, origin, ok }) => {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await testTerminalLinkShimmer(page, ok);
+    ok("the terminal shimmer check raised no errors", faults.length === 0, faults.join(" | "));
   } finally {
     await page.close();
   }

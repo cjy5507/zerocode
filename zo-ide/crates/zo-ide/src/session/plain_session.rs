@@ -1280,6 +1280,13 @@ impl PlainSession {
         Arc::clone(&self.registry)
     }
 
+    /// How many of this session's `run_in_background` shells run now — a
+    /// handle the idle footer and the turn's end read (t-158340).
+    #[must_use]
+    pub(crate) fn background_shells(&self) -> runtime::task_registry::LiveBackgroundProcessCount {
+        self.tasks.live_background_process_count(Some(&self.handle.id))
+    }
+
     #[must_use]
     pub fn effort(&self) -> Option<Effort> {
         self.effort
@@ -1752,6 +1759,8 @@ impl PlainSession {
             runtime::Attendance::Attended
         };
         inner.set_attendance(attendance);
+        // Pipe output is the caller's answer, even though this host streams.
+        inner.set_streaming_promise_check_enabled(!self.headless);
         // And for the parts of the process with no runtime to ask — the
         // caps a spawned helper is given on its own thread.
         runtime::declare_attendance(attendance);

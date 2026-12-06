@@ -22,6 +22,7 @@
     <script defer src="./shell-term.js"></script>
     <script defer src="./shell-secret.js"></script>
     <script defer src="./shell-status.js"></script>
+    <script defer src="./vendor/markdown.js"></script>
     <script defer src="./shell-doc.js"></script>
     <script defer src="./shell-artifact-tasks.js"></script>
     <script defer src="./shell-artifact-flow.js"></script>
@@ -31,6 +32,9 @@
     <script defer src="./shell-knowledge-universe.js"></script>
     <script defer src="./shell-scm.js"></script>
     <script defer src="./shell-browser.js"></script>
+    <script defer src="./shell-emulator.js"></script>
+    <script defer src="./shell-browser-markup.js"></script>
+    <script defer src="./shell-menus.js"></script>
     <script defer src="./shell-workspace.js"></script>
     <script defer src="./shell-input.js"></script>
     <script defer src="./shell-explorer-search.js"></script>
@@ -947,7 +951,7 @@
 
     <!-- The frameless window's drag strip. It has to clear the traffic lights,
          which is what --traffic-light-inset is for. -->
-    <header class="titlebar" data-drag-surface>
+    <header class="titlebar" id="titlebar" data-drag-surface>
       <span class="wordmark" id="titlebar-app-name" data-drag-surface>ZO</span>
       <!-- 2차 B: who needs the person now, as one number by the wordmark. It is
            the attention column the dock badge reads (`applyBoardBadge`), and a
@@ -994,12 +998,7 @@
         </button>
       </div>
 
-      <!-- The tabs, in the row with the window controls — where Orca draws
-           `Terminal 1 ×` and `＋` (docs/reverse/orca-ui-inventory.md 1-b-3).
-           A band of its own under this row was the most visible thing left
-           on that list. Tauri drags from the element carrying the attribute,
-           so a tab inside this header is still a tab and not a handle. -->
-      <div class="tabstrip" id="tabstrip" data-drag-surface><div class="tab-list" role="tablist" data-i18n-aria="tab.label" aria-label="탭"></div></div>
+      <div class="titlebar-drag" id="titlebar-drag" data-drag-surface></div>
 
       <div class="titlebar-right" data-drag-surface>
         <!-- The active pane's view: its screen, or its conversation drawn from
@@ -1496,6 +1495,7 @@
              axis and the strip holds one terminal tab showing whichever lane
              is staged. -->
         <div class="pane" id="pane-0" data-pane="0">
+          <div class="tabstrip" id="tabstrip"><div class="tab-list" role="tablist" data-i18n-aria="tab.label" aria-label="탭"></div></div>
 
         <section class="terminal terminal--stage" id="lane-terminal" hidden data-i18n-aria="terminal.lane" aria-label="레인 터미널">
           <pre class="term" id="lane-term"></pre>
@@ -6969,6 +6969,8 @@
               <span data-i18n="usage.refresh">다시 확인</span>
             </button>
           </div>
+          <div class="usage-provider-strip" id="settings-usage-strip" role="group"
+               data-i18n-aria="settings.stats.provider" aria-label="제공자"></div>
           <div class="usage-body settings-usage-body" id="settings-usage-body" role="status" aria-live="polite"></div>
           <p class="usage-foot" id="settings-usage-foot" hidden></p>
         </div>
@@ -8873,7 +8875,8 @@
              있어야 그 하나가 「전부」라는 뜻이 된다. -->
         <span class="usage-scope" id="usage-scope"></span>
         <button class="usage-refresh" id="usage-refresh" type="button"
-                data-i18n-title="usage.refresh" data-tip="다시 확인">
+                data-i18n-title="usage.refresh" data-tip="다시 확인"
+                data-i18n-aria="usage.refresh" aria-label="다시 확인">
           <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
         </button>
       </header>

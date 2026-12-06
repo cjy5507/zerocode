@@ -6067,26 +6067,25 @@ mod tests {
         );
     }
 
-    /// The tabs sit in the title-bar row, the way Orca draws them.
-    ///
-    /// Measured side by side (1-b-3): Orca puts `Terminal 1 ×` and `＋` in the
-    /// same row as the traffic lights. Ours had them in a band of their own
-    /// under the titlebar, which is the most visible thing left on that list.
+    /// The primary pane owns its strip, just like each split pane.
     #[test]
-    fn the_tabs_share_the_row_with_the_window_controls() {
+    fn the_primary_pane_owns_its_tab_strip_below_the_titlebar() {
         let markup = include_str!("../../../../ui/index.html");
         let bar = markup_between(markup, "<header class=\"titlebar\"", "</header>");
 
         assert!(
-            bar.contains("id=\"tabstrip\""),
-            "the tab strip is not in the title-bar row:\n{bar}"
+            bar.contains("id=\"titlebar-drag\"") && !bar.contains("id=\"tabstrip\""),
+            "the titlebar must reserve its center for dragging, not tabs:\n{bar}"
         );
-        // And it is not left behind in the leaf as well — two strips drawing
-        // the same tabs is worse than the band it replaced.
         let stage = markup_between(markup, "<main class=\"stage\"", "</main>");
+        let (_, pane) = stage
+            .split_once(r#"<div class="pane" id="pane-0" data-pane="0">"#)
+            .expect("the stage must contain the primary pane");
         assert!(
-            !stage.contains("id=\"tabstrip\""),
-            "the leaf still carries the window's strip too:\n{stage}"
+            pane.trim_start().starts_with(
+                r#"<div class="tabstrip" id="tabstrip"><div class="tab-list" role="tablist""#
+            ),
+            "the tab strip must be the primary pane's first child, without a drag marker"
         );
     }
 
@@ -7396,6 +7395,23 @@ mod tests {
                     .to_string()
             })
             .collect();
+        // One vendored file is loaded with the window rather than on demand:
+        // the markdown reader (2026-12-06), which the first answer a
+        // conversation paints already reads — a file a fifteenth of the
+        // editor's. It stands before the script that draws with it and is not
+        // one of the window's own parts.
+        const MARKDOWN_READER: &str = "./vendor/markdown.js";
+        let reader = sources.iter().position(|name| name == MARKDOWN_READER);
+        let painter = sources.iter().position(|name| name == "./shell-doc.js");
+        assert!(
+            matches!((reader, painter), (Some(reader), Some(painter)) if reader < painter),
+            "ui/index.html does not load the markdown reader before the \
+             script that draws with it: {sources:?}"
+        );
+        let sources: Vec<String> = sources
+            .into_iter()
+            .filter(|name| name != MARKDOWN_READER)
+            .collect();
         let expected: Vec<String> = crate::ui_source::WINDOW_PARTS
             .iter()
             .map(|(name, _)| format!("./{name}"))
@@ -7404,6 +7420,32 @@ mod tests {
             sources, expected,
             "ui/index.html loads something other than this window's own files, \
              or loads them in the wrong order"
+        );
+        // The reader travels with its licences and the recipe that rebuilds
+        // it, as the editor does, and never reaches for the HTML parser's
+        // side doors.
+        let reader_file = include_str!("../../../../ui/vendor/markdown.js");
+        for smell in ["eval(", "new Function(", "importScripts(", "new Worker("] {
+            assert!(
+                !reader_file.contains(smell),
+                "ui/vendor/markdown.js contains `{smell}`, which the content \
+                 security policy refuses"
+            );
+        }
+        let reader_licence = include_str!("../../../../ui/vendor/markdown-LICENSE");
+        assert!(
+            reader_licence.contains("markdown-it@")
+                && reader_licence.contains("markdown-it-cjk-friendly@")
+                && reader_licence.contains("Permission is hereby granted"),
+            "ui/vendor/markdown-LICENSE does not carry the notices and the \
+             list of what the reader holds"
+        );
+        let reader_recipe = include_str!("../../../../ui/vendor/build-markdown.mjs");
+        assert!(
+            reader_recipe.contains("node ui/vendor/build-markdown.mjs")
+                && reader_recipe.contains("disable(\"lheading\")"),
+            "ui/vendor/build-markdown.mjs no longer says how to rebuild the \
+             reader, or no longer turns the underlined heading off"
         );
 
         // The highlight ramp is OURS. Orca calls `defineTheme` zero times and
@@ -9067,8 +9109,11 @@ mod tests {
             "a bare click on a terminal URL lost its action popover"
         );
         assert!(
-            block_after(window, "function mdLink(label, href, line = undefined) {")
-                .contains("routeHttpLink(href, event)"),
+            block_after(
+                window,
+                "function mdLink(label, href, line = undefined, encoded = false) {"
+            )
+            .contains("routeHttpLink(href, event)"),
             "Markdown URLs bypass Browser Link Routing"
         );
         let editor = block_after(window, "function editorExtensions(tab) {");
@@ -9812,10 +9857,6 @@ mod tests {
             "fn browser_find(",
             "fn browser_find_clear(",
             "fn browser_zoom(",
-            "fn browser_console(",
-            "fn browser_network(",
-            "fn browser_scroll(",
-            "fn browser_diagnose(",
             "fn close_browser_pane(",
         ] {
             assert!(
@@ -11110,15 +11151,7 @@ mod tests {
         let module = include_str!("../../src/cmd/mod.rs");
         for (command, executor) in [
             ("browser_eval", "automate_eval"),
-            ("browser_read", "automate_read"),
-            ("browser_click", "automate_click"),
-            ("browser_type", "automate_type"),
-            ("browser_wait", "automate_wait"),
-            ("browser_console", "automate_console"),
-            ("browser_network", "automate_network"),
-            ("browser_scroll", "automate_scroll"),
             ("browser_find", "automate_find"),
-            ("browser_diagnose", "automate_diagnose"),
         ] {
             assert!(
                 shell.contains(&format!("\n            {command},")),
@@ -11134,6 +11167,19 @@ mod tests {
                     && tauri.contains(&format!("{executor}(&app, &state")),
                 "{command} bypasses main-webview auth or its shared executor:\n{tauri}"
             );
+        }
+        for executor in [
+            "automate_eval",
+            "automate_read",
+            "automate_click",
+            "automate_type",
+            "automate_wait",
+            "automate_console",
+            "automate_network",
+            "automate_scroll",
+            "automate_find",
+            "automate_diagnose",
+        ] {
             let execution = block_after(browser, &format!("async fn {executor}("));
             assert!(
                 execution.contains("browser_pane_of(app, state, label)?")
@@ -14728,8 +14774,8 @@ mod tests {
     fn the_markdown_preview_never_parses_what_it_is_shown() {
         let window = window_source();
         for name in [
-            "function paintInline(into, text) {",
-            "function paintMarkdown(body, text) {",
+            "function paintInlineTokens(into, tokens) {",
+            "function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {",
             "function paintTable(body, text, tabbed) {",
         ] {
             let body = block_after(window, name);
@@ -14742,7 +14788,10 @@ mod tests {
         // A link that leaves the project is drawn as text. An `<a href>` in a
         // webview navigates the window away from the application, which is
         // not a thing a viewer should be able to do to you.
-        let link = block_after(window, "function mdLink(label, href, line = undefined) {");
+        let link = block_after(
+            window,
+            "function mdLink(label, href, line = undefined, encoded = false) {",
+        );
         assert!(
             !link.contains("\"a\""),
             "a markdown link is an anchor, which would navigate the app \
@@ -15886,7 +15935,7 @@ mod tests {
     /// Tauri starts a drag (and toggles maximize on a double click) only when
     /// the mousedown's TARGET carries `data-tauri-drag-region`; the attribute
     /// does not inherit. The header had it, but its children — wordmark,
-    /// project name, nav, tab strip, right cluster — covered the surface, so
+    /// project name, nav, right cluster — covered the surface, so
     /// the visible titlebar was a handle almost nowhere ("해드 잡고 클릭2번하면
     /// 커지고 작아지고 그리고 위에 집고 움직이고"). The attribute now rides
     /// every passive element; buttons and tabs stay without it, which is what
@@ -15894,29 +15943,25 @@ mod tests {
     #[test]
     fn the_titlebar_is_a_handle_everywhere_it_is_not_a_control() {
         let markup = include_str!("../../../../ui/index.html");
+        let bar = markup_between(markup, "<header class=\"titlebar\"", "</header>");
         // Our OWN marker, not `data-tauri-drag-region`: that name is also read
         // by the webview's built-in handler, and two owners of one gesture —
         // each with its own double-click logic — is how the drag worked on
         // some presses and not others. One name, one listener.
         for handle in [
-            r#"<header class="titlebar" data-drag-surface>"#,
+            r#"<header class="titlebar" id="titlebar" data-drag-surface>"#,
             r#"<span class="wordmark" id="titlebar-app-name" data-drag-surface>"#,
             r#"<span class="project" id="project" data-drag-surface>"#,
             r#"<span class="branch" id="branch" data-drag-surface hidden>"#,
             r#"<div class="titlebar-nav" data-drag-surface>"#,
+            r#"<div class="titlebar-drag" id="titlebar-drag" data-drag-surface></div>"#,
             r#"<div class="titlebar-right" data-drag-surface>"#,
         ] {
             assert!(
-                markup.contains(handle),
+                bar.contains(handle),
                 "a passive stretch of the titlebar stopped being a handle: {handle}"
             );
         }
-        assert!(
-            markup.contains(
-                r#"<div class="tabstrip" id="tabstrip" data-drag-surface><div class="tab-list" role="tablist""#
-            ),
-            "the empty run of the tab strip stopped being a handle"
-        );
         assert!(
             !markup.contains("data-tauri-drag-region"),
             "the built-in drag marker is back, so the gesture has two owners again"
@@ -15940,10 +15985,11 @@ mod tests {
         );
         let miss = block_after(window, "function pressBesideControl(grip, x, y) {");
         assert!(
-            miss.contains("grip.id !== \"tabstrip\"")
+            miss.contains(r##"grip.closest("#titlebar")"##)
+                && miss.contains("titlebar.querySelectorAll(")
                 && miss.contains("GRIP_MISS_SLOP")
                 && miss.contains("getBoundingClientRect()"),
-            "the tab strip no longer keeps near-control misses out of the OS drag road:\n{miss}"
+            "the titlebar no longer keeps near-control presses from starting a window drag:\n{miss}"
         );
         let adding = block_after(window, "function addTabButton(pane, group) {");
         assert!(
@@ -23486,12 +23532,19 @@ mod tests {
         );
 
         let i18n = crate::support::I18N_CATALOGS;
-        for key in INBOX_KEYS {
-            assert_eq!(
-                i18n.matches(&format!("\"{key}\"")).count(),
-                4,
-                "{key} must be in en/ja/zh/es"
-            );
+        for (locale, catalog) in [
+            ("en", include_str!("../../../../ui/shell-i18n-en.js")),
+            ("ja", include_str!("../../../../ui/shell-i18n-ja.js")),
+            ("zh", include_str!("../../../../ui/shell-i18n-zh.js")),
+            ("es", include_str!("../../../../ui/shell-i18n-es.js")),
+        ] {
+            for key in INBOX_KEYS {
+                assert_eq!(
+                    catalog.matches(&format!("\"{key}\"")).count(),
+                    1,
+                    "{key} must be in {locale} exactly once"
+                );
+            }
         }
         assert_eq!(
             i18n.matches("\"waiting.").count(),
@@ -23513,7 +23566,7 @@ mod tests {
     }
 
     /// The words the inbox page asks the catalog for.
-    const INBOX_KEYS: [&str; 46] = [
+    const INBOX_KEYS: [&str; 55] = [
         "inbox.title",
         "inbox.tabs.label",
         "inbox.tab.all",
@@ -23522,6 +23575,8 @@ mod tests {
         "inbox.tab.blocked",
         "inbox.tab.notice",
         "inbox.unreadOnly",
+        "inbox.autoRead",
+        "inbox.readAll",
         "inbox.list.label",
         "inbox.fact.project",
         "inbox.fact.task",
@@ -23529,7 +23584,6 @@ mod tests {
         "inbox.reply.label",
         "inbox.reply.placeholder",
         "inbox.pick",
-        "inbox.sum",
         "inbox.landing",
         "inbox.pane.blocked",
         "inbox.pane.question",
@@ -23538,12 +23592,20 @@ mod tests {
         "inbox.read",
         "inbox.empty",
         "inbox.emptyUnread",
+        "inbox.emptyFiltered",
+        "inbox.readError",
+        "inbox.retry",
         "inbox.confirm",
         "inbox.openPane",
         "inbox.openBoard",
         "inbox.note.question",
         "inbox.note.handoff",
+        "inbox.note.handoffWithdrawn",
         "inbox.note.blocked",
+        "inbox.ackAll",
+        "inbox.notices.older",
+        "inbox.position",
+        "inbox.next",
         "inbox.close.label",
         "inbox.close.placeholder",
         "inbox.close.send",
@@ -23639,8 +23701,8 @@ mod tests {
     /// Rust's single reading (`board_inbox` → `orchestration::inbox::project_inbox`,
     /// counted by `inbox_of`),
     /// and the page draws the numbers it is given. It does not ask the desk or
-    /// the panes a second time, and it does not count its own rows into a tab,
-    /// the sidebar or the summary line. Answers, passes and acks leave by the
+    /// the panes a second time, and it does not count its own rows into a tab
+    /// or the sidebar. Answers, passes and acks leave by the
     /// ledger's own doors, and a stopped pane is only ever opened — the page
     /// holds no door to allow or deny.
     #[test]
@@ -23682,10 +23744,8 @@ mod tests {
         );
         let view = block_after(&code, "function paintInboxView(");
         assert!(
-            view.contains("counts[tab]")
-                && view.contains("counts.waiting")
-                && view.contains("counts.notice"),
-            "the tabs and the summary are no longer drawn from `counts`:\n{view}"
+            view.contains("counts[tab]"),
+            "the tabs are no longer drawn from `counts`:\n{view}"
         );
         assert!(
             !view.contains("items.length") && !view.contains(".items.filter("),

@@ -25,8 +25,9 @@
 //! ```
 
 use super::ansi::{Line, Span, Style};
-use super::mention::{KEY_ESC, KEY_LEFT};
+use super::keymap::{KEY_AGENTS, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_QUEUE, KEY_QUIT_REMINDER, KEY_SHORTCUTS, KEY_TRANSCRIPT, KEY_VIEW, KEY_WARNINGS};
 use super::palette;
+use super::strings;
 
 /// Codex `ui_consts.rs::FOOTER_INDENT_COLS`.
 pub const INDENT: &str = "  ";
@@ -39,15 +40,6 @@ const BADGE_GAP: usize = 2;
 /// the row, and never less than this.
 const BADGE_MIN_BUDGET: usize = 14;
 
-/// The `?` card's key and how the row writes it.
-pub const SHORTCUTS_CHAR: char = '?';
-pub const KEY_SHORTCUTS: &str = "?";
-pub const KEY_QUEUE: &str = "tab";
-pub const KEY_ENTER: &str = "enter";
-/// Codex's `app.open_warnings` default, F2, and how the row writes it.
-pub const WARNINGS_FUNCTION_KEY: u8 = 2;
-pub const KEY_WARNINGS: &str = "f2";
-pub const KEY_QUIT: &str = "ctrl + c";
 const FOR_AGENTS: &str = " for agents";
 const FOR_SHORTCUTS: &str = " for shortcuts";
 const TO_QUEUE_NEXT_TURN: &str = " to queue next turn";
@@ -71,6 +63,8 @@ pub enum HintMode {
     Empty,
     /// `ComposerHasDraft` with no turn running: nothing on the left.
     Draft,
+    /// An empty prompt while a turn runs.
+    Running { live_details: bool },
     /// `ComposerHasDraft` while a turn runs: what Enter does to this draft,
     /// and that Tab queues it as the next turn.
     Queue(EnterKey),
@@ -94,11 +88,9 @@ pub enum EnterKey {
 }
 
 impl HintMode {
-    /// Codex `show_warning_notice`: the badge stands beside the passive hints
-    /// only — an empty prompt, or a draft with no turn running. A queue hint,
-    /// the open card and the quit reminder keep the row to themselves.
+    /// A queue hint, the open card and the quit reminder keep the row to themselves.
     const fn shows_badge(self) -> bool {
-        matches!(self, Self::Empty | Self::Draft)
+        matches!(self, Self::Empty | Self::Draft | Self::Running { .. })
     }
 }
 
@@ -108,8 +100,11 @@ pub struct FooterHints {
     pub mode: HintMode,
     /// Distinct warnings this conversation has shown; `0` draws no badge.
     pub warnings: usize,
-    /// Active background sub-agents while idle; `0` draws no chip.
+    /// Active background sub-agents; `0` draws no chip.
     pub running_agents: usize,
+    /// `run_in_background` shells still running while idle; `0` draws no
+    /// chip (t-158340).
+    pub running_shells: usize,
 }
 
 /// The second footer row at `width` columns.
@@ -121,7 +116,7 @@ pub struct FooterHints {
 #[must_use]
 pub fn hint_row(hints: FooterHints, width: usize) -> Line {
     let badge = if hints.mode.shows_badge() {
-        right_badges(hints.warnings, hints.running_agents, width)
+        right_badges(hints.warnings, hints.running_agents, hints.running_shells, width)
     } else {
         None
     };
@@ -165,6 +160,26 @@ fn left_line(mode: HintMode, short: bool) -> Line {
             words(FOR_SHORTCUTS),
         ],
         HintMode::Draft => Vec::new(),
+        HintMode::Running { live_details } => {
+            let mut spans = vec![
+                key(KEY_ESC),
+                words(strings::RUNNING_STOP),
+                words(SEPARATOR),
+                key(KEY_VIEW),
+                words(if live_details { strings::RUNNING_FOLD } else { strings::RUNNING_DETAILS }),
+            ];
+            if !short {
+                spans.extend([
+                    words(SEPARATOR),
+                    key(KEY_TRANSCRIPT),
+                    words(strings::RUNNING_TRANSCRIPT),
+                    words(SEPARATOR),
+                    key(KEY_SHORTCUTS),
+                    words(strings::RUNNING_SHORTCUTS),
+                ]);
+            }
+            spans
+        }
         HintMode::Queue(enter) => {
             let mut spans = match enter {
                 EnterKey::AddToTurn => {
@@ -187,7 +202,7 @@ fn left_line(mode: HintMode, short: bool) -> Line {
             key(KEY_ESC),
             words(CLOSE),
         ],
-        HintMode::QuitReminder => vec![key(KEY_QUIT), words(AGAIN_TO_QUIT)],
+        HintMode::QuitReminder => vec![key(KEY_QUIT_REMINDER), words(AGAIN_TO_QUIT)],
     };
     Line::new(spans)
 }
@@ -236,14 +251,14 @@ pub fn agent_badge(running: usize, width: usize) -> Option<Line> {
         Span::new("◇ ", cyan),
         Span::new(format!("{running} running"), cyan),
         Span::dim(SEPARATOR),
-        Span::bold("alt+a"),
+        Span::bold(KEY_AGENTS),
         Span::dim(" agents"),
     ]);
     let compact = Line::new(vec![
         Span::new("◇ ", cyan),
         Span::new(running.to_string(), cyan),
         Span::dim(SEPARATOR),
-        Span::bold("alt+a"),
+        Span::bold(KEY_AGENTS),
     ]);
     let bare = Line::new(vec![Span::new("◇ ", cyan), Span::new(running.to_string(), cyan)]);
     [full, compact, bare]
@@ -251,27 +266,53 @@ pub fn agent_badge(running: usize, width: usize) -> Option<Line> {
         .find(|line| line.width() <= budget)
 }
 
-fn right_badges(warnings: usize, running_agents: usize, width: usize) -> Option<Line> {
-    match (
-        agent_badge(running_agents, width),
-        warning_badge(warnings, width),
-    ) {
-        (None, None) => None,
-        (Some(agents), None) => Some(agents),
-        (None, Some(warn)) => Some(warn),
-        (Some(agents), Some(warn)) => {
-            let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
-            let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
-            if agents.width() + SEPARATOR.len() + warn.width() <= budget {
-                let mut spans = agents.spans;
-                spans.push(Span::dim(SEPARATOR));
-                spans.extend(warn.spans);
-                Some(Line::new(spans))
-            } else {
-                Some(warn)
-            }
-        }
+/// The idle shells' chip (t-158340): how many `run_in_background` shells of
+/// this session still run after the turn that started them ended.
+#[must_use]
+pub fn shell_badge(running: usize, width: usize) -> Option<Line> {
+    if running == 0 {
+        return None;
     }
+    let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
+    let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+    let cyan = Style::new().fg(super::ansi::Color::CYAN);
+    let noun = if running == 1 { "shell" } else { "shells" };
+    let full = Line::new(vec![
+        Span::new("$ ", cyan),
+        Span::new(format!("{running} {noun} running"), cyan),
+    ]);
+    let bare = Line::new(vec![Span::new("$ ", cyan), Span::new(running.to_string(), cyan)]);
+    [full, bare].into_iter().find(|line| line.width() <= budget)
+}
+
+/// The chips at the right of the row, in order — helpers, shells, warnings —
+/// joined while they fit half the row; past that the later one stands alone,
+/// so a warning is never the one dropped.
+fn right_badges(
+    warnings: usize,
+    running_agents: usize,
+    running_shells: usize,
+    width: usize,
+) -> Option<Line> {
+    let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
+    let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+    [
+        agent_badge(running_agents, width),
+        shell_badge(running_shells, width),
+        warning_badge(warnings, width),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|left, right| {
+        if left.width() + SEPARATOR.len() + right.width() <= budget {
+            let mut spans = left.spans;
+            spans.push(Span::dim(SEPARATOR));
+            spans.extend(right.spans);
+            Line::new(spans)
+        } else {
+            right
+        }
+    })
 }
 
 #[cfg(test)]
@@ -286,6 +327,7 @@ mod tests {
                 mode,
                 warnings,
                 running_agents: 0,
+                running_shells: 0,
             },
             width,
         )
@@ -315,6 +357,18 @@ mod tests {
         assert_eq!(row(add, 0, 51), "  enter to add · tab to queue");
         assert_eq!(row(HintMode::Queue(EnterKey::Queue), 0, 30), "  enter or tab to queue");
         assert_eq!(row(HintMode::Overlay, 0, 14), "  esc close");
+    }
+
+    #[test]
+    fn an_empty_running_prompt_names_the_live_toggle_at_both_widths() {
+        for (live_details, word) in [(false, "details"), (true, "fold")] {
+            let mode = HintMode::Running { live_details };
+            assert_eq!(row(mode, 0, 80), format!("  esc stop · ctrl+o {word} · ctrl+t transcript · ? shortcuts"));
+            assert_eq!(row(mode, 0, 32), format!("  esc stop · ctrl+o {word}"));
+            let with_badge = row(mode, 2, 40);
+            assert!(with_badge.starts_with(&format!("  esc stop · ctrl+o {word}")));
+            assert!(with_badge.ends_with("⚠ 2 · f2"));
+        }
     }
 
     #[test]
@@ -349,6 +403,7 @@ mod tests {
                 mode: HintMode::Empty,
                 warnings: 3,
                 running_agents: 0,
+                running_shells: 0,
             },
             80,
         );
@@ -379,11 +434,41 @@ mod tests {
                 mode: HintMode::Empty,
                 warnings: 0,
                 running_agents: 2,
+                running_shells: 0,
             },
             80,
         )
         .plain();
         assert!(plain.ends_with("◇ 2 running · alt+a agents"), "{plain:?}");
         assert_eq!(row(HintMode::Empty, 0, 80), "  ← for agents · ? for shortcuts");
+    }
+
+    /// The idle row says a `run_in_background` shell still runs (t-158340):
+    /// a turn that ended on one looked finished while its test ran for six
+    /// minutes. Beside the helpers' chip when both fit; a warning still wins
+    /// the narrow row.
+    #[test]
+    fn idle_shell_badge_says_background_shells_still_run() {
+        let with = |running_agents, running_shells, warnings, width| {
+            hint_row(
+                FooterHints {
+                    mode: HintMode::Empty,
+                    warnings,
+                    running_agents,
+                    running_shells,
+                },
+                width,
+            )
+            .plain()
+        };
+        let one = with(0, 1, 0, 80);
+        assert!(one.ends_with("$ 1 shell running"), "{one:?}");
+        let two = with(0, 2, 0, 80);
+        assert!(two.ends_with("$ 2 shells running"), "{two:?}");
+        let both = with(1, 2, 0, 120);
+        assert!(both.ends_with("◇ 1 running · alt+a agents · $ 2 shells running"), "{both:?}");
+        let warned = with(0, 1, 2, 40);
+        assert!(warned.ends_with("⚠ 2 · f2"), "{warned:?}");
+        assert_eq!(with(0, 0, 0, 80), "  ← for agents · ? for shortcuts");
     }
 }

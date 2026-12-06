@@ -372,11 +372,6 @@ kbd {
    * commit that touches what it samples — the standing cost behind t-161
    * (전체 창 간헐 깜박임). */
   user-select: none;
-  /* A grid item's floor is its min-content, and a strip of sixty tabs has a
-   * min-content ten thousand pixels wide: the whole bar grew past the window,
-   * the strip never had anything to scroll, and the controls on the right
-   * left the screen (live report 2026-09-30, 「탭이 늘어날수록 화면이 깨지는
-   * 버그」). The row is as wide as the window; the strip scrolls inside it. */
   min-width: 0;
 }
 
@@ -449,27 +444,10 @@ kbd {
   vertical-align: -2px;
 }
 
-/* The tabs live in this row now. They take the space between the project's
- * name and the controls on the right, and they stretch to the row's full
- * height so a tab is a region of the bar rather than a chip sitting on it —
- * which is how Orca draws `Terminal 1 ×` beside its traffic lights. */
-.titlebar > .tabstrip {
-  /* The room the bar leaves, whatever the tabs inside ask for: a basis of 0,
-   * not the tabs' own width. With `auto` the strip's width followed its
-   * content through the bar's shrink — fold a tab and the strip changed width
-   * in the same frame its observer (`tabStripWatch`) answered, which the
-   * window reported as "ResizeObserver loop completed with undelivered
-   * notifications" (settings harness, 2026-11-12). It also stops a crowded
-   * strip from squeezing the bar's other items. */
+.titlebar-drag {
   flex: 1 1 0;
-  align-self: stretch;
-  min-width: 0;
-  margin-left: var(--space-3);
-  /* The strip's own end is a handle — it carries the drag surface — so a
-   * strip full of tabs still leaves the window something to be held by. */
-  padding-right: var(--space-5);
-  background: none;
-  border-bottom: 0;
+  min-width: 24px;
+  height: 100%;
 }
 
 /* Back and forward through what the right panel has shown. Ghosted, and
@@ -629,8 +607,6 @@ kbd {
 }
 
 .titlebar-right {
-  /* The controls keep their width however many tabs stand beside them —
-   * the strip is what gives way, and it gives way by scrolling. */
   flex: none;
   margin-left: auto;
   display: flex;
@@ -1419,6 +1395,33 @@ kbd {
   margin: 0 auto;
 }
 
+/* The same steps the conversation's column takes (2026-12-06): the root's
+ * `--chat-dock-max` is 760px whatever the page's width, so on a wide page the
+ * box began at 760px and continued at 880–1120px. */
+@container newchat (min-width: 1000px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-1));
+  }
+}
+
+@container newchat (min-width: 1200px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-2));
+  }
+}
+
+@container newchat (min-width: 1400px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-3));
+  }
+}
+
+@container newchat (min-width: 1700px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-4));
+  }
+}
+
 .newchat-heading {
   margin: 0 0 var(--space-2);
   color: var(--ink-chalk);
@@ -1525,14 +1528,6 @@ kbd {
 .newchat-suggestion:focus-visible {
   background: var(--row-hover);
   color: var(--ink-chalk);
-}
-
-/* The keys the box takes, one quiet line under it. */
-.newchat-keys {
-  margin: 0;
-  color: var(--ink-mist);
-  font: var(--type-label-12);
-  text-align: center;
 }
 
 .newchat-note,
@@ -7387,11 +7382,21 @@ svg.wt-agent-dot {
 
 .pane {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template: "tabs" auto "view" minmax(0, 1fr) / minmax(0, 1fr);
   flex: 1 1 0;
   /* Without this a terminal sizing itself from its own width feeds a runaway
    * measurement, the same trap `.terminal--stage` already documents. */
   min-width: 0;
+}
+
+.pane > .tabstrip {
+  grid-area: tabs;
+}
+
+/* Keep the view in its row even when the strip is hidden or the view is
+ * absolutely positioned. A hidden strip leaves the auto row empty. */
+.pane > :not(.tabstrip) {
+  grid-area: view;
 }
 
 /* The other axis. Orca's `resolveDropZone` returns four zones, not two, and
@@ -7469,18 +7474,6 @@ svg.wt-agent-dot {
 
 .stage-grip:focus-visible {
   outline: none;
-}
-
-.pane:has(> .tabstrip[hidden]) {
-  grid-template-rows: minmax(0, 1fr);
-}
-
-/* The stage's own leaf carries no strip — the window's is in the title-bar
- * row — so its content is the only track. Without this the single visible
- * surface lands in the `auto` row and sizes to its content instead of
- * filling the leaf. */
-.pane:not(:has(> .tabstrip)) {
-  grid-template-rows: minmax(0, 1fr);
 }
 
 /* Where a drop would land, while a tab is over an edge. Drawn on the leaf
@@ -8147,7 +8140,8 @@ body.is-dragging-pane {
 .tabstrip {
   display: flex;
   align-items: stretch;
-  min-height: var(--tabstrip-height);
+  min-width: 0;
+  height: var(--tabstrip-height);
   padding-right: var(--space-2);
   background: var(--surface-deck);
   /* A rule on BOTH edges. Orca's strip has `border-t border-border` as well as
@@ -8210,13 +8204,14 @@ body.is-dragging-pane {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  overflow: hidden;
   /* As wide as its name, up to the cap, and shrinking to the floor before the
    * list scrolls (2026-11-12). Sharing the strip out evenly gave a 2560 px
    * window seven 280 px tabs with their names in the first third, and a
    * 1440 px window nine 115 px tabs with one letter of name each. */
   flex: 0 1 auto;
   min-width: var(--tab-min-width);
-  max-width: var(--tab-max-width);
+  max-width: min(var(--tab-max-width), max(var(--tab-min-width), calc(100% - var(--tab-fade) * 2)));
   /* 6px, not 12 (`px-1.5`). At `--space-3` a quarter of an 88px minimum tab
    * was gutter, which is why names truncated here that do not truncate in
    * Orca. */
@@ -8429,7 +8424,7 @@ body.is-dragging-pane {
   padding: 0;
 }
 
-.tab[data-folded] :is(.tab-dot, .tab-age, .tab-close) {
+.tab[data-folded] :is(.tab-dot, .tab-age, .tab-close, .browser-workspace-tab-badge) {
   display: none;
 }
 
@@ -8525,7 +8520,6 @@ body.is-dragging-pane {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: var(--tabstrip-height);
   padding: 0 var(--space-2);
   border: 0;
   background: none;
@@ -8587,7 +8581,6 @@ body.is-dragging-pane {
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  height: var(--tabstrip-height);
   padding: 0 var(--space-2);
   border: 0;
   background: none;
@@ -8639,21 +8632,9 @@ body.is-dragging-pane {
     gap: var(--space-2);
   }
 
-  /* The handle at the strip's end gives its room back to the tab on stage. */
-  .titlebar > .tabstrip {
-    padding-right: var(--space-2);
-  }
-
   .titlebar-nav,
   .tab-age {
     display: none;
-  }
-}
-
-/* What it holds stays inside it. */
-@media (max-width: 760px) {
-  .tab.is-front {
-    overflow: hidden;
   }
 }
 
@@ -8681,7 +8662,8 @@ body.is-dragging-pane {
     flex: 1 1 0;
   }
 
-  .tab.is-front .tab-close {
+  .tab.is-front .tab-close,
+  .tab .browser-workspace-tab-badge {
     display: none;
   }
 
@@ -12241,7 +12223,7 @@ body.is-dragging-pane {
   pointer-events: none;
   z-index: 90;
   opacity: 1;
-  transition: opacity 0.3s ease;
+  transition: opacity var(--motion-fast) var(--ease-standard);
 }
 
 .zoom-overlay.is-leaving {
@@ -12337,6 +12319,7 @@ body.is-dragging-pane {
 
 .browser-dl {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -14416,16 +14399,14 @@ body.is-dragging-pane {
   color: var(--ink-label);
 }
 
-/* The panel behind it (Orca's `ProviderPanel`): a 6px bar per window with
- * the label at 500 above and the spent/reset line below. */
 .usage-pop {
   position: fixed;
   bottom: calc(var(--statusbar-height) + var(--computer-band-room, 0px) + var(--space-1));
   z-index: 40;
-  /* 260 이었다: 한 공급자의 창 두세 개를 담는 폭. 이제 공급자마다 이름·플랜·
-   * 수치가 한 줄에 앉으므로 원본의 폭을 그대로 쓴다(`UsageRosterPanel.tsx:231`
-   * 의 `w-[360px]`) — 좁은 판에서 「Claude · Max 20x」와 수치가 서로를 밀어낸다. */
-  width: 360px;
+  display: flex;
+  flex-direction: column;
+  width: min(388px, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100vh - var(--statusbar-height) - var(--computer-band-room, 0px) - var(--space-2));
   overflow: hidden;
   padding: 0;
   border: var(--rule-width) solid var(--edge-rule);
@@ -14433,12 +14414,24 @@ body.is-dragging-pane {
   background: var(--surface-deck);
 }
 
+.usage-pop > :not(.usage-body) {
+  flex-shrink: 0;
+}
+
+.usage-pop > .usage-body {
+  container-type: inline-size;
+  max-height: min(62vh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: var(--rule-width) solid var(--edge-rule);
+}
+
 .usage-head {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   margin: 0;
-  padding: 11px 14px 8px;
+  padding: 12px 14px 8px;
 }
 
 /* 「모든 에이전트」: 제목과 같은 줄의 오른쪽 끝, 새로 고침 바로 앞. 원본도 이
@@ -14451,32 +14444,54 @@ body.is-dragging-pane {
 
 .usage-mode {
   width: calc(100% - 28px);
-  margin: 0 14px 9px;
+  margin: 0 14px var(--space-2);
 }
 
 .usage-name {
+  font: var(--type-heading-14);
   color: var(--ink-chalk);
-  font-size: 13px;
-  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
 .usage-refresh {
   display: inline-flex;
-  padding: 2px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
-  border-radius: 4px;
-  background: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--ink-mist);
   cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
-.usage-refresh:hover {
+.usage-refresh:hover:enabled {
+  background: var(--row-hover);
   color: var(--ink-chalk);
+}
+
+.usage-refresh:disabled {
+  cursor: default;
 }
 
 .usage-refresh .icon {
   width: 12px;
   height: 12px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .usage-refresh.is-refreshing .icon {
+    animation: check-spin var(--usage-refresh-period) linear infinite;
+  }
+}
+
+.usage-pop :is(.usage-refresh, .segment-btn, .usage-roster-head, .usage-roster-signin, .usage-exit):focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .usage-row {
@@ -14493,9 +14508,14 @@ body.is-dragging-pane {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px var(--space-2);
   padding: 10px 14px;
   border-bottom: var(--rule-width) solid var(--edge-rule);
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-roster-row:hover {
+  background: var(--row-hover);
 }
 
 .usage-roster-row:last-child {
@@ -14503,12 +14523,14 @@ body.is-dragging-pane {
 }
 
 .usage-roster-head {
+  grid-column: 1;
   display: flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
   padding: 0;
   border: 0;
+  border-radius: var(--radius-sm);
   background: none;
   color: inherit;
   font: inherit;
@@ -14520,10 +14542,10 @@ body.is-dragging-pane {
   display: grid;
   flex: none;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border: var(--rule-width) solid color-mix(in srgb, var(--edge-rule) 76%, transparent);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
   color: var(--ink-glyph);
 }
@@ -14537,10 +14559,18 @@ body.is-dragging-pane {
   overflow: hidden;
   min-width: 0;
   color: var(--ink-chalk);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.usage-roster-row:is([data-state="unavailable"], [data-state="disabled"]) .usage-roster-name {
+  color: var(--ink-mist);
+}
+
+.usage-roster-row:is([data-state="unavailable"], [data-state="disabled"]) .usage-roster-icon {
+  opacity: 0.7;
 }
 
 /* 플랜은 이름에 붙지만 이름의 무게를 갖지 않는다 — 원본의 `font-normal
@@ -14554,18 +14584,11 @@ body.is-dragging-pane {
  * 쓰는 것이 이 행이 언제나 같은 모양으로 읽히는 이유다. */
 /* 어느 창인지. 수치 바로 앞에 서고 수치보다 조용하다 — 원본의 `UsageMetric`
  * 도 라벨을 흐린 잉크로 둔다(`:96-98`). */
-.usage-roster-label {
-  margin-left: auto;
-  flex: none;
-  color: var(--ink-mist);
-  font-size: var(--text-2xs);
-}
-
-/* 상세 모드 머리의 오른쪽: 언제 풀리나. 아래 줄이 이미 백분율을 다 말하므로
- * 머리는 그 판에 아직 없는 사실을 말한다(`:164`). */
+.usage-roster-label,
 .usage-roster-reset {
   margin-left: auto;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--ink-mist);
   font-size: var(--text-2xs);
@@ -14580,16 +14603,17 @@ body.is-dragging-pane {
 }
 
 .usage-roster-figure[data-tone="warn"] {
-  color: var(--signal-wait);
+  color: var(--signal-wait-ink);
 }
 
 .usage-roster-figure[data-tone="hot"] {
-  color: var(--signal-halt);
+  color: var(--signal-halt-ink);
 }
 
 .usage-roster-says {
   margin-left: auto;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--ink-mist);
   font-size: var(--text-2xs);
@@ -14597,19 +14621,61 @@ body.is-dragging-pane {
   white-space: nowrap;
 }
 
+.usage-roster-says--sub {
+  grid-column: 1 / -1;
+  margin-left: 30px;
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  text-align: left;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  line-height: 1.45;
+}
+
+.usage-roster-says--sub::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 999px;
+  background: var(--edge-mark);
+}
+
+.usage-roster-row[data-state="error"] .usage-roster-says--sub::before {
+  background: var(--signal-wait);
+}
+
+.usage-roster-row[data-state="error"] .usage-roster-says--sub {
+  color: var(--ink-label);
+}
+
+.usage-roster-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  max-width: 144px;
+}
+
 /* 로그인 단추. 원본은 테두리 있는 조용한 알약이고(`:150-152`) 파괴색이 아니다 —
  * 로그아웃은 고장이 아니라 상태이고, 여기서 필요한 것은 경고가 아니라 문이다. */
 .usage-roster-signin {
   flex: none;
-  padding: 2px var(--space-2);
+  max-width: 144px;
+  padding: 3px var(--space-2);
   border: var(--rule-width) solid var(--edge-rule);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: var(--surface-raised);
   color: var(--ink-chalk);
   font-size: var(--text-2xs);
+  font-weight: 500;
+  overflow-wrap: anywhere;
   cursor: pointer;
-  /* 색이 0ms 에 튀면 그 창은 이유를 댈 수 없이 「허접하다」로 읽힌다 — 이 저장소의
-   * 계약이고(`a_state_change_is_eased_not_snapped`), 원본의 잰 짝을 그대로 쓴다. */
   transition:
     background-color var(--motion-fast) var(--ease-standard),
     border-color var(--motion-fast) var(--ease-standard),
@@ -14617,42 +14683,54 @@ body.is-dragging-pane {
 }
 
 .usage-roster-signin:hover {
+  background: var(--row-selected);
   border-color: var(--edge-mark);
 }
 
-/* 두 번째 줄의 막대들은 이름 줄 전체 폭을 쓴다 — 상세 모드에서만 있고, 그
- * 안의 행들은 `paintUsageRows` 가 그리는 그대로다(계약을 갈라 두지 않는다). */
 .usage-roster-body {
   grid-column: 1 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px 12px;
+  display: grid;
+  gap: 6px;
   min-width: 0;
   margin-left: 30px;
+  padding-top: 2px;
 }
 
 .usage-roster-metric {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px 34px;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-2);
   min-width: 0;
 }
 
 .usage-roster-metric-label {
   overflow: hidden;
-  max-width: 64px;
-  color: var(--ink-mist);
-  font-size: 10px;
+  min-width: 0;
+  color: var(--ink-label);
+  font-size: var(--text-2xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .usage-roster-metric-bar {
-  width: 28px;
+  position: relative;
+  width: 100%;
   height: 5px;
-  overflow: hidden;
   border-radius: 999px;
   background: var(--meter-track);
+}
+
+@container (max-width: 318px) {
+  .usage-roster-metric {
+    grid-template-columns: minmax(0, 1fr) 80px 34px;
+    column-gap: var(--space-1);
+  }
+
+  .usage-roster-metric-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .usage-roster-metric-fill {
@@ -14660,6 +14738,7 @@ body.is-dragging-pane {
   height: 100%;
   border-radius: inherit;
   background: var(--meter-fill);
+  transition: width var(--motion-meter) var(--ease-standard);
 }
 
 .usage-roster-metric-fill[data-tone="warn"] {
@@ -14671,41 +14750,54 @@ body.is-dragging-pane {
 }
 
 .usage-roster-metric-figure {
-  color: var(--ink-label);
-  font-size: 11px;
+  text-align: right;
+  color: var(--ink-chalk);
+  font-size: var(--text-2xs);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 .usage-roster-metric-figure[data-tone="warn"] {
-  color: var(--signal-wait);
+  color: var(--signal-wait-ink);
 }
 
 .usage-roster-metric-figure[data-tone="hot"] {
-  color: var(--signal-halt);
+  color: var(--signal-halt-ink);
 }
 
-/* 팝오버를 막다른 길이 아니게 하는 두 줄. 원본은 둘 다 오른쪽 꺾쇠를 달아
- * 「여기서 나간다」를 말한다(`:326-343`); 우리 판에서는 그 역할을 왼쪽 정렬된
- * 한 줄 단추가 하고, 꺾쇠 대신 호버가 그것을 말한다. */
+.usage-pace-tick {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 1.5px;
+  border-radius: 1px;
+  background: var(--ink-chalk);
+  opacity: 0.55;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.usage-pace-tick[data-pace="fast"] {
+  background: var(--signal-wait);
+  opacity: 0.9;
+}
+
 .usage-exit {
   display: flex;
   align-items: center;
   justify-content: space-between;
   width: 100%;
   margin: 0;
-  padding: 8px 14px;
+  padding: 9px 14px;
   border: 0;
   border-top: var(--rule-width) solid var(--edge-rule);
-  background: none;
-  color: var(--ink-glyph);
-  font-size: var(--text-2xs);
+  background: transparent;
+  color: var(--ink-mist);
+  font-size: var(--text-xs);
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
-}
-
-.usage-exit:first-of-type {
-  margin-top: 0;
+  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .usage-exit .icon {
@@ -14714,6 +14806,7 @@ body.is-dragging-pane {
 }
 
 .usage-exit:hover {
+  background: var(--row-hover);
   color: var(--ink-chalk);
 }
 
@@ -14731,22 +14824,70 @@ body.is-dragging-pane {
 }
 
 .usage-row-compact-figure[data-tone="warn"] {
-  color: var(--signal-wait);
+  color: var(--signal-wait-ink);
 }
 
 .usage-row-compact-figure[data-tone="hot"] {
-  color: var(--signal-halt);
+  color: var(--signal-halt-ink);
+}
+
+.usage-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
 }
 
 .usage-row-label {
+  min-width: 0;
   color: var(--ink-chalk);
   font-size: var(--text-xs);
   font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.usage-pace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px var(--space-2);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: 999px;
+  color: var(--ink-mist);
+  font-size: var(--text-2xs);
+}
+
+.usage-pace-pill::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--edge-mark);
+}
+
+.usage-pace-pill[data-pace="fast"] {
+  background: var(--signal-wait-ground);
+  color: var(--signal-wait-ink);
+}
+
+.usage-pace-pill[data-pace="fast"]::before {
+  background: var(--signal-wait);
+}
+
+.usage-pace-pill[data-pace="calm"] {
+  background: color-mix(in srgb, var(--signal-ready) 12%, transparent);
+  color: var(--signal-ready-ink);
+}
+
+.usage-pace-pill[data-pace="calm"]::before {
+  background: var(--signal-ready);
 }
 
 .usage-row-bar {
-  height: 6px;
-  overflow: hidden;
+  position: relative;
+  height: 7px;
   border-radius: 999px;
   background: var(--meter-track);
 }
@@ -14755,7 +14896,7 @@ body.is-dragging-pane {
   height: 100%;
   border-radius: 999px;
   background: var(--meter-fill);
-  transition: width 300ms var(--ease-standard);
+  transition: width var(--motion-meter) var(--ease-standard);
 }
 
 .usage-row-fill[data-tone="warn"] {
@@ -14768,10 +14909,25 @@ body.is-dragging-pane {
 
 .usage-row-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: var(--space-1) var(--space-2);
   color: var(--ink-mist);
   font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
+}
+
+.usage-row-spent {
+  color: var(--ink-chalk);
+  font-weight: 500;
+}
+
+.usage-row-spent[data-tone="warn"] {
+  color: var(--signal-wait-ink);
+}
+
+.usage-row-spent[data-tone="hot"] {
+  color: var(--signal-halt-ink);
 }
 
 .usage-none {
@@ -14783,10 +14939,12 @@ body.is-dragging-pane {
 
 .usage-foot {
   margin: 0;
-  padding: 7px 14px;
+  padding: 8px 14px;
   border-top: var(--rule-width) solid var(--edge-rule);
-  color: var(--ink-label);
+  background: color-mix(in srgb, var(--surface-well) 60%, transparent);
+  color: var(--ink-mist);
   font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
 }
 
 /* The settings usage pane reuses the status-bar read model and row renderer, and
@@ -14813,8 +14971,82 @@ body.is-dragging-pane {
   margin-inline-start: auto;
 }
 
+.usage-provider-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: var(--space-3);
+}
+
+.usage-provider-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-2);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-provider-pill:hover {
+  background: var(--row-hover);
+  border-color: var(--edge-mark);
+  color: var(--ink-chalk);
+}
+
+.usage-provider-pill.is-active {
+  background: var(--surface-raised);
+  border-color: var(--edge-mark);
+  color: var(--ink-chalk);
+  font-weight: 500;
+}
+
+.usage-provider-pill:focus-visible {
+  outline: var(--focus-ring);
+}
+
+.usage-provider-pill-ico {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+}
+
+.usage-provider-pill-meta {
+  margin-inline-start: var(--space-1);
+  color: var(--ink-mist);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-provider-pill-meta[data-tone="warn"] {
+  color: var(--signal-wait-ink);
+}
+
+.usage-provider-pill-meta[data-tone="hot"] {
+  color: var(--signal-halt-ink);
+}
+
 .settings-usage-body {
+  display: grid;
+  gap: var(--space-3);
   margin-top: var(--space-4);
+}
+
+.settings-usage-body .usage-row {
+  gap: var(--space-2);
+  padding: var(--space-3) 14px;
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
 }
 
 /* ---- the token ledger ----
@@ -14949,6 +15181,11 @@ body.is-dragging-pane {
   border-radius: var(--radius-md);
   background: var(--surface-well);
   padding: var(--space-3) var(--space-4);
+  transition: border-color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-stat-card:hover {
+  border-color: var(--edge-mark);
 }
 
 /* The face's tile: the original's `size-9 rounded-md bg-muted/60`. Quiet ink
@@ -15020,6 +15257,7 @@ body.is-dragging-pane {
 .usage-chart-stack.usage-blank {
   width: 100%;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: var(--skeleton-fill);
 }
 
 @keyframes usage-blank-pulse {
@@ -15045,6 +15283,7 @@ body.is-dragging-pane {
   font-size: var(--text-lg);
   font-weight: 600;
   line-height: 1.2;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 
@@ -15113,6 +15352,13 @@ body.is-dragging-pane {
   gap: var(--space-2);
   min-width: 0;
   height: 100%;
+  padding: 4px 2px;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-chart-column:hover {
+  background: var(--row-hover);
 }
 
 .usage-chart-total,
@@ -15132,6 +15378,7 @@ body.is-dragging-pane {
   align-items: flex-end;
   justify-content: center;
   min-height: 0;
+  border-bottom: var(--rule-width) solid var(--edge-rule);
 }
 
 .usage-chart-stack {
@@ -15144,7 +15391,11 @@ body.is-dragging-pane {
   min-height: 0;
   overflow: hidden;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  background: var(--meter-track);
+  background: transparent;
+}
+
+.usage-chart-piece:first-child {
+  border-radius: 4px 4px 0 0;
 }
 
 .usage-chart-piece[data-segment="input"] {
@@ -15202,7 +15453,7 @@ body.is-dragging-pane {
 
 .usage-breakdown {
   display: grid;
-  gap: var(--space-3);
+  gap: 0;
 }
 
 /* ---- the overview ----
@@ -15250,8 +15501,13 @@ body.is-dragging-pane {
   aspect-ratio: 1;
   min-height: 12px;
   border: var(--rule-width) solid var(--edge-rule);
-  border-radius: 2px;
+  border-radius: 3px;
   background: color-mix(in srgb, var(--surface-raised) 40%, transparent);
+  transition: border-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-heatmap-cell:hover {
+  border-color: var(--edge-mark);
 }
 
 /* Orca's own ramp, and it is NEUTRAL: `muted-foreground` at 20/35/55 and then
@@ -15296,11 +15552,25 @@ body.is-dragging-pane {
 
 .usage-mix-bar {
   display: flex;
+  gap: 2px;
   height: 12px;
   overflow: hidden;
-  border: var(--rule-width) solid var(--edge-rule);
-  border-radius: 999px;
-  background: var(--meter-track);
+  border: 0;
+  background: transparent;
+}
+
+.usage-mix-piece {
+  border-radius: 2px;
+}
+
+.usage-mix-piece:first-child {
+  border-start-start-radius: 999px;
+  border-end-start-radius: 999px;
+}
+
+.usage-mix-piece:last-child {
+  border-start-end-radius: 999px;
+  border-end-end-radius: 999px;
 }
 
 .usage-mix-piece[data-mix="new-input"] {
@@ -15359,12 +15629,41 @@ body.is-dragging-pane {
   border-radius: var(--radius-md);
   background: var(--surface-well);
   padding: var(--space-3);
+  transition: border-color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-provider-row[data-clickable="true"] {
+  cursor: pointer;
+}
+
+.usage-provider-row:hover[data-clickable="true"] {
+  border-color: var(--edge-mark);
+  background: color-mix(in srgb, var(--surface-well) 70%, var(--surface-raised));
+}
+
+.usage-provider-row[data-clickable="true"]:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .usage-provider-top {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+.usage-provider-ico {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--ink-mist);
+}
+
+.usage-provider-ico .agent-ico {
+  width: 100%;
+  height: 100%;
 }
 
 .usage-provider-name {
@@ -15418,6 +15717,17 @@ body.is-dragging-pane {
   font-variant-numeric: tabular-nums;
 }
 
+.usage-breakdown-row {
+  display: grid;
+  gap: 5px;
+  padding: 8px 0;
+  border-bottom: var(--rule-width) solid color-mix(in srgb, var(--edge-rule) 55%, transparent);
+}
+
+.usage-breakdown-row:last-child {
+  border-bottom: 0;
+}
+
 .usage-breakdown-top {
   display: flex;
   align-items: baseline;
@@ -15438,8 +15748,21 @@ body.is-dragging-pane {
   font-variant-numeric: tabular-nums;
 }
 
+.usage-breakdown-bar {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--meter-track);
+}
+
+.usage-breakdown-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--meter-fill);
+  transition: width var(--motion-meter) var(--ease-standard);
+}
+
 .usage-breakdown-foot {
-  margin-top: 2px;
   color: var(--ink-mist);
   font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
@@ -15482,8 +15805,42 @@ body.is-dragging-pane {
   overflow-wrap: anywhere;
 }
 
+.usage-table th.usage-table-num,
+.usage-table td.usage-table-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-table td.usage-table-model {
+  color: var(--ink-label);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+
+.usage-table tbody tr {
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
 .usage-table tbody tr:last-child td {
   border-bottom: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .usage-roster-row,
+  .usage-roster-metric-fill,
+  .usage-row-fill,
+  .usage-stat-card,
+  .usage-chart-column,
+  .usage-heatmap-cell,
+  .usage-breakdown-fill,
+  .usage-provider-row,
+  .usage-table tbody tr {
+    transition: none;
+  }
 }
 
 .settings-input--mono {
@@ -17642,18 +17999,65 @@ details.worker-command {
   margin-inline: auto;
 }
 
-/* A heading an answer writes steps by weight, not by size (t-82195 C3): the
- * prose's own size — the narrow page's step with it — h1 and h2 bold, the
- * rest semibold. With no rule of its own the conversation drew the browser's
- * 2 and 1.5 times, the largest of the chat panels read for draft C. Its air
- * is `.md-head`'s: a section above, a step under. */
+/* A heading an answer writes steps by size (2026-12-06, window artifact
+ * p-a51d4eba58110837): 6, 4 and 2px over the prose — 20, 18 and 16 on 14px
+ * prose, the steps T3 Code, Open WebUI and assistant-ui each stand on — and
+ * the prose's own size from the fourth level down, all at the weight of the
+ * window's headings. It stepped by weight alone (t-82195 C3, the browser's 2
+ * and 1.5 times having been the largest of the chat panels read then): four
+ * levels in one size, so an answer's sections read as bold sentences. The
+ * steps ride the prose's size, so a wide page's larger words and a size the
+ * person picked carry them. A section's two top levels take a wider air. */
 .is-chat-page .helper-said .md-head {
   font-size: var(--chat-prose-size);
   font-weight: 600;
+  line-height: 1.3;
+}
+
+.is-chat-page .helper-said h1.md-head {
+  font-size: calc(var(--chat-prose-size) + 6px);
+}
+
+.is-chat-page .helper-said h2.md-head {
+  font-size: calc(var(--chat-prose-size) + 4px);
+}
+
+.is-chat-page .helper-said h3.md-head {
+  font-size: calc(var(--chat-prose-size) + 2px);
 }
 
 .is-chat-page .helper-said :is(h1, h2).md-head {
-  font-weight: 700;
+  margin-top: var(--space-6);
+}
+
+.is-chat-page .helper-said .md-head:first-child {
+  margin-top: 0;
+}
+
+/* What stands inside an item or a quote (2026-12-06): the reader keeps a
+ * paragraph, a code block or a list in the item or the quote that holds it,
+ * where the scanner ended the list at the blank line before it. A step between
+ * an item's blocks, a small one between items, and nothing under the last. */
+.is-chat-page .helper-said .md-list > li:not(:first-child) {
+  margin-top: var(--space-1);
+}
+
+.is-chat-page .helper-said li > .md-para,
+.is-chat-page .helper-said .md-quote > .md-para {
+  margin: 0 0 var(--space-2);
+}
+
+.is-chat-page .helper-said li > :is(.helper-code, .md-block) {
+  margin: var(--space-2) 0;
+}
+
+.is-chat-page .helper-said .md-quote > .md-list {
+  margin: 0;
+}
+
+.is-chat-page .helper-said li > :last-child,
+.is-chat-page .helper-said .md-quote > :last-child {
+  margin-bottom: 0;
 }
 
 /* A rule an answer draws (t-82195 C4): one line in the page's divider ink
@@ -19985,7 +20389,7 @@ details[open] > .helper-cap::after {
 .coordinator-panel .perm-actions { flex-wrap: wrap; }
 .browser-failure[hidden] { display: none; }
 .browser-failure h2 { margin: 0; font-size: var(--text-lg); }
-.browser-failure p { margin: 0; max-width: 100%; overflow-wrap: anywhere; font-size: var(--text-sm); color: var(--ink-label); }
+.browser-failure p { margin: 0; max-width: 100%; word-break: keep-all; overflow-wrap: break-word; font-size: var(--text-sm); color: var(--ink-label); }
 .browser-failure-url { font-family: var(--font-mono); }
 .browser-failure-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-3); }
 .worker-delivery { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; padding: var(--space-3); color: var(--ink-label); font-size: var(--text-xs); line-height: 1.5; }
@@ -20123,7 +20527,8 @@ details[open] > .helper-cap::after {
   right: calc(var(--chat-turn-rail-w) + var(--chat-dock-inset) + var(--chat-beside-room));
   bottom: calc(var(--chat-dock-h) + var(--chat-dock-inset) + var(--space-2));
   left: var(--chat-dock-inset);
-  z-index: 3;
+  /* Over the dock's fade (2026-12-06), which rises a step over the dock's top edge. */
+  z-index: 4;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -20178,21 +20583,19 @@ details[open] > .helper-cap::after {
   height: 1.1em;
 }
 
-/* The list's last stretch fades under the dock, and only there (t-81525
- * C13): the dock's own span — its insets and its measure — and
- * `--chat-dock-fade` tall, where the extension's `messageGradient` laid
- * 150px over the panel's whole width. */
-.worker-view.is-chat-page:has(> .chat-dock)::after {
+/* The list's last stretch fades into the floor over the dock, and nothing
+ * shows under it (2026-12-06, window artifact p-a51d4eba58110837): the fade is
+ * the dock's own — a step of the floor's colour rising over its top edge, the
+ * floor itself behind it and down to the page's foot, and past its sides by its
+ * inset, where a narrow page's words begin. It was the page's (`:has()`, 48px
+ * from the foot): most of it lay behind the dock, so the words met the dock's
+ * edge unfaded and showed again in the gap under it. */
+.is-chat-page > .chat-dock::before {
   content: "";
   position: absolute;
-  right: calc(var(--chat-turn-rail-w) + var(--chat-dock-inset) + var(--chat-beside-room));
-  bottom: 0;
-  left: var(--chat-dock-inset);
-  z-index: 2;
-  max-width: var(--chat-dock-max);
-  margin: 0 auto;
-  height: var(--chat-dock-fade);
-  background: linear-gradient(to bottom, transparent 0%, var(--chat-ground) 100%);
+  inset: calc(var(--space-5) * -1) calc(var(--chat-dock-inset) * -1) calc(var(--chat-dock-inset) * -1);
+  z-index: -1;
+  background: linear-gradient(to bottom, transparent, var(--chat-ground) var(--space-5));
   pointer-events: none;
 }
 
@@ -20504,14 +20907,16 @@ details[open] > .helper-cap::after {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  height: var(--chat-pill-height);
+  /* 12px in 24px (2026-12-06): it was 0.85em of the row's 12px — 10.2px, under the
+   * type scale's 11px floor — in 18px. */
+  height: var(--space-5);
   padding: 0 var(--chat-pill-pad-x);
   border: 0;
   border-radius: var(--radius-pill);
   background: var(--chat-pill-bg);
   color: var(--ink-chalk);
   font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
+  font-size: var(--text-xs);
   line-height: 1;
   white-space: nowrap;
   /* The ink eases too: the agents pill turns to the failure colour when a
@@ -21871,12 +22276,10 @@ button.helper-sib:hover {
 
 /* A wide page widens its column (t-81786 P3-16): at 1000, 1200, 1400 and
  * 1700px it steps to the next `--reading-column-wide-*`, never past the last.
- * The composer's measure and the fade under it read the column again here: a
- * custom property is resolved where it is declared, so the root's
- * `--chat-dock-max` stays the root's 760px. The page's own fade (`::after`)
- * asks the page's width, as the page's children do. */
-.worker-view.is-chat-page > *,
-.worker-view.is-chat-page::after {
+ * The composer's measure reads the column again here: a custom property is
+ * resolved where it is declared, so the root's `--chat-dock-max` stays the
+ * root's 760px. */
+.worker-view.is-chat-page > * {
   --chat-dock-max: var(--reading-column);
 }
 
@@ -21902,29 +22305,25 @@ button.helper-sib:hover {
     --chat-prose-leading: var(--chat-read-leading-wide);
   }
 
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-1);
   }
 }
 
 @container (min-width: 1200px) {
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-2);
   }
 }
 
 @container (min-width: 1400px) {
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-3);
   }
 }
 
 @container (min-width: 1700px) {
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-4);
   }
 }
@@ -23892,6 +24291,7 @@ button.integration-context-action:hover {
 
 .browser-profile-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3);
@@ -23901,8 +24301,8 @@ button.integration-context-action:hover {
   /* 카드 자체가 "새 탭 기본으로" 단추다(role=button) — 원본 BrowserProfileRow. */
   cursor: pointer;
   transition:
-    border-color 120ms ease,
-    background 120ms ease;
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard);
 }
 
 .browser-profile-row:hover:not(.is-active) {
@@ -23910,7 +24310,7 @@ button.integration-context-action:hover {
 }
 
 .browser-profile-row:focus-visible {
-  outline: var(--rule-width) solid var(--ring);
+  outline: 2px solid var(--ink-chalk);
   outline-offset: 2px;
 }
 
@@ -23992,7 +24392,7 @@ button.integration-context-action:hover {
 }
 
 .browser-profile-del {
-  transition: color var(--motion-fast) ease;
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-profile-del:hover {
@@ -24042,7 +24442,7 @@ button.integration-context-action:hover {
 }
 
 .browser-ua-del {
-  transition: color var(--motion-fast) ease;
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-ua-del:hover {
@@ -24078,7 +24478,7 @@ button.integration-context-action:hover {
   width: 100%;
 }
 
-@media (max-width: 760px) {
+@container settings (max-width: 619px) {
   .browser-ua-row,
   .browser-ua-add {
     grid-template-columns: 1fr;
@@ -30511,7 +30911,7 @@ progress:indeterminate::-webkit-progress-bar {
   min-width: 0;
   height: 100%;
   padding: var(--space-5);
-  overflow: auto;
+  overflow: hidden;
   color: var(--ink-chalk);
   background: var(--surface-deck);
   word-break: keep-all;
@@ -30530,19 +30930,10 @@ progress:indeterminate::-webkit-progress-bar {
   gap: var(--space-3) var(--space-4);
 }
 
-.inbox-heading {
-  min-width: 0;
-}
-
 .inbox-title {
+  min-width: 0;
   margin: 0;
   font: var(--type-heading-24);
-}
-
-.inbox-sum {
-  margin: var(--space-1) 0 0;
-  color: var(--ink-mist);
-  font: var(--type-copy-13);
 }
 
 .inbox-tools {
@@ -30550,6 +30941,8 @@ progress:indeterminate::-webkit-progress-bar {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .inbox-tab {
@@ -30563,7 +30956,8 @@ progress:indeterminate::-webkit-progress-bar {
   font-variant-numeric: tabular-nums;
 }
 
-.inbox-unread {
+.inbox-unread,
+.inbox-auto-read {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -30571,18 +30965,30 @@ progress:indeterminate::-webkit-progress-bar {
   font: var(--type-label-13);
 }
 
+.inbox-tools .inbox-read-all {
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-3);
+  font: var(--type-label-13);
+  transition: border-color var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard);
+}
+
+.inbox-tools :is(.inbox-auto-read-switch, .inbox-read-all):focus-visible {
+  outline: var(--accent-rule) solid var(--ink-chalk);
+}
+
 .inbox-body {
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: var(--space-4);
-  min-height: calc(var(--space-6) * 6);
+  min-height: 0;
 }
 
 .inbox-list,
 .inbox-preview {
   min-width: 0;
-  min-height: calc(var(--space-6) * 5);
+  min-height: 0;
   overflow-y: auto;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-border);
@@ -30686,7 +31092,7 @@ progress:indeterminate::-webkit-progress-bar {
   white-space: nowrap;
 }
 
-.inbox-kind {
+.inbox-pv-kind > .inbox-kind {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -30703,15 +31109,12 @@ progress:indeterminate::-webkit-progress-bar {
   height: var(--text-xs);
 }
 
-[data-kind="question"] > .inbox-row-body .inbox-kind,
-[data-kind="handoff"] > .inbox-row-body .inbox-kind,
 .inbox-kind[data-kind="question"],
 .inbox-kind[data-kind="handoff"] {
   background: var(--signal-you-ground);
   color: var(--signal-you);
 }
 
-[data-kind="blocked"] > .inbox-row-body .inbox-kind,
 .inbox-kind[data-kind="blocked"] {
   background: color-mix(in srgb, var(--signal-wait) 12%, transparent);
   color: var(--signal-wait-ink);
@@ -30725,7 +31128,16 @@ progress:indeterminate::-webkit-progress-bar {
   text-align: center;
 }
 
-.inbox-detail {
+.inbox-empty-message {
+  margin: 0;
+}
+
+.inbox-empty-message + .btn {
+  margin-top: var(--space-2);
+}
+
+.inbox-detail,
+.inbox-detail-reading {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -30826,10 +31238,6 @@ progress:indeterminate::-webkit-progress-bar {
   letter-spacing: 0.04em;
 }
 
-.inbox-group-count {
-  font-variant-numeric: tabular-nums;
-}
-
 .inbox-ackall {
   margin-left: auto;
   padding: 0 var(--space-2);
@@ -30865,14 +31273,6 @@ progress:indeterminate::-webkit-progress-bar {
   background: var(--row-hover);
 }
 
-/* The keys the page answers, at the bottom of the list. */
-.inbox-keys {
-  padding: var(--space-2) var(--space-3);
-  border-top: var(--rule-width) solid var(--edge-rule);
-  color: var(--ink-glyph);
-  font: var(--type-label-12);
-}
-
 /* An empty kind's tab keeps its place but loses a shade. */
 .inbox-tab[data-empty="true"] {
   color: var(--ink-glyph);
@@ -30889,35 +31289,36 @@ progress:indeterminate::-webkit-progress-bar {
   font-variant-numeric: tabular-nums;
 }
 
-/* The letter after this one — where 「답 보내기」 leaves the person. */
-.inbox-next {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-md);
-  background: var(--surface-well);
-  box-shadow: var(--shadow-border);
+.inbox-actions [data-inbox-act="next"] {
+  border-color: transparent;
   color: var(--ink-mist);
-  font: var(--type-label-12);
-}
-
-.inbox-next-words {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.inbox-next [data-inbox-act] {
-  flex: none;
 }
 
 @container inbox (max-width: 720px) {
   .inbox-body {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto;
+    grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+  }
+
+  .inbox-preview {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .inbox-detail {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    height: 100%;
+    gap: 0;
+  }
+
+  .inbox-detail-reading {
+    overflow-y: auto;
+    padding: var(--space-3);
+  }
+
+  .inbox-actions {
+    padding: var(--space-2) var(--space-3);
   }
 }
 
@@ -37627,6 +38028,19 @@ input[type="search"]::-webkit-search-cancel-button {
   min-height: var(--agent-graph-head-height);
   padding-block: var(--space-2);
   background: var(--workbench-ambient), var(--surface-deck);
+}
+
+.agent-board.is-orbit .agent-graph-head {
+  min-height: calc(var(--agent-graph-control-height) + var(--space-1) * 2);
+  padding-block: var(--space-1);
+}
+
+.agent-board.is-orbit .agent-graph-canvas-head {
+  padding-top: var(--space-3);
+}
+
+.agent-board.is-orbit .agent-graph-canvas-foot {
+  padding-block: var(--space-2);
 }
 
 /* 작업 상황판의 머리는 시안 B의 머리 띠처럼 판 바탕 한 장이다(t-70028) — 작업대의 주변광은
@@ -47118,6 +47532,7 @@ button.board-build-failure-part:focus-visible {
 }
 
 :root[data-surface="popout"] .titlebar,
+:root[data-surface="popout"] .tabstrip,
 :root[data-surface="popout"] .statusbar,
 :root[data-surface="popout"] .threads,
 :root[data-surface="popout"] .files,
@@ -50407,8 +50822,8 @@ button.board-build-failure-part:focus-visible {
   color: var(--ink-mist);
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-btn:hover:not(:disabled) {
@@ -50421,6 +50836,11 @@ button.board-build-failure-part:focus-visible {
   cursor: default;
 }
 
+:root[data-theme="light"] .browser-btn:disabled {
+  opacity: 1;
+  color: var(--ink-disabled);
+}
+
 .browser-btn .icon {
   width: 14px;
   height: 14px;
@@ -50430,6 +50850,11 @@ button.board-build-failure-part:focus-visible {
  * 것을 그대로 쓴다: 이 창의 "돌고 있다" 어휘는 하나다. */
 .browser-btn.is-loading .icon {
   animation: worktree-spin 700ms linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .browser-btn.is-loading .icon {
+    animation: none;
+  }
 }
 
 /* 잡기(디자인 모드)가 무장한 동안 그 판의 단추는 켜져 있음을 반전으로 말한다 —
@@ -50455,6 +50880,7 @@ button.board-build-failure-part:focus-visible {
 .browser-findbar,
 .doc-findbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   padding: 4px var(--space-2);
@@ -50502,8 +50928,8 @@ button.board-build-failure-part:focus-visible {
   padding: 2px 6px;
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 .browser-find-prev:hover,
 .browser-find-next:hover,
@@ -50738,6 +51164,7 @@ button.board-build-failure-part:focus-visible {
 
 .browser-grabbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   padding: 4px var(--space-2);
@@ -50762,8 +51189,8 @@ button.board-build-failure-part:focus-visible {
   padding: 2px 8px;
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-grabbar-cancel:hover {
@@ -50786,8 +51213,8 @@ button.board-build-failure-part:focus-visible {
   padding: 2px 8px;
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-notes-send {
@@ -50810,7 +51237,8 @@ button.board-build-failure-part:focus-visible {
   border-radius: 999px;
   background: var(--ink-chalk);
   color: var(--surface-abyss);
-  font-size: 10px;
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
   line-height: 14px;
   text-align: center;
   cursor: pointer;
@@ -50866,6 +51294,10 @@ button.board-build-failure-part:focus-visible {
   z-index: 30;
   box-shadow: var(--shadow-overlay-bar);
 }
+.browser-address.is-overlaying:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 1px;
+}
 
 .browser-address {
   flex: 1;
@@ -50900,8 +51332,8 @@ button.board-build-failure-part:focus-visible {
   flex: none;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2) var(--space-3);
-  padding: var(--space-3);
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border-bottom: var(--rule-width) solid var(--edge-rule);
   background: color-mix(in srgb, var(--ink-chalk) 3%, var(--surface-deck));
 }
@@ -50913,7 +51345,8 @@ button.board-build-failure-part:focus-visible {
   color: var(--ink-label);
   font-size: var(--text-xs);
   line-height: 1.6;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 
 .browser-agent-close-note[hidden] {
@@ -50922,17 +51355,68 @@ button.board-build-failure-part:focus-visible {
 
 /* 막대의 첫 말: 지금 누가 쥐었는가. 제목 줄이 떠난 뒤로 이 글이 막대의 머리다(2026-11-25). */
 .browser-workspace-status {
-  flex: 1 1 180px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 1 auto;
   min-width: 0;
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--ink-chalk);
-  overflow-wrap: anywhere;
+}
+
+/* 글은 안쪽 span에서 한 줄로 줄어든다 — 점(::before)과 글이 폭을 따로 받는다. */
+.browser-workspace-status-words {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-workspace-status[data-mode]::before {
+  content: "";
+  width: var(--status-dot);
+  height: var(--status-dot);
+  border-radius: 50%;
+  flex: none;
+}
+
+.browser-workspace-status[data-mode="agent"]::before {
+  background: var(--signal-ready);
+}
+
+.browser-workspace-status[data-mode="paused"]::before {
+  box-shadow: inset 0 0 0 var(--status-dot-ring) var(--signal-wait);
+}
+
+.browser-workspace-status[data-mode="human"]::before {
+  box-shadow: inset 0 0 0 var(--rule-width) var(--edge-mark);
+}
+
+.browser-workspace-status[data-mode="error"]::before {
+  background: var(--signal-halt);
+}
+
+.browser-workspace-url {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--ink-mist);
+}
+
+.browser-workspace-url[hidden],
+.browser-view.is-browser-workspace-human .browser-workspace-url {
+  display: none;
 }
 
 .browser-workspace-actions {
   display: flex;
-  flex: 1 1 100%;
+  flex: 0 1 auto;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
 }
@@ -50944,11 +51428,20 @@ button.board-build-failure-part:focus-visible {
   padding: var(--space-1) var(--space-2);
   font-size: var(--text-xs);
   white-space: normal;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 
-/* 배정 줄은 상태 글과 한 줄에 선다 — 둘의 바닥(180px + 260px)이 들어가는 판에서만. 좁은 판에서는 전처럼
- * 제 줄을 쓴다. 넓은 판의 막대가 세 줄(120px)이던 것이 두 줄이 된다(2026-11-25). */
+.browser-workspace-bar .btn[aria-pressed="true"],
+:root[data-theme="light"] .browser-workspace-bar .btn[aria-pressed="true"]:disabled {
+  opacity: 1;
+  background: var(--surface-raised);
+  border-color: var(--ink-chalk);
+  color: var(--ink-chalk);
+  font-weight: 600;
+}
+
+/* 좁은 판에서는 배정 줄과 조작 단추가 다음 줄로 넘어갈 수 있다. */
 .browser-workspace-owner {
   display: flex;
   flex: 1 1 260px;
@@ -50963,7 +51456,8 @@ button.board-build-failure-part:focus-visible {
 .browser-workspace-owner-name {
   flex: 1 1 160px;
   min-width: 0;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 
 .browser-workspace-owner-select {
@@ -50986,7 +51480,8 @@ button.board-build-failure-part:focus-visible {
   min-width: 0;
   font-size: var(--text-xs);
   line-height: 1.6;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
   color: var(--ink-label);
 }
 
@@ -51011,10 +51506,10 @@ button.board-build-failure-part:focus-visible {
   line-height: 1.6;
   color: var(--ink-chalk);
   word-break: keep-all;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
-.is-browser-workspace:not(.is-browser-workspace-human) .browser-toolbar .browser-btn {
+.browser-view.is-browser-workspace:not(.is-browser-workspace-human) .browser-toolbar {
   display: none;
 }
 
@@ -51208,10 +51703,14 @@ button.board-build-failure-part:focus-visible {
   outline: none;
   background: none;
   padding: 0;
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-ui);
   font-weight: 600;
   line-height: 1.1;
+}
+
+.browser-markup-text:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 1px;
 }
 
 .browser-markup-dock {
@@ -51223,13 +51722,17 @@ button.board-build-failure-part:focus-visible {
   align-items: center;
   gap: var(--space-2);
   pointer-events: none;
+  /* 팝오버 폭의 기준: 창이 아니라 이 판(분할 판도)의 너비. */
+  container-type: inline-size;
 }
 
 .browser-markup-bar,
 .browser-markup-confirm {
   pointer-events: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: calc(100% - var(--space-4));
   gap: 4px;
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius);
@@ -51289,7 +51792,7 @@ button.board-build-failure-part:focus-visible {
   gap: 4px;
   display: inline-flex;
   align-items: center;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
 }
 
@@ -51302,6 +51805,7 @@ button.board-build-failure-part:focus-visible {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
+  max-width: min(260px, calc(100cqi - var(--space-5)));
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -51310,6 +51814,11 @@ button.board-build-failure-part:focus-visible {
   background: var(--surface-abyss);
   padding: var(--space-2);
   box-shadow: var(--shadow-2);
+}
+
+.browser-markup-pop-end .browser-markup-pop {
+  left: auto;
+  right: 0;
 }
 
 .browser-markup-swatches {
@@ -51322,7 +51831,7 @@ button.board-build-failure-part:focus-visible {
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  border: var(--rule-width) solid var(--edge-rule);
+  border: var(--rule-width) solid var(--edge-mark);
   cursor: pointer;
 }
 
@@ -51349,7 +51858,7 @@ button.board-build-failure-part:focus-visible {
   background: none;
   color: var(--ink-chalk);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
@@ -51388,7 +51897,7 @@ button.board-build-failure-part:focus-visible {
   background: var(--surface-well);
   color: var(--ink-chalk);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   cursor: pointer;
 }
 
@@ -54878,10 +55387,10 @@ h4.knowledge-inspector-head::after {
   container: jev / inline-size;
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-3);
   min-width: 0;
   height: 100%;
-  padding: var(--space-5);
+  padding: var(--space-3) var(--space-5);
   overflow: auto;
   color: var(--ink-chalk);
   background: var(--surface-deck);
@@ -54990,12 +55499,12 @@ h4.knowledge-inspector-head::after {
   top: 0;
   z-index: 4;
   height: 0;
-  margin-block-end: calc(-1 * var(--space-4));
+  margin-block-end: calc(-1 * var(--space-3));
 }
 
 .jev-drawer {
   position: absolute;
-  top: calc(-1 * var(--space-5));
+  top: calc(-1 * var(--space-3));
   right: calc(-1 * var(--space-5));
   width: min(var(--jev-drawer-width), calc(100% + var(--space-5)));
   height: var(--jev-drawer-height, 70vh);
@@ -56045,7 +56554,7 @@ h4.knowledge-inspector-head::after {
   font-size: var(--jev-meta-size);
   background: var(--surface-well);
   position: sticky;
-  top: calc(-1 * var(--space-5));
+  top: calc(-1 * var(--space-3));
   z-index: 2;
 }
 
@@ -58622,7 +59131,7 @@ button.jev-token:hover {
   flex-wrap: wrap;
   gap: var(--space-2);
   align-items: center;
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-2) var(--space-4);
   border-bottom: var(--rule-width) solid var(--edge-rule);
 }
 
