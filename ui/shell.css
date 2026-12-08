@@ -877,7 +877,7 @@ kbd {
   /* The layer's own inset, now that the column has none: `gap-0.5 px-2 pt-2
    * pb-1` (SidebarNav.tsx:106). The bottom is the shallow side because the
    * header below brings its own `mt-2`. */
-  gap: 2px;
+  gap: var(--nav-mark-gap);
   padding: var(--space-2) var(--space-2) var(--space-1);
 }
 
@@ -991,11 +991,15 @@ kbd {
  * in each button for a screen reader, clipped and not removed, and the tooltip
  * says them. Folded, never erased: every destination is one press away. */
 :root[data-chat-list="on"] .nav-rows {
-  /* As many columns as marks stand (`fitNavMarks`), 24px a mark at least, not
-   * the narrow fold's 28: nine destinations stand on one line in the default
-   * 280px column and split evenly over two only narrower. Tracks for every
-   * width that fits left those past the last mark empty. */
-  grid-template-columns: repeat(var(--nav-mark-columns, auto-fill), minmax(var(--space-5), 1fr));
+  /* As many columns as marks stand (`fitNavMarks`), 24px a mark with its gap
+   * at least — the pitch WCAG 2.5.8 asks of a target smaller than 24px — not
+   * the narrow fold's 28: all eleven destinations stand on one line in the
+   * default 280px column and split evenly over two only narrower. Tracks for
+   * every width that fits left those past the last mark empty. */
+  grid-template-columns: repeat(
+    var(--nav-mark-columns, auto-fill),
+    minmax(calc(var(--space-5) - var(--nav-mark-gap)), 1fr)
+  );
 }
 
 :root[data-chat-list="on"] .nav-rows > .nav-search,
@@ -1008,6 +1012,25 @@ kbd {
   position: relative;
   justify-content: center;
   padding-inline: 0;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+:root[data-chat-list="on"] .nav-row .icon {
+  color: var(--ink-mist);
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+:root[data-chat-list="on"] .nav-row:is(:hover, :focus-visible, [aria-pressed="true"], [aria-current="page"]) .icon {
+  color: var(--ink-chalk);
+}
+
+:root[data-chat-list="on"] .nav-row[aria-pressed="true"] {
+  background: var(--row-active);
+  color: var(--ink-chalk);
 }
 
 :root[data-chat-list="on"] .nav-row > span:not(.nav-badge, .nav-new) {
@@ -1177,10 +1200,39 @@ kbd {
   .vault-live[data-state="working"] > .vault-live-mark {
     animation: none;
   }
+
+  .chat-group[data-group="today"] > .chat-group-head > .chat-group-count::after {
+    transition: none;
+  }
 }
 
 .chat-group-count {
   font-variant-numeric: tabular-nums;
+}
+
+.chat-group[data-group="today"] > .chat-group-head > .chat-group-count {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.chat-group[data-group="today"] > .chat-group-head > .chat-group-count::after {
+  content: "";
+  width: calc(var(--space-2) - var(--rule-width) * 2);
+  height: calc(var(--space-2) - var(--rule-width) * 2);
+  border-radius: 50%;
+  background: var(--signal-done);
+  opacity: 0;
+  transform: scale(0.5);
+  pointer-events: none;
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+.chat-group[data-group="today"] > .chat-group-head.has-unread > .chat-group-count::after {
+  opacity: 1;
+  transform: scale(1);
 }
 
 .chat-group-chevron {
@@ -1283,6 +1335,14 @@ kbd {
 
 .chat-row[data-said="waiting"] .chat-row-word {
   color: var(--signal-you);
+}
+
+.chat-row[data-wait-kind="failed"] .chat-row-word {
+  color: var(--signal-halt);
+}
+
+.chat-row[data-wait-kind="paused"] .chat-row-word {
+  color: var(--signal-wait);
 }
 
 .chat-row-act {

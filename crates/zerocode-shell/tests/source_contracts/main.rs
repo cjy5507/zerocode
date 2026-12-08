@@ -7,6 +7,7 @@ mod ask_popup;
 mod beat_lock_order;
 mod board_now;
 mod board_schedule;
+mod bots;
 mod browser_route;
 mod browser_workspace;
 mod bundle_resources;
@@ -481,6 +482,7 @@ mod tests {
                         "explorer_policy.rs"
                             | "crash.rs" | "crumbs.rs" | "hang_watchdog.rs" | "hang_sample.rs"
                             | "artifact_runtime.rs"
+                            | "bots_runtime.rs"
                             | "preference_runtime.rs"
                             // t-2733: the checks numbers/memory/cache file
                             // tests its LRU and its change fence beside them.
@@ -12129,7 +12131,12 @@ mod tests {
     #[test]
     fn no_catalog_key_is_shipped_unused() {
         let window = window_source();
-        let markup = include_str!("../../../../ui/index.html");
+        // The Bots window (`ui/bots/`) speaks from these catalogs too: its
+        // markup and its script ask for keys the way this window's do.
+        let markup = concat!(
+            include_str!("../../../../ui/index.html"),
+            include_str!("../../../../ui/bots/index.html")
+        );
         let code = strip_comments(window);
 
         let mut named: Vec<&str> = Vec::new();
@@ -12158,6 +12165,7 @@ mod tests {
         for block in &blocks {
             callers = callers.replace(block.as_str(), "");
         }
+        callers.push_str(&strip_comments(include_str!("../../../../ui/bots/bots.js")));
         // Each workspace action names its own key inside its own t() call, so
         // the Korean fallback never stands on a line without one; the row's
         // name must be the key's, or a button would ask for another's words.
@@ -12298,7 +12306,12 @@ mod tests {
     #[test]
     fn every_key_the_window_asks_for_is_translated() {
         let window = window_source();
-        let markup = include_str!("../../../../ui/index.html");
+        // The Bots window (`ui/bots/`) speaks from these catalogs too: its
+        // markup and its script ask for keys the way this window's do.
+        let markup = concat!(
+            include_str!("../../../../ui/index.html"),
+            include_str!("../../../../ui/bots/index.html")
+        );
         let code = strip_comments(window);
 
         /// A catalog line names a key when its quoted head is followed by a
@@ -12337,6 +12350,7 @@ mod tests {
             let block = catalog_block(&code, language).to_string();
             callers = callers.replace(&block, "");
         }
+        callers.push_str(&strip_comments(include_str!("../../../../ui/bots/bots.js")));
         assert!(
             !callers.contains("\"app.shortcuts\":"),
             "the catalog blocks were not removed, so this gate is measuring nothing"
@@ -38506,17 +38520,28 @@ mod tests {
         // What the vendor wrote beside that file about the helper is found from the
         // same path, opened by the opener every file the window owns is opened by
         // (a link, a pipe or a swapped file answers nothing, and the handle's own size
-        // is checked), and read only up to its bound.
+        // is checked), and read only up to its bound — Claude Code's sidecar up to its
+        // few words, zo's record up to zo's own bound, and the record zo's model is
+        // read from down the same one road.
         let about = block_after(shipped, "fn helper_about(");
+        let beside = block_after(shipped, "fn read_beside(");
+        let record = block_after(shipped, "fn helper_record_beside(");
         assert!(
             reading.contains("log.about = helper_about(&path);")
-                && about.contains("crate::durable_file::open_plain_file(&beside)")
-                && about.contains("file.metadata().ok()?.len() > HELPER_ABOUT_BYTES")
-                && about.contains("std::io::Read::take(file, HELPER_ABOUT_BYTES)")
-                && !about.contains("File::open(")
-                && !about.contains("symlink_metadata"),
-            "the helper's sidecar is looked at by path and then opened by it, or read without its \
-             bound:\n{about}"
+                && about.contains("\"agentType\", HELPER_ABOUT_BYTES")
+                && about.contains("\"subagentType\", HELPER_RECORD_CAP")
+                && about.contains("read_beside(&transcript.with_file_name(beside), bound)")
+                && beside.contains("crate::durable_file::open_plain_file(beside)")
+                && beside.contains("file.metadata().ok()?.len() > bound")
+                && beside.contains("std::io::Read::take(file, bound)")
+                && record.contains("read_beside(&path, HELPER_RECORD_CAP)")
+                && [&about, &beside, &record].iter().all(|block| {
+                    !block.contains("File::open(")
+                        && !block.contains("symlink_metadata")
+                        && !block.contains("std::fs::read(")
+                }),
+            "a file a vendor keeps beside a helper's transcript is looked at by path and then \
+             opened by it, or read without its bound:\n{about}\n{beside}\n{record}"
         );
         // A file its CLI writes as one document is read whole, by step, down
         // the document road — chosen by the shape of the store row that keeps

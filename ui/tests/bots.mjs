@@ -1,0 +1,981 @@
+/* End-to-end Playwright verification for ZeroCode Bots UI (`ui/bots/index.html`):
+ * 1. Single-IPC `bots_bootstrap` without waterfall fetches
+ * 2. Bot creation modal (`snake_case` payload, account/model/effort cascade, cute SVG)
+ * 3. 10,000-message virtualization DOM cap (`mounted <= 120`) + smooth scroll
+ * 4. Peer relay (`MAX_PEER_REPLIES = 2`), Take Control (`zerocode-hand: person`), docs save
+ * 5. Dark, light, and 390px responsive overflow + 0 console/page errors + screenshots
+ * 6. The main window (`ui/index.html`) on the window suites' own backend: its Bots button, 0 page errors
+ *
+ *   node ui/tests/bots.mjs
+ */
+
+import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createWindowServer, openWindowTestPage } from "./window-boot.mjs";
+
+const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SCREENSHOT_DIR = process.env.BOTS_SCREENSHOT_DIR || join(tmpdir(), "zerocode-bots-screenshots");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
+
+async function loadChromium() {
+  const require = createRequire(import.meta.url);
+  let entry;
+  try {
+    entry = require.resolve("playwright");
+  } catch {
+    const root = await new Promise((done) => {
+      const npm = spawn("npm", ["root", "-g"], { stdio: ["ignore", "pipe", "ignore"] });
+      let out = "";
+      npm.stdout.on("data", (chunk) => (out += chunk));
+      npm.on("close", () => done(out.trim()));
+      npm.on("error", () => done(""));
+    });
+    entry = require.resolve(resolve(root, "playwright"));
+  }
+  return require(entry).chromium;
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
+}
+
+/* The review items' checks (12-08, 1.1.200) are gathered rather than thrown, so a run against a tree
+ * without one of the fixes names every item that fails, not only the first. */
+const failed = [];
+function expect(cond, msg) {
+  if (!cond) failed.push(msg);
+}
+
+async function main() {
+  await mkdir(SCREENSHOT_DIR, { recursive: true });
+  const chromium = await loadChromium();
+
+  const server = createServer(async (req, res) => {
+    try {
+      const cleanPath = (req.url || "/").split("?")[0].replace(/^\/+/, "");
+      const rel = cleanPath || "bots/index.html";
+      const filePath = resolve(UI_ROOT, rel);
+      if (!filePath.startsWith(UI_ROOT)) {
+        res.writeHead(403).end();
+        return;
+      }
+      const data = await readFile(filePath);
+      res.writeHead(200, { "Content-Type": MIME[extname(filePath)] || "application/octet-stream" });
+      res.end(data);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}/bots/index.html`;
+
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+  });
+  page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+  await page.addInitScript(() => {
+    window.__ALLOW_SYNTHETIC_TESTS__ = true;
+    const state = {
+      counts: {},
+      createdPayloads: [],
+      personHeadersSeen: [],
+      relayCount: 0,
+      docs: {
+        "bot-research": {
+          bot_id: "bot-research",
+          role_md: "# Research Bot\nVerify hypotheses against real code before answering.",
+          memory_md: "## Confirmed Facts\n- ZeroCode uses snake_case everywhere.\n\n## Active Decisions\n- Multiplex codex app-server threads.\n\n## Open Threads\n",
+          role_bytes: 73,
+          memory_bytes: 121,
+          cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+        },
+        "bot-reviewer": {
+          bot_id: "bot-reviewer",
+          role_md: "# Reviewer Bot\nCheck security, memory ceilings, and Windows parity.",
+          memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+          role_bytes: 68,
+          memory_bytes: 55,
+          cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+        },
+      },
+      bootstrap: {
+        registry: {
+          schema_version: 1,
+          bots: [
+            {
+              id: "bot-research",
+              name: "Research Bot",
+              summary: "Explores repos & benchmarks performance.",
+              appearance: { shape: "cloud", palette: "sky", mood: "idle" },
+              binding: { provider: "claude", account_id: "profile-c1", model: "claude-sonnet-4", effort: "high" },
+              workspace_path: "/Users/dev/acme",
+              created_at_ms: 1700000000000,
+              updated_at_ms: 1700000000000,
+            },
+            {
+              id: "bot-reviewer",
+              name: "Reviewer Bot",
+              summary: "Audits diff quality and leaks.",
+              appearance: { shape: "catbot", palette: "violet", mood: "idle" },
+              binding: { provider: "codex", account_id: "profile-a1", model: "gpt-6.2-astra", effort: "high" },
+              workspace_path: "/Users/dev/acme",
+              created_at_ms: 1700000001000,
+              updated_at_ms: 1700000001000,
+            },
+          ],
+        },
+        accounts: [
+          { provider: "codex", id: "profile-a1", short_id: "p…a1", label: "Work Codex", signed_in: true, active: true },
+          { provider: "claude", id: "profile-c1", short_id: "p…c1", label: "Team Claude", signed_in: true, active: true },
+          { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
+        ],
+        lineup: {
+          codex: [
+            { provider: "openai", id: "gpt-6.2-astra", efforts: ["low", "medium", "high"] },
+            { provider: "openai", id: "gpt-6-astra", efforts: ["medium", "high"] },
+          ],
+          claude: [
+            { provider: "anthropic", id: "claude-sonnet-4", efforts: ["medium", "high", "max"] },
+            { provider: "anthropic", id: "claude-opus-4", efforts: ["low", "medium", "high", "max"] },
+          ],
+        },
+        active_channel_id: "ch-main",
+        channels: ["ch-main", "arch-review"],
+        recent_page: {
+          messages: [
+            {
+              seq: 1,
+              channel_id: "ch-main",
+              sender_id: "bot-research",
+              kind: "bot",
+              text: "Ready in warm dual-window mode with zero idle CLI processes.",
+              reply_to_seq: null,
+              created_at_ms: 1700000002000,
+            },
+          ],
+          next_before_offset: null,
+          has_more: false,
+        },
+        moods: { "bot-research": "idle", "bot-reviewer": "idle" },
+        approvals: [
+          {
+            id: "appr-1",
+            bot_id: "bot-research",
+            channel_id: "ch-main",
+            tool: "browser",
+            summary: "Example login page requires confirmation or Take Control.",
+            created_at_ms: 1700000003000,
+            status: "pending",
+          },
+        ],
+        routines: [
+          {
+            spec: {
+              id: "r-init-1",
+              bot_id: "bot-research",
+              channel_id: "ch-main",
+              prompt: "Check flaky CI build",
+              interval_ms: 900000,
+              enabled: true,
+            },
+            next_run_ms: 1700000900000,
+            last_run_ms: 1700000000000,
+            consecutive_failures: 10,
+            paused_for_fatigue: true,
+          },
+        ],
+        runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
+      },
+      sendDelayMs: 0,
+      // The person's ZeroCode settings as `settings_snapshot` answers them: the window's theme and language.
+      settings: { theme: "dark", locale: "ko", system_locale: "ko" },
+    };
+
+    window.__TEST_STATE__ = state;
+    window.__BOTS_BRIDGE__ = {
+      async listen(eventName, cb) {
+        if (eventName === "bots:delta") state.deltaListener = cb;
+        if (eventName === "settings:changed") state.settingsListener = cb;
+        return () => {};
+      },
+      async invoke(cmd, args = {}, opts = {}) {
+        state.counts[cmd] = (state.counts[cmd] || 0) + 1;
+        if (opts?.headers?.["zerocode-hand"]) {
+          state.personHeadersSeen.push({ cmd, hand: opts.headers["zerocode-hand"] });
+        }
+        switch (cmd) {
+          case "bots_bootstrap":
+            return structuredClone(state.bootstrap);
+          case "settings_snapshot":
+            return structuredClone(state.settings);
+          case "bots_read_docs":
+            return state.docs[args.bot_id] || {
+              bot_id: args.bot_id,
+              role_md: `# ${args.bot_id}\nRole anchor`,
+              memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+              role_bytes: 24,
+              memory_bytes: 55,
+              cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+            };
+          case "bots_save_docs": {
+            const payload = {
+              bot_id: args.bot_id,
+              role_md: args.role_md,
+              memory_md: args.memory_md,
+              role_bytes: new TextEncoder().encode(args.role_md).length,
+              memory_bytes: new TextEncoder().encode(args.memory_md).length,
+              cursor: { last_role_hash: 1, last_memory_hash: 2, compaction_epoch: 0 },
+            };
+            state.docs[args.bot_id] = payload;
+            return payload;
+          }
+          case "bots_create": {
+            if (args.draft.id === "dup-bot") {
+              throw new Error("duplicate bot id `dup-bot`");
+            }
+            state.createdPayloads.push(args.draft);
+            const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
+            state.docs[created.id] = {
+              bot_id: created.id,
+              role_md: args.draft.role_md,
+              memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+              role_bytes: args.draft.role_md.length,
+              memory_bytes: 55,
+              cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+            };
+            return created;
+          }
+          case "bots_send_message": {
+            if (state.sendDelayMs > 0) {
+              await new Promise((r) => setTimeout(r, state.sendDelayMs));
+            }
+            state.relayCount = 0;
+            const now = Date.now();
+            const botMsg = {
+              seq: now + 1,
+              channel_id: args.channel_id,
+              sender_id: args.bot_id,
+              kind: "bot",
+              text: `[${args.bot_id}] live wire reply to: ${args.text}`,
+              reply_to_seq: now,
+              created_at_ms: now + 1,
+            };
+            // Simulate real Tauri event race: live_text streaming then turn_completed BEFORE IPC resolves
+            if (state.deltaListener) {
+              state.deltaListener({
+                kind: "turn_streaming",
+                bot_id: args.bot_id,
+                channel_id: args.channel_id,
+                mood: "working",
+                live_text: "Checking workspace...",
+                runtime_budget: state.bootstrap.runtime_budget,
+              });
+              state.deltaListener({
+                kind: "turn_completed",
+                bot_id: args.bot_id,
+                channel_id: args.channel_id,
+                mood: "responded",
+                message: botMsg,
+                runtime_budget: state.bootstrap.runtime_budget,
+              });
+            }
+            return {
+              human_message: {
+                seq: now,
+                channel_id: args.channel_id,
+                sender_id: "person",
+                kind: "human",
+                text: args.text,
+                reply_to_seq: null,
+                created_at_ms: now,
+              },
+              bot_message: botMsg,
+              binding_mode: "multiplexed",
+              reanchored: Boolean(args.force_reanchor),
+              dynamic_memory_sent: Boolean(args.force_reanchor),
+            };
+          }
+          case "bots_delete":
+            return null;
+          case "bots_channel_page": {
+            const messages =
+              args.channel_id === "arch-review"
+                ? [
+                    {
+                      seq: 901,
+                      channel_id: "arch-review",
+                      sender_id: "bot-reviewer",
+                      kind: "bot",
+                      text: "Shared session room #arch-review ready for all bots.",
+                      reply_to_seq: null,
+                      created_at_ms: 1700000090000,
+                    },
+                  ]
+                : structuredClone(state.bootstrap.recent_page.messages);
+            return { messages, next_before_offset: null, has_more: false };
+          }
+          case "bots_peer_reply": {
+            state.lastPeerArgs = args;
+            if (state.relayCount >= 2) {
+              return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: "BudgetExhausted" };
+            }
+            state.relayCount += 1;
+            const now = Date.now() + state.relayCount;
+            return {
+              allowed: true,
+              reply_index: state.relayCount,
+              is_winding_down: state.relayCount === 2,
+              message: {
+                seq: now,
+                channel_id: args.channel_id,
+                sender_id: args.speaker_bot_id,
+                kind: "peer_relay",
+                text: args.text || `@${args.speaker_bot_id} reviewed the shared session context concisely.`,
+                reply_to_seq: null,
+                created_at_ms: now,
+              },
+              deny_reason: null,
+            };
+          }
+          case "bots_take_control":
+            return args.active ? "waiting" : "idle";
+          case "bots_resolve_approval":
+            return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision };
+          case "bots_routine_save": {
+            const rec = {
+              spec: args.spec,
+              next_run_ms: Date.now() + args.spec.interval_ms,
+              last_run_ms: null,
+              consecutive_failures: 0,
+              paused_for_fatigue: false,
+            };
+            state.bootstrap.routines.push(rec);
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "bots_routine_toggle": {
+            state.bootstrap.routines = state.bootstrap.routines.map((r) =>
+              r.spec.id === args.routine_id
+                ? { ...r, spec: { ...r.spec, enabled: args.enabled } }
+                : r,
+            );
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "bots_routine_resume": {
+            state.bootstrap.routines = state.bootstrap.routines.map((r) =>
+              r.spec.id === args.routine_id
+                ? { ...r, paused_for_fatigue: false, consecutive_failures: 0 }
+                : r,
+            );
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "bots_routine_delete": {
+            state.bootstrap.routines = state.bootstrap.routines.filter(
+              (r) => r.spec.id !== args.routine_id,
+            );
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "choose_project": {
+            state.chooseProjectStarts = state.chooseProjectStarts || [];
+            state.chooseProjectStarts.push(args.start ?? null);
+            if (state.holdChooseProject) {
+              return new Promise((resolve) => {
+                state.resolveChooseProject = resolve;
+              });
+            }
+            return "/Users/dev/acme";
+          }
+          case "recall_folder_panel":
+            return true;
+          case "cancel_folder_panel":
+            if (state.resolveChooseProject) {
+              const r = state.resolveChooseProject;
+              state.resolveChooseProject = null;
+              r(null);
+            }
+            return true;
+          case "focus_ide_window":
+            return null;
+          default:
+            return null;
+        }
+      },
+    };
+  });
+
+  await page.goto(baseUrl, { waitUntil: "networkidle" });
+
+  // Test 1: Single-IPC Bootstrap
+  const bootCounts = await page.evaluate(() => window.__TEST_STATE__.counts);
+  assert(bootCounts.bots_bootstrap === 1, `expected 1 bots_bootstrap IPC, got ${bootCounts.bots_bootstrap}`);
+
+  // Review item 7 (12-08): the window wears the person's ZeroCode theme and language (`settings_snapshot`), read
+  // when it opens and again the moment the person changes one in another ZeroCode window (`settings:changed`, which
+  // reaches it hidden or shown) — not a theme or a language of its own. The machine asks for light here
+  // (Playwright's default scheme) while the person's setting says dark.
+  const worn = () =>
+    page.evaluate(() => ({
+      theme: document.documentElement.dataset.theme,
+      lang: document.documentElement.lang,
+      newBot: document.getElementById("btn-new-bot").textContent.trim(),
+      themeSwitch: Boolean(document.getElementById("btn-theme")),
+      asked: window.__TEST_STATE__.counts.settings_snapshot || 0,
+    }));
+  // The person changes a setting in another ZeroCode window, and the backend says so.
+  const personSets = (settings) =>
+    page.evaluate((next) => {
+      const state = window.__TEST_STATE__;
+      state.settings = next;
+      state.settingsListener?.({ event: "settings:changed", payload: { revision: 1, keys: ["theme", "locale"] } });
+    }, settings);
+  // The words on screen are that language's catalog entry; Korean, the source, is written where it is used.
+  const wears = (theme, language) =>
+    page
+      .waitForFunction(
+        ([theme, language]) => {
+          const words =
+            language === "ko"
+              ? "+ 새 봇 만들기"
+              : typeof CATALOG === "object"
+                ? CATALOG[language]?.["bots.newBot"]
+                : null;
+          return (
+            document.documentElement.dataset.theme === theme &&
+            document.documentElement.lang === language &&
+            Boolean(words) &&
+            document.getElementById("btn-new-bot").textContent.trim() === words
+          );
+        },
+        [theme, language],
+        { timeout: 3000 },
+      )
+      .then(
+        () => true,
+        () => false,
+      );
+  const openedIn = await wears("dark", "ko");
+  const atBoot = await worn();
+  expect(
+    openedIn && atBoot.asked >= 1 && !atBoot.themeSwitch,
+    `item 7: the window must open in the person's dark theme and Korean, with no theme switch of its own: ${JSON.stringify(atBoot)}`,
+  );
+  await personSets({ theme: "light", locale: "en", system_locale: "ko" });
+  expect(
+    await wears("light", "en"),
+    `item 7: a change the person makes must be worn at once — light theme and English: ${JSON.stringify(await worn())}`,
+  );
+  // `system` is the machine's, both ways, as in the main window (`applyTheme`, `localeCatalogCode`).
+  await page.emulateMedia({ colorScheme: "dark" });
+  await personSets({ theme: "system", locale: "system", system_locale: "ja" });
+  expect(
+    await wears("dark", "ja"),
+    `item 7: \`system\` must follow the machine's dark scheme and language: ${JSON.stringify(await worn())}`,
+  );
+  await page.emulateMedia({ colorScheme: "light" });
+  expect(
+    await wears("light", "ja"),
+    `item 7: under \`system\` the window must turn light with the machine: ${JSON.stringify(await worn())}`,
+  );
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
+  expect(
+    await wears("dark", "ko"),
+    `item 7: the window must come back to the person's dark theme and Korean: ${JSON.stringify(await worn())}`,
+  );
+
+  // Test 2: Create Bot Modal with Account + Model->Effort Cascade + Cute Avatar + Escape close
+  await page.click("#btn-new-bot");
+  const providerOpts = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-provider option")).map((o) => o.value),
+  );
+  assert(!providerOpts.includes("acp"), `create modal should not offer unbacked acp provider: ${JSON.stringify(providerOpts)}`);
+  await page.selectOption("#form-provider", "antigravity");
+  const agyModels = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-model option")).map((o) => o.value),
+  );
+  assert(!agyModels.includes("gpt-6.2-astra"), `antigravity must not fall back to codex models: ${JSON.stringify(agyModels)}`);
+
+  // Review item 6 (12-08): Codex takes no effort from this window (its wire sets the model only), so the
+  // field goes while Codex is chosen and comes back, with its cascade, for a provider that takes one.
+  await page.selectOption("#form-provider", "codex");
+  const codexEffort = await page.evaluate(() => ({
+    fieldHidden: document.getElementById("form-effort-field")?.hidden ?? null,
+    drawn: document.getElementById("form-effort").getClientRects().length > 0,
+  }));
+  expect(
+    codexEffort.fieldHidden === true && codexEffort.drawn === false,
+    `item 6: the create modal offers Codex an effort it never applies: ${JSON.stringify(codexEffort)}`,
+  );
+  await page.selectOption("#form-provider", "claude");
+  const claudeEffortDrawn = await page.evaluate(() => document.getElementById("form-effort").getClientRects().length > 0);
+  expect(claudeEffortDrawn, "item 6: the create modal must offer Claude its efforts");
+  await page.selectOption("#form-model", "claude-sonnet-4");
+  const effortsFirst = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-effort option")).map((o) => o.value),
+  );
+  assert(
+    JSON.stringify(effortsFirst) === JSON.stringify(["medium", "high", "max"]),
+    `expected efforts for claude-sonnet-4, got ${JSON.stringify(effortsFirst)}`,
+  );
+  await page.selectOption("#form-model", "claude-opus-4");
+  const effortsAfterModelChange = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-effort option")).map((o) => o.value),
+  );
+  assert(
+    JSON.stringify(effortsAfterModelChange) === JSON.stringify(["low", "medium", "high", "max"]),
+    `model->effort cascade failed: ${JSON.stringify(effortsAfterModelChange)}`,
+  );
+  await page.selectOption("#form-provider", "codex");
+
+  // Fill form and capture clean modal screenshot before submit
+  await page.fill("#form-bot-id", "bot-architect");
+  await page.fill("#form-bot-name", "Architect Bot");
+  await page.fill("#form-bot-summary", "Keeps architecture deep and fast.");
+  await page.selectOption("#form-shape", "sprout");
+  await page.selectOption("#form-palette", "emerald");
+  await page.selectOption("#form-account", "profile-a1");
+  await page.selectOption("#form-model", "gpt-6.2-astra");
+  await page.click("#btn-pick-workspace");
+  await page.waitForFunction(() => document.getElementById("workspace-folder-name")?.textContent === "acme");
+  const folderDisplayState = await page.evaluate(() => ({
+    name: document.getElementById("workspace-folder-name")?.textContent,
+    path: document.getElementById("workspace-folder-path")?.textContent,
+    clearHidden: document.getElementById("btn-clear-workspace")?.hidden,
+  }));
+  assert(
+    folderDisplayState.name === "acme" &&
+      folderDisplayState.path === "/Users/dev/acme" &&
+      folderDisplayState.clearHidden === false,
+    `folder picker display mismatch: ${JSON.stringify(folderDisplayState)}`,
+  );
+  await page.waitForTimeout(100);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-modal-1440.png"), fullPage: false });
+
+  // Test Escape closes modal cleanly, then re-open & submit
+  await page.keyboard.press("Escape");
+  const modalHiddenAfterEsc = await page.evaluate(() => document.getElementById("bot-modal").hidden);
+  assert(modalHiddenAfterEsc === true, "Escape should close bot modal");
+
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-id", "dup-bot");
+  await page.fill("#form-bot-name", "Duplicate Test");
+  await page.fill("#form-bot-summary", "Triggers error.");
+  await page.click("#btn-submit-bot");
+  await page.waitForFunction(() => !document.getElementById("modal-error").hidden);
+  const modalErrText = await page.textContent("#modal-error");
+  assert(modalErrText.includes("duplicate bot id"), `expected inline modal error, got ${modalErrText}`);
+
+  await page.fill("#form-bot-id", "bot-architect");
+  await page.fill("#form-bot-name", "Architect Bot");
+  await page.fill("#form-bot-summary", "Keeps architecture deep and fast.");
+  await page.selectOption("#form-shape", "sprout");
+  await page.selectOption("#form-palette", "emerald");
+  await page.selectOption("#form-provider", "codex");
+  await page.selectOption("#form-account", "profile-a1");
+  await page.selectOption("#form-model", "gpt-6.2-astra");
+  await page.click("#btn-pick-workspace");
+  await page.waitForFunction(() => document.getElementById("workspace-folder-name")?.textContent === "acme");
+  await page.click("#btn-clear-workspace");
+  const clearedHidden = await page.evaluate(() => document.getElementById("btn-clear-workspace")?.hidden);
+  assert(clearedHidden === true, "clear button should hide after clearing selected folder");
+
+  // While choose_project dialog is open, #folder-picking-strip shows recall & cancel controls.
+  await page.evaluate(() => { window.__TEST_STATE__.holdChooseProject = true; });
+  await page.click("#btn-pick-workspace");
+  await page.waitForFunction(() => document.getElementById("folder-picking-strip")?.hidden === false);
+  await page.click("#btn-recall-folder");
+  await page.click("#btn-cancel-folder");
+  await page.waitForFunction(() => document.getElementById("folder-picking-strip")?.hidden === true);
+  await page.evaluate(() => { window.__TEST_STATE__.holdChooseProject = false; });
+
+  await page.click("#btn-folder-display");
+  await page.waitForFunction(() => document.getElementById("workspace-folder-name")?.textContent === "acme");
+  await page.click("#btn-submit-bot");
+  await page.waitForSelector(".bots-list > li:nth-child(3) .bots-item");
+
+  const created = await page.evaluate(() => window.__TEST_STATE__.createdPayloads[0]);
+  const countsAfterModal = await page.evaluate(() => window.__TEST_STATE__.counts);
+  const pickCount = countsAfterModal.choose_project || 0;
+  assert(
+    pickCount >= 3 &&
+      (countsAfterModal.recall_folder_panel || 0) >= 1 &&
+      (countsAfterModal.cancel_folder_panel || 0) >= 1,
+    `expected choose_project + recall/cancel panel calls, got ${JSON.stringify(countsAfterModal)}`,
+  );
+  assert(created.binding.account_id === "profile-a1", "snake_case account_id must persist");
+  assert(created.binding.model === "gpt-6.2-astra", "selected model must persist");
+  expect(created.binding.effort === null, `item 6: a Codex bot is saved with an effort: ${JSON.stringify(created.binding)}`);
+  assert(created.workspace_path === "/Users/dev/acme", "workspace_path must persist");
+  assert(created.appearance.shape === "sprout", "selected character shape must persist");
+
+  // Test 4 (run before bulk messages): Composer Enter-to-send + seq dedup + Peer Relay + Take Control + Docs Save + 2-step delete
+  const beforeSendCount = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+  await page.fill("#composer-input", "Inspect memory budget");
+  await page.press("#composer-input", "Enter");
+  await page.waitForFunction((prev) => window.__BOTS_DEBUG__.getMessageCount() === prev + 2, beforeSendCount);
+  await page.waitForTimeout(60);
+  const afterSendCount = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+  assert(
+    afterSendCount === beforeSendCount + 2,
+    `expected +2 msgs (deduped bots:delta + IPC reply), got ${beforeSendCount} -> ${afterSendCount}`,
+  );
+  const liveHidden = await page.evaluate(() => document.getElementById("live-stream-banner").hidden);
+  assert(liveHidden === true, "live stream banner should hide on turn_completed");
+  await page.click("#btn-peer-relay");
+  const lastPeerTextArg = await page.evaluate(() => window.__TEST_STATE__.lastPeerArgs?.text);
+  assert(lastPeerTextArg === "", `peer relay button must pass empty text for real backend context generation, got ${JSON.stringify(lastPeerTextArg)}`);
+  await page.click("#btn-peer-relay");
+  const relayText2 = await page.textContent("#relay-status-pill");
+  await page.click("#btn-peer-relay");
+  const relayText3 = await page.textContent("#relay-status-pill");
+  assert(relayText3.includes("BudgetExhausted"), `expected BudgetExhausted on 3rd relay, got ${relayText3}`);
+
+  // Test Shared Rooms switching + @mention chip insertion
+  await page.click('.bots-mention-chip:has-text("@bot-reviewer")');
+  const composerAfterChip = await page.inputValue("#composer-input");
+  assert(composerAfterChip.includes("@bot-reviewer "), `mention chip click should insert @bot-reviewer, got ${composerAfterChip}`);
+  await page.fill("#composer-input", "");
+
+  await page.click('.bots-channel-btn[data-channel-id="arch-review"]');
+  await page.waitForFunction(() => document.querySelector(".bots-msg-text")?.textContent?.includes("#arch-review"));
+  await page.click('.bots-channel-btn[data-channel-id="ch-main"]');
+  await page.waitForFunction(() => document.querySelector(".bots-msg-text")?.textContent?.includes("warm dual-window mode"));
+
+  // Test cross-channel isolation: delta for #arch-review while viewing #ch-main must not leak into stage/banner
+  const countBeforeOtherDelta = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+  await page.evaluate(() => {
+    window.__TEST_STATE__.deltaListener({
+      kind: "turn_streaming",
+      channel_id: "arch-review",
+      bot_id: "bot-reviewer",
+      mood: "working",
+      live_text: "Background room streaming",
+    });
+    window.__TEST_STATE__.deltaListener({
+      kind: "turn_completed",
+      channel_id: "arch-review",
+      bot_id: "bot-reviewer",
+      mood: "responded",
+      message: {
+        seq: 88888,
+        channel_id: "arch-review",
+        sender_id: "bot-reviewer",
+        kind: "bot",
+        text: "Should stay in arch-review only.",
+        created_at_ms: Date.now(),
+      },
+    });
+  });
+  await page.waitForTimeout(80);
+  const leakCheck = await page.evaluate(() => ({
+    msgCount: window.__BOTS_DEBUG__.getMessageCount(),
+    bannerHidden: document.getElementById("live-stream-banner").hidden,
+  }));
+  assert(
+    leakCheck.msgCount === countBeforeOtherDelta && leakCheck.bannerHidden === true,
+    `cross-channel delta leaked into active room: ${JSON.stringify({ countBeforeOtherDelta, leakCheck })}`,
+  );
+
+  // Test composer in-flight double-submit lock
+  await page.evaluate(() => { window.__TEST_STATE__.sendDelayMs = 140; });
+  const sendsBeforeLock = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
+  await page.fill("#composer-input", "Locked turn once");
+  await page.click("#btn-send");
+  const whileSending = await page.evaluate(() => {
+    document.getElementById("composer-input").value = "Duplicate attempt";
+    document.getElementById("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    return {
+      btnDisabled: document.getElementById("btn-send").disabled,
+      callsNow: window.__TEST_STATE__.counts.bots_send_message || 0,
+    };
+  });
+  assert(whileSending.btnDisabled === true && whileSending.callsNow === sendsBeforeLock + 1, `double-submit lock failed: ${JSON.stringify(whileSending)}`);
+  await page.waitForFunction(() => document.getElementById("btn-send").disabled === false);
+  await page.evaluate(() => { window.__TEST_STATE__.sendDelayMs = 0; });
+
+  // Test routine fatigue badge, pause/enable toggle, resume, and delete (person-only)
+  const fatigueVisible = await page.evaluate(() => Boolean(document.querySelector(".bots-routine-badge")));
+  assert(fatigueVisible, "fatiguePaused badge should render on fatigued routine");
+  await page.click(".bots-routine-card .bots-routine-actions button:nth-child(2)");
+  await page.waitForFunction(() => document.querySelector(".bots-routine-card")?.classList.contains("is-disabled"));
+  await page.click(".bots-routine-card .bots-routine-actions button:nth-child(1)");
+  await page.waitForFunction(() => !document.querySelector(".bots-routine-card")?.classList.contains("is-fatigued"));
+  await page.click(".bots-routine-card .bots-routine-actions .bots-btn-danger");
+  await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 0);
+  // Stood up from the form, a routine runs with nobody watching: the person's hand saves it (review item 5).
+  await page.fill("#routine-prompt", "Check the nightly build");
+  await page.press("#routine-prompt", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);
+
+  await page.click("#btn-take-control");
+  const takePressed = await page.getAttribute("#btn-take-control", "aria-pressed");
+  assert(takePressed === "true", "Take Control toggle should press");
+
+  await page.fill("#doc-role-md", "# Architect Bot\nNever drop bounds checks.");
+  await page.click("#btn-save-docs");
+  const saveAck = await page.textContent("#inspector-feedback");
+  assert(saveAck.length > 0, "expected docs save feedback");
+
+  const handRecords = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen);
+  assert(
+    handRecords.some((r) => r.cmd === "bots_send_message" && r.hand === "person") &&
+      handRecords.some((r) => r.cmd === "bots_take_control" && r.hand === "person") &&
+      handRecords.some((r) => r.cmd === "bots_routine_resume" && r.hand === "person") &&
+      handRecords.some((r) => r.cmd === "bots_routine_delete" && r.hand === "person"),
+    "person-only commands must carry zerocode-hand=person",
+  );
+  // Review item 5 (12-08): a turn a relay starts and a routine stood up or switched on are the person's too.
+  for (const cmd of ["bots_peer_reply", "bots_routine_toggle", "bots_routine_save"]) {
+    expect(
+      handRecords.some((r) => r.cmd === cmd && r.hand === "person"),
+      `item 5: \`${cmd}\` must carry zerocode-hand=person: ${JSON.stringify(handRecords)}`,
+    );
+  }
+
+  // Issue j (12-08): a turn the person took over is kept as a handoff with no words of its own, and the window
+  // says it in the person's language — the transcript holds no sentence fixed in one.
+  await page.evaluate(() => {
+    const now = Date.now() + 1000;
+    window.__TEST_STATE__.deltaListener({
+      kind: "turn_completed",
+      channel_id: "ch-main",
+      bot_id: "bot-research",
+      mood: "responded",
+      message: {
+        seq: now,
+        channel_id: "ch-main",
+        sender_id: "bot-research",
+        kind: "system_handoff",
+        text: "",
+        reply_to_seq: null,
+        created_at_ms: now,
+      },
+    });
+  });
+  const handoffSaid = await page
+    .waitForFunction(
+      () =>
+        [...document.querySelectorAll(".bots-msg-text")].some(
+          (node) => node.textContent === "사용자가 직접 제어를 넘겨받았습니다.",
+        ),
+      null,
+      { timeout: 3000 },
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  expect(handoffSaid, "issue j: a handoff row must say, in the person's language, that the person took control");
+
+  // Round 3, item 5 (12-08): a turn that did not run keeps its fixed reason alone, and the window says it in the
+  // person's language — never the text its row holds, which an older build filled with the CLI's diagnostic.
+  await page.evaluate(() => {
+    const now = Date.now() + 2000;
+    const said = ["account", "agy exited with status 1: signed in as person.private@example.org"];
+    said.forEach((text, at) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "peer_turn_failed",
+        channel_id: "ch-main",
+        bot_id: "bot-research",
+        mood: "failed",
+        message: {
+          seq: now + at,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "turn_failed",
+          text,
+          reply_to_seq: null,
+          created_at_ms: now + at,
+        },
+      });
+    });
+  });
+  const failedSaid = await page
+    .waitForFunction(
+      () => {
+        const rows = [...document.querySelectorAll(".bots-msg-text")].map((node) => node.textContent);
+        return (
+          rows.includes("이 차례는 돌지 않았습니다. 봇에 묶인 계정이 지금 쓰는 계정으로 확인되지 않았습니다.") &&
+          rows.includes("이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.") &&
+          !rows.some((row) => row.includes("person.private@example.org"))
+        );
+      },
+      null,
+      { timeout: 3000 },
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  expect(
+    failedSaid,
+    "round 3, item 5: a turn that did not run must be said by the window from its reason, never by the text its row holds",
+  );
+
+  // Dark and light screenshots, each in the person's setting: the window has no theme switch of its own.
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
+  expect(await wears("dark", "ko"), "bots-dark screenshot must be dark theme");
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(240);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-dark-1440.png"), fullPage: false });
+
+  // Light (wait past the 150ms --motion-fast transition so the settled theme renders)
+  await personSets({ theme: "light", locale: "ko", system_locale: "ko" });
+  expect(await wears("light", "ko"), "bots-light screenshot must be light theme");
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-light-1440.png"), fullPage: false });
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
+  await page.waitForTimeout(220);
+
+  // Test 3: 10,000-Message Virtualization DOM Cap & Scroll Smoothness
+  const virtStats = await page.evaluate(async () => {
+    const bulk = Array.from({ length: 10000 }, (_, i) => ({
+      seq: i + 1,
+      channel_id: "ch-main",
+      sender_id: i % 2 === 0 ? "bot-architect" : "person",
+      kind: i % 2 === 0 ? "bot" : "human",
+      text: `Message #${i + 1}: verified bounded DOM virtualization row.`,
+      reply_to_seq: null,
+      created_at_ms: 1700000000000 + i * 1000,
+    }));
+    window.__BOTS_DEBUG__.setBulkMessages(bulk);
+    const vp = window.__BOTS_DEBUG__.getScrollViewport();
+    const waitFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    await waitFrame();
+    const bottomCount = window.__BOTS_DEBUG__.getMountedMessageCount();
+
+    const t0 = performance.now();
+    vp.scrollTop = Math.floor(vp.scrollHeight * 0.5);
+    await waitFrame();
+    const midCount = window.__BOTS_DEBUG__.getMountedMessageCount();
+
+    vp.scrollTop = 0;
+    await waitFrame();
+    const firstBeforeNoop = document.querySelector("#transcript-items > article");
+    vp.dispatchEvent(new Event("scroll"));
+    await waitFrame();
+    const firstAfterNoop = document.querySelector("#transcript-items > article");
+    const sameNodeOnNoop = Boolean(firstBeforeNoop && firstBeforeNoop === firstAfterNoop);
+    const topCount = window.__BOTS_DEBUG__.getMountedMessageCount();
+    const elapsedMs = performance.now() - t0;
+
+    return { bottomCount, midCount, topCount, domMsgNodes: document.querySelectorAll(".bot-msg, .bots-msg").length, sameNodeOnNoop, elapsedMs };
+  });
+
+  assert(
+    virtStats.bottomCount <= 120 && virtStats.midCount <= 120 && virtStats.topCount <= 120 && virtStats.domMsgNodes <= 120 && virtStats.sameNodeOnNoop,
+    `DOM node cap / noop reuse check failed at 10,000 msgs: ${JSON.stringify(virtStats)}`,
+  );
+
+  // Test 5: Responsive 390px mobile overflow check + main & rail drawer screenshots
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const mobileOverflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  assert(
+    mobileOverflow.scrollWidth <= mobileOverflow.innerWidth,
+    `390px horizontal overflow: ${JSON.stringify(mobileOverflow)}`,
+  );
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-390.png"), fullPage: false });
+  await page.click("#btn-toggle-rail");
+  await page.waitForTimeout(180);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-rail-390.png"), fullPage: false });
+  await page.click("#btn-toggle-rail");
+  await page.waitForTimeout(120);
+
+  const desktopOverflow = await (async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(50);
+    return page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+  })();
+  assert(
+    desktopOverflow.scrollWidth <= desktopOverflow.innerWidth,
+    `1440px horizontal overflow: ${JSON.stringify(desktopOverflow)}`,
+  );
+
+  // Two-step inline delete confirmation test
+  await page.click("#btn-delete-bot");
+  const armed = await page.evaluate(() => ({
+    armedAttr: document.getElementById("btn-delete-bot").dataset.armed,
+    deleteCalls: window.__TEST_STATE__.counts.bots_delete || 0,
+  }));
+  assert(armed.armedAttr === "true" && armed.deleteCalls === 0, `expected armed without deleting: ${JSON.stringify(armed)}`);
+  await page.click("#btn-delete-bot");
+  await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_delete || 0) === 1);
+
+  assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
+
+  // Test 6: Main IDE page (`ui/index.html`) showing the #nav-bots entry button, on the window suites' own backend:
+  // it answers every command the boot asks — the settings snapshot among them — so a page error is a defect here.
+  const { files: ideFiles, origin: ideOrigin } = await createWindowServer();
+  const ideErrors = [];
+  const { page: idePage } = await openWindowTestPage(browser, ideOrigin, {
+    faults: ideErrors,
+    context: { viewport: { width: 1440, height: 900 } },
+  });
+  const navBotsBox = await idePage.evaluate(() => {
+    const el = document.getElementById("nav-bots");
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { width: r.width, height: r.height, hidden: el.hidden };
+  });
+  assert(navBotsBox && navBotsBox.width > 0 && navBotsBox.height > 0 && !navBotsBox.hidden, `IDE #nav-bots missing/invisible: ${JSON.stringify(navBotsBox)}`);
+  await idePage.screenshot({ path: join(SCREENSHOT_DIR, "ide-main-dark-1440.png"), fullPage: false });
+
+  // Issue k (12-08): a Bots window that does not open says why, to the person and not only to the console.
+  const refusal = "bots window refused by the test backend";
+  await idePage.evaluate((reason) => {
+    window.__ANSWER__.open_bots_window = () => Promise.reject(reason);
+  }, refusal);
+  await idePage.click("#nav-bots");
+  const reasonShown = await idePage
+    .waitForFunction((reason) => document.body.innerText.includes(reason), refusal, { timeout: 3000 })
+    .then(
+      () => true,
+      () => false,
+    );
+  expect(reasonShown, "issue k: the Bots button's failure must show its reason");
+  await idePage.close();
+  ideFiles.close();
+  expect(ideErrors.length === 0, `the IDE page raised errors:\n${ideErrors.join("\n")}`);
+
+  await browser.close();
+  server.close();
+
+  if (failed.length > 0) {
+    throw new Error(`ASSERTION FAILED (${failed.length}):\n  ${failed.join("\n  ")}`);
+  }
+
+  console.log(
+    `BOTS_E2E_OK bootstrap=${bootCounts.bots_bootstrap} dom_10k=${JSON.stringify(virtStats)} mobile=${mobileOverflow.scrollWidth}/${mobileOverflow.innerWidth} desktop=${desktopOverflow.scrollWidth}/${desktopOverflow.innerWidth} screenshots=${SCREENSHOT_DIR}`,
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

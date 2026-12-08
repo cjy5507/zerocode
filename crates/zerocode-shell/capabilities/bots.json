@@ -1,0 +1,6 @@
+{
+  "identifier": "bots",
+  "description": "ZeroCode Bots warm secondary window capability. Named strictly to the `bots` webview label so browser panes or untrusted web content never inherit backend IPC grants.",
+  "webviews": ["bots"],
+  "permissions": ["core:default"]
+}

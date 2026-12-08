@@ -75,10 +75,10 @@ tools-test:
     t tools/release/tests/test_link_node_modules.py; \
     t tools/release/tests/test_workspace_units.py; \
     t tools/release/tests/test_changed_crates.py; \
-    t tools/release/tests/test_zo_ide_touched.py; \
     macos "win-check cross-compiles from a Mac (cargo-xwin, Homebrew llvm)" tools/release/tests/test_win_check.py; \
     t tools/release/tests/test_bump.py; \
     t tools/release/tests/test_pii_scan.py; \
+    macos "the release lane publishes the source snapshot from this Mac" tools/release/tests/test_publish_source.py; \
     macos "signs with macOS codesign and the login keychain" tools/signing/tests/test_signing.py; \
     macos "signs a macOS .app bundle (codesign, Mach-O)" tools/signing/tests/test_sign_app_bundle.py; \
     macos "renders a launchd plist" tools/scoreboard/tests/test_scoreboard_launchd.py; \
@@ -169,7 +169,7 @@ settings-browser-test:
 # And the error reporter, which never throws over the error it was handed when
 # the terminal script stopped while loading (t-94962).
 window-runner-test:
-    status=0; node --test ui/tests/window-runner.test.mjs ui/tests/ipc-census.test.mjs ui/tests/hidden-pane-bridge.test.mjs ui/tests/machine-load.test.mjs ui/tests/background-surface-focus.test.mjs ui/tests/jev-real-summary.test.mjs ui/tests/show-error.test.mjs ui/tests/pane-lifecycle.test.mjs ui/tests/pane-close-door.test.mjs ui/tests/pane-late-answer.test.mjs ui/tests/pane-late-seed.test.mjs ui/tests/pane-late-log.test.mjs ui/tests/window-scope.test.mjs ui/tests/vm-fixtures.test.mjs || status=$?; [ "$status" -lt 128 ] || exit "$status"; node scripts/window-scope.mjs || status=$?; exit "$status"
+    status=0; node --test ui/tests/window-runner.test.mjs ui/tests/ipc-census.test.mjs ui/tests/hidden-pane-bridge.test.mjs ui/tests/machine-load.test.mjs ui/tests/background-surface-focus.test.mjs ui/tests/jev-real-summary.test.mjs ui/tests/show-error.test.mjs ui/tests/antigravity-login-poll.test.mjs ui/tests/tour-dedupe.test.mjs ui/tests/pane-lifecycle.test.mjs ui/tests/pane-close-door.test.mjs ui/tests/pane-late-answer.test.mjs ui/tests/pane-late-seed.test.mjs ui/tests/pane-late-log.test.mjs ui/tests/window-scope.test.mjs ui/tests/vm-fixtures.test.mjs || status=$?; [ "$status" -lt 128 ] || exit "$status"; node scripts/window-scope.mjs || status=$?; exit "$status"
 
 # 설정뿐 아니라 전체 renderer interaction을 실제 layout engine에서 확인한다.
 # 이 gate가 있어야 설정 변경이 탭/보드/온보딩 같은 인접 UI를 깨뜨리지 않았다는

@@ -69,14 +69,15 @@ pub use file_tools::sniff_image_mime;
 
 // Public API.
 pub use tool_digest::{configure_tool_digest, ToolDigestMode, TOOL_DIGEST_ENV};
-pub use codegraph_tools::codegraph_cache_path;
+pub use codegraph_tools::{codegraph_cache_path, prune_old_codegraph_caches_under};
 pub use aliases::canonical_tool_name;
 pub use bash_redirect::{dedicated_read_for, redirect_note, redirected_read, DedicatedRead};
 pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
 pub use team_inbox_store::STORE_ENV as TEAM_INBOX_STORE_ENV;
 pub use artifacts::{
-    prune_artifact_files_older_than, prune_artifact_stores_under, read_artifact, store_artifact,
+    prune_artifact_files_in, prune_artifact_stores_under, read_artifact, store_artifact,
+    working_folder_artifact_store,
     ArtifactKind, ArtifactRef,
 };
 pub use context::{
@@ -207,7 +208,7 @@ pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{
     agent_message_source_id,
     agent_worker_is_live, background_completion_matches_session, clear_background_agent,
-    background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
+    background_agent_count, background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
     execute_exit_plan_mode, forget_plan_mode_put_backs, is_background_agent,
     runs_on_the_helper_model,
     reconcile_dead_agent_worker,
