@@ -97,11 +97,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // A credential written, checked or dropped.
     "save_api_router",
     "remove_api_router",
-    "adopt_legacy_judgment_key",
     "save_typesafe_key",
     "remove_typesafe_key",
     "move_settings_secrets",
-    "check_typesafe_key",
     "save_type_value_key",
     "remove_type_value_key",
     "ssh_submit_credential",
@@ -214,7 +212,6 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "delete_diff_note",
     "clear_diff_notes",
     "managed_judgment_remove",
-    "clear_model_connection",
     "set_skip_delete_worktree_confirm",
     "set_skip_delete_automation_confirm",
     "set_skip_close_terminal_with_running_process_confirm",
@@ -237,8 +234,13 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // A program the settings name, started on a terminal as a window of its
     // own (t-124579): the person's open, never an agent's press.
     "open_native_term",
+    // A click on a row of zo's run list asks that zo to open the row
+    // (t-167212): the person's click, never an agent's press.
+    "pane_open_run",
     // ZeroCode Bots human-only mutations & approvals (ZeroCode Bots Phase 2).
+    "bots_auto_generate_draft",
     "bots_delete",
+    "bots_save_docs",
     "bots_send_message",
     "bots_resolve_approval",
     "bots_take_control",
@@ -247,8 +249,20 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // A turn a relay starts, and a routine stood up or switched on to run with
     // nobody watching (review 1.1.200, item 5).
     "bots_peer_reply",
+    "bots_continue_relay",
+    "bots_stop_relay",
+    "bots_queue_enqueue",
+    "bots_queue_cancel",
+    "bots_queue_resume",
+    "bots_queue_clear",
     "bots_routine_save",
     "bots_routine_toggle",
+    // A bot made or changed carries its endpoint, and a key follows that endpoint;
+    // the key put into the keychain and taken out of it is the person's press too.
+    "bots_create",
+    "bots_update",
+    "bots_set_endpoint_api_key",
+    "bots_clear_endpoint_api_key",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a
@@ -279,6 +293,8 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     "type_value_keys",
     "verify_claude_accounts",
     "verify_codex_accounts",
+    // Focuses the IDE and opens its settings pane without reading or changing accounts.
+    "open_ide_accounts_settings",
     // A login the person started, watched or let go of: no credential moves.
     "cli_login_list",
     "cli_login_witness",

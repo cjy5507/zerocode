@@ -10,10 +10,12 @@ pub(crate) mod artifacts;
 pub(crate) mod board;
 pub(crate) mod bots;
 pub(crate) use bots::{
-    bots_bootstrap, bots_channel_page, bots_create, bots_delete, bots_peer_reply, bots_read_docs,
-    bots_resolve_approval, bots_routine_delete, bots_routine_resume, bots_routine_save,
-    bots_routine_toggle, bots_save_docs, bots_send_message, bots_take_control, bots_update,
-    focus_ide_window, open_bots_window,
+    bots_auto_generate_draft, bots_bootstrap, bots_channel_page, bots_continue_relay, bots_create,
+    bots_delete, bots_peer_reply, bots_queue_cancel, bots_queue_clear, bots_queue_enqueue,
+    bots_queue_resume, bots_read_docs, bots_refresh_context, bots_resolve_approval,
+    bots_routine_delete, bots_routine_resume, bots_routine_save, bots_routine_toggle,
+    bots_save_docs, bots_send_message, bots_stop_relay, bots_take_control, bots_update,
+    focus_ide_window, open_bots_window, open_ide_accounts_settings,
 };
 pub(crate) mod build_buttons;
 pub(crate) mod build_order;
@@ -45,8 +47,8 @@ pub(crate) use managed_judgment::{
 #[path = "model_connections.rs"]
 pub(crate) mod model_connection_commands;
 pub(crate) use model_connection_commands::{
-    adopt_legacy_judgment_key, check_model_connection, clear_model_connection, model_connections,
-    remember_judgment_applied, remember_model_connection_check, remember_model_judgment_check,
+    check_model_connection, model_connections, remember_judgment_applied,
+    remember_model_connection_check, remember_model_judgment_check,
     remembered_model_connection_checks, select_coding_model, select_model_connection,
     sync_model_connections, zo_model_list,
 };
@@ -184,24 +186,24 @@ pub(crate) use review::{
 };
 
 pub(crate) use api_routers::{
-    api_router_keys_kept, api_router_presets, api_router_providers, remove_api_router,
-    save_api_router, test_router_connection,
+    api_router_keys_kept, api_router_presets, remove_api_router, save_api_router,
+    test_router_connection,
 };
 
 pub(crate) mod typesafe;
 pub(crate) use typesafe::tidy_decision_store_at_start;
 pub(crate) use typesafe::{
-    builtin_decision_definition, check_typesafe_key, jev_day, jev_review, jev_review_outcome,
-    jev_summary, refresh_summon_lineup, remove_typesafe_key, save_typesafe_key, set_jev_enabled,
-    set_jev_model, set_jev_review_enabled, set_route_classifier, set_summon_profile,
-    typesafe_settings, update_builtin_decision,
+    builtin_decision_definition, jev_day, jev_review, jev_review_outcome, jev_summary,
+    refresh_summon_lineup, remove_typesafe_key, save_typesafe_key, set_jev_enabled,
+    set_jev_review_enabled, set_route_classifier, set_summon_profile, typesafe_settings,
+    update_builtin_decision,
 };
 pub(crate) use typesafe::{
     check_custom_decision, delete_custom_decision, list_custom_decisions, save_custom_decision,
     set_custom_decision_mode, set_custom_hourly_all,
 };
 pub(crate) use typesafe::{
-    judgment_latest_request, judgment_models, preflight_judgment_provider, set_judgment_provider,
+    judgment_latest_request, preflight_judgment_provider, set_judgment_provider,
 };
 
 pub(crate) mod type_value;

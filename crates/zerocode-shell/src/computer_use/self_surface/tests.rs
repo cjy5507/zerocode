@@ -477,6 +477,11 @@ fn deleting_and_registering_a_flow_answer_only_the_persons_hand() {
     answer_only_the_persons_hand(&["flow_delete", "flow_register", "flow_set"]);
 }
 
+#[test]
+fn bots_save_docs_rejects_every_non_person_hand() {
+    answer_only_the_persons_hand(&["bots_save_docs"]);
+}
+
 /// A job that runs with nobody watching is the person's to stand up, to switch
 /// on or off and to run now (2026-11-11). The automation page is no settings
 /// pane and its form holds no secret, so an agent pressing in the window could
@@ -491,6 +496,22 @@ fn saving_switching_and_running_an_automation_answer_only_the_persons_hand() {
         "set_second_brain_weekly_review",
         "approve_automation_flow",
     ]);
+}
+
+/// The window's second wall: the click runs for the person's own hand
+/// and for no other.
+#[test]
+fn only_the_persons_hand_opens_a_run_list_row() {
+    use super::{PERSON_ONLY_COMMANDS, person_only_refusal};
+
+    assert!(PERSON_ONLY_COMMANDS.contains(&"pane_open_run"));
+    for hand in [Some("agent"), Some("none"), Some("program"), Some(""), None] {
+        assert!(
+            person_only_refusal("pane_open_run", hand).is_some(),
+            "ran for {hand:?}"
+        );
+    }
+    assert_eq!(person_only_refusal("pane_open_run", Some("person")), None);
 }
 
 /// Each of `commands` is refused by the window's invoke handler, by name, for

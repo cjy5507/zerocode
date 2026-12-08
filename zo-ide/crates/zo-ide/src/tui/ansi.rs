@@ -521,7 +521,8 @@ const HYPERLINK_START: &str = "\u{1b}]8;;";
 const HYPERLINK_END: &str = "\u{1b}\\";
 
 /// 검사를 마친 링크 주소. 터미널로 나가는 이스케이프 안에 그대로 들어가므로
-/// [`Hyperlink::checked`] 말고는 만들 길이 없다.
+/// [`Hyperlink::checked`] 와 정해진 주소만 만드는 [`Hyperlink::run_row`] 말고는
+/// 만들 길이 없다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hyperlink(Arc<str>);
 
@@ -545,6 +546,17 @@ impl Hyperlink {
             }
         }
         Some(Self(Arc::from(address)))
+    }
+
+    /// The link a row of the run list under the prompt carries, `id` the
+    /// row's helper or shell (t-167212). The window answers a click on it by
+    /// asking this zo, over its channel, to open that row, and types nothing
+    /// into the pane (`zerocode_core::run_link`). An id of any other shape
+    /// has none, and [`Self::checked`] never makes one.
+    #[must_use]
+    pub fn run_row(id: &str) -> Option<Self> {
+        zerocode_core::run_link::is_run_id(id)
+            .then(|| Self(Arc::from(format!("{}{id}", zerocode_core::run_link::SCHEME))))
     }
 
     #[must_use]
@@ -610,6 +622,7 @@ impl Span {
 /// blockquotes with green fg)". 표 헤더 행이 그 두 규칙의 실측이다
 /// (`docs/captures/codex-tui-v0.149.1-table.bin`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each flag says one thing about how the row is laid out, not a state")]
 pub struct Line {
     pub spans: Vec<Span>,
     /// 줄 전체에 깔리는 스타일 — 스팬 스타일이 이것을 `patch` 한다.
@@ -639,6 +652,10 @@ pub struct Line {
     /// the columns from its filler, never a second row (the painter's
     /// rebuild, `fit_to`).
     pub fill: bool,
+    /// A filled row whose words at its start matter more than the ones at
+    /// its end — a turn's verdict before its actions: a narrower screen takes
+    /// the columns from its end first, however long its start is (`fit_to`).
+    pub keeps_lead: bool,
 }
 
 impl Line {
@@ -653,6 +670,7 @@ impl Line {
             wide: false,
             measure: None,
             fill: false,
+            keeps_lead: false,
         }
     }
 
@@ -766,6 +784,7 @@ impl Line {
             wide: self.wide,
             measure: self.measure,
             fill: self.fill,
+            keeps_lead: self.keeps_lead,
         }
     }
 }
