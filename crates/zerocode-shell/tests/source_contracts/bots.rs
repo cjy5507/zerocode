@@ -46,6 +46,10 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_queue_resume",
     "bots_queue_clear",
     "bots_resolve_approval",
+    "bots_cancel_turn",
+    "bots_create_channel",
+    "bots_update_channel_meta",
+    "bots_discussion_round",
     "bots_take_control",
     "bots_routine_save",
     "bots_routine_toggle",
@@ -53,6 +57,7 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_routine_delete",
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
+    "bots_copy_saved_api_key",
 ];
 
 /// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
@@ -227,6 +232,7 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
         "bots_send_message",
         "bots_peer_reply",
         "bots_continue_relay",
+        "bots_discussion_round",
         "bots_stop_relay",
         "bots_queue_enqueue",
         "bots_queue_cancel",
@@ -417,6 +423,246 @@ fn a_bots_wire_turn_launches_as_every_pane_does() {
     assert!(
         launch.contains("codex_accounts::launch_env_holding(config_root)"),
         "a bot's Codex turn goes on without the chosen account's login in the runtime home (`launch_env_holding`)"
+    );
+}
+
+/// An account bot's wire turn is told where the second brain is the way a
+/// pane is: the one name the core keeps, from the one answer the settings
+/// layer publishes (`hooks::second_brain_vault`) — and no other variable of
+/// the pane's. The endpoint bot's isolated `zo` and an Antigravity turn hear
+/// nothing of it: neither road builds an account environment around the vault.
+#[test]
+fn a_wire_turn_is_told_where_the_second_brain_is_and_no_other_road_is() {
+    let code = shipped_bots_cmd();
+    let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
+    assert!(
+        wire_turn.contains("with_second_brain(")
+            && wire_turn.contains("crate::hooks::second_brain_vault()"),
+        "a bot's wire turn is no longer told where the second brain is, or asks somewhere other than the published answer"
+    );
+    let told = block_after(&code, "pub(crate) fn with_second_brain(");
+    assert!(
+        told.contains("zerocode_core::second_brain::VAULT_ENV")
+            && !told.contains("HOOK")
+            && !told.contains("PANE")
+            && !told.contains("TOKEN"),
+        "the wire's launch names the vault by the core's constant and no other pane variable"
+    );
+    assert_eq!(
+        code.matches("with_second_brain(").count(),
+        2,
+        "the vault reaches a launch from one place only: the wire turn"
+    );
+    assert!(
+        !code.contains("ZEROCODE_SECOND_BRAIN"),
+        "cmd/bots.rs spells the vault's variable by hand"
+    );
+    for road in [
+        "fn execute_endpoint_turn(",
+        "fn execute_antigravity_turn(",
+        "pub(crate) fn bot_launch_env(",
+    ] {
+        let body = block_after(&code, road);
+        assert!(
+            !body.contains("second_brain") && !body.contains("VAULT_ENV"),
+            "{road} hands the second brain to a launch that is not an account wire"
+        );
+    }
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    assert!(
+        !runner.contains("second_brain") && !runner.contains("VAULT_ENV"),
+        "the isolated zo's runner reaches for the second brain"
+    );
+}
+
+/// The person's Stop ends a turn and leaves nothing of it behind: no reply in
+/// the room, no failure line, no peer asked to carry on, no queued message
+/// run. Every path a turn runs on asks the one dispatch for it, and each path
+/// ends the stopped turn before it would keep or start anything.
+#[test]
+fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
+    // Read without its line breaks: rustfmt chooses where a long call is cut.
+    let squash = |text: &str| -> String { text.split_whitespace().collect() };
+    let code = shipped_bots_cmd();
+    let dispatch = squash(block_after(&code, "fn execute_bot_turn_for_spec("));
+    assert!(
+        dispatch.contains("state.bots().turn_cancel(channel_id,&bot.id)")
+            && dispatch.matches("cancel.is_cancelled()").count() == 2,
+        "a turn is checked for a Stop before it starts and again as it ends, so a Stop that reached it keeps nothing"
+    );
+
+    let human = block_after(&code, "fn run_human_message_turn(");
+    let branch = "Err(error) if error.is_cancelled() => {";
+    let stopped = squash(block_after(human, branch));
+    assert!(
+        stopped.contains("finish_guard.final_mood=BotMood::Idle;")
+            && stopped.contains("state.bots().finish_relay_window(channel_id,relay.generation);"),
+        "a stopped human turn leaves the bot at rest and frees the room"
+    );
+    for starts in [
+        "append_channel_message(",
+        "start_relay_after_turn(",
+        "run_relay_hops(",
+        "schedule_human_queue_drain(",
+        "finish_relay_and_wake_queue(",
+    ] {
+        assert!(
+            !stopped.contains(starts),
+            "a stopped human turn reaches `{starts}`"
+        );
+    }
+    assert!(
+        stopped.matches("emit_bots_delta(").count() == 1
+            && stopped.contains("kind:\"turn_cancelled\"")
+            && stopped.contains("message:Some(human_msg)")
+            && !stopped.contains("bot_msg"),
+        "a stopped human turn tells the page one thing: the person's own message stands and nothing of the bot's does"
+    );
+    let human = squash(human);
+    let at = |needle: &str| {
+        human
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` left run_human_message_turn"))
+    };
+    assert!(
+        at(&squash(branch)) < at("append_channel_message(state.config_root(),&bot_msg)")
+            && at(&squash(branch)) < at("start_relay_after_turn("),
+        "the stop is told apart before the reply is kept and before a chain starts"
+    );
+
+    for (body, what) in [
+        (block_after(&code, "fn drain_human_queue("), "a queued turn"),
+        (block_after(&code, "fn run_relay_hops("), "a relay hop"),
+    ] {
+        let stopped = body
+            .find("error.is_cancelled()")
+            .unwrap_or_else(|| panic!("{what} never tells a Stop from a failure"));
+        let failed = body
+            .find("failed_turn_line(")
+            .unwrap_or_else(|| panic!("{what} no longer says why a turn did not run"));
+        assert!(
+            stopped < failed,
+            "{what} says a stopped turn failed in the room"
+        );
+    }
+    let routines = squash(block_after(&code, "fn spawn_bots_routine_loop("));
+    assert!(
+        routines.contains("Some(Err(error))iferror.is_cancelled()=>{}"),
+        "a routine run the person stopped is recorded as a failure"
+    );
+    let peer = squash(block_after(&code, "fn peer_reply_turn("));
+    assert!(
+        peer.contains("error.is_cancelled()")
+            && peer.contains("finish_guard.final_mood=BotMood::Idle;"),
+        "a manual peer reply the person stopped is left as a failed turn"
+    );
+
+    // The command itself: the person's press, naming the room and the bot.
+    let command = squash(block_after(&code, "fn bots_cancel_turn("));
+    assert!(
+        command.contains("channel_id:String,")
+            && command.contains("bot_id:String,")
+            && command.contains(".cancel_turn(turn_hand_of(hand),&channel_id,&bot_id)"),
+        "the Stop does not name the turn it ends by its room and its bot"
+    );
+}
+
+/// The wire turn's clock and its answers are kept in one loop that a script
+/// can drive: the 120 s are the turn's own, the 300 s a card may wait are the
+/// person's, and the one-time allow is the only allow it answers.
+#[test]
+fn the_wire_loop_keeps_the_turn_clock_apart_from_the_person_and_answers_one_time_only() {
+    let code = shipped_bots_cmd();
+    let driver = block_after(&code, "pub(crate) fn drive_wire_turn(");
+    assert!(
+        driver.contains("let waiting_since = port.now();")
+            && driver.contains("deadline += port.now().saturating_duration_since(waiting_since);"),
+        "the person's wait is counted against the turn's own clock"
+    );
+    assert!(
+        code.contains("const WIRE_TURN_LIMIT: Duration = Duration::from_secs(120);"),
+        "the turn's own clock is no longer 120 s"
+    );
+    assert!(
+        code.contains("const APPROVAL_LIMIT: Duration = Duration::from_secs(300);"),
+        "a card's wait is no longer 300 s"
+    );
+    let pick = block_after(&code, "pub(crate) fn pick_wire_option(");
+    assert!(
+        !pick.contains("starts_with(")
+            && !pick.contains("or_else(")
+            && !pick.contains("Some(\"allow\""),
+        "an allow is picked by prefix or guessed again"
+    );
+    for answer in ["port.answer(", "session.answer("] {
+        assert!(
+            !block_after(&code, "fn execute_bot_turn_on_wire(").contains(answer),
+            "the wire turn answers an ask outside the loop (`{answer}`)"
+        );
+    }
+}
+
+/// A bubble fills as its bot writes. Only the words the bot says to the room
+/// are streamed — never its thinking — a telling the page missed is told
+/// again, and an endpoint bot's words come from its standard output alone, with
+/// the key masked on the way, so the same bubble fills for every kind of bot.
+#[test]
+fn only_the_bots_own_words_stream_and_none_are_lost_or_leaked() {
+    let squash = |text: &str| -> String { text.split_whitespace().collect() };
+    let code = shipped_bots_cmd();
+
+    let emit = squash(block_after(&code, "fn emit_bots_delta("));
+    assert!(
+        emit.contains(")->bool{"),
+        "emit_bots_delta no longer says whether the page was told"
+    );
+    let driver = squash(block_after(&code, "pub(crate) fn drive_wire_turn("));
+    assert!(
+        driver.contains(".filter(|seg|seg.role==\"assistant\")"),
+        "the stream is no longer only the assistant's own words"
+    );
+    assert!(
+        !driver.contains("last_live_text.clone_from")
+            && driver.contains("&&port.stream(&spoken){last_live_text=spoken;}"),
+        "the words count as told only once the page has them"
+    );
+
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    let runner = squash(&runner);
+    assert!(
+        runner.contains("capture(pipe,Keep::Head(STDOUT_LIMIT),tap)")
+            && runner.contains("capture(pipe,Keep::Tail(STDERR_TAIL),None)"),
+        "the live words must come from the standard output and never the standard error"
+    );
+    let tap = block_after(&shipped_source(BOTS_ZO_ENDPOINT), "fn tap_words(").to_string();
+    assert!(
+        tap.contains("\"assistant_delta\"")
+            && !tap.contains("reasoning")
+            && !tap.contains("\"assistant\")"),
+        "only assistant_delta lines carry live words"
+    );
+    assert!(
+        runner.contains("letshown=shown_live(&self.said,self.api_key);(self.on_live)(&shown);")
+            && runner.matches("(self.on_live)(").count() == 1,
+        "the live words reach the callback only through the key mask"
+    );
+    let endpoint = squash(block_after(&code, "fn execute_endpoint_turn("));
+    assert!(
+        endpoint.contains("Some(&muton_live)"),
+        "an endpoint bot's words no longer reach its bubble"
+    );
+
+    // A bot is on from the start of every road, so its Stop is there at once; an
+    // Antigravity turn cannot be ended early, so nothing is claimed stopped.
+    let dispatch = squash(block_after(&code, "fn execute_bot_turn_for_spec("));
+    assert!(
+        dispatch.contains("kind:\"turn_streaming\"") && dispatch.contains("live_text:None"),
+        "the page is no longer told a turn is on before it starts"
+    );
+    let stop = squash(block_after(&code, "fn bots_cancel_turn("));
+    assert!(
+        stop.contains("BotProvider::Antigravity") && stop.contains("returnOk(false);"),
+        "an Antigravity turn is claimed stopped though nothing can end it"
     );
 }
 
@@ -884,6 +1130,11 @@ fn bots_window_is_warm_and_disables_devtools() {
         "open_bots_window must disable devtools and hide instead of destroying on CloseRequested"
     );
     assert!(
+        opening.contains(".on_navigation(bots_window_allows_navigation)")
+            && opening.contains(".on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)"),
+        "open_bots_window must keep the window on its own page and refuse every popup"
+    );
+    assert!(
         BOTS_RUNTIME.contains("boot_conversation_budget()")
             && BOTS_RUNTIME.contains("antigravity_slot_lock"),
         "bots_runtime must enforce low_memory budget and Antigravity slot serialization"
@@ -1048,9 +1299,10 @@ fn a_bots_key_is_read_in_one_place_and_only_the_keychain_module_reaches_the_stor
         calls_outside(
             &code,
             "save_endpoint_api_key",
-            &["bots_set_endpoint_api_key"]
+            &["bots_set_endpoint_api_key", "copy_saved_api_key"]
         ),
-        0
+        0,
+        "a bot's key is saved by something other than the person's own commands"
     );
     assert_eq!(
         calls_outside(
@@ -1096,6 +1348,7 @@ fn the_endpoint_key_and_bot_save_commands_are_the_persons_alone() {
         "bots_update",
         "bots_set_endpoint_api_key",
         "bots_clear_endpoint_api_key",
+        "bots_copy_saved_api_key",
     ] {
         let body = block_after(&code, &format!("fn {command}("));
         assert!(
@@ -1144,6 +1397,128 @@ fn the_endpoint_key_and_bot_save_commands_are_the_persons_alone() {
         rule.contains("zo_isolation::validate_bot_endpoint_key(")
             && rule.contains("endpoint_saved_key_needs_https"),
         "the address of a bot that keeps a key is not checked by the core's key rule"
+    );
+}
+
+/// A key the IDE saved with an API connection is read and written inside the backend and goes nowhere else: the
+/// list the window gets says only whether one is kept, the copy is the person's own press and carries two names, the
+/// key goes to the address it was saved for before it is even read, and then through the rule a typed key meets.
+#[test]
+fn a_saved_connections_key_never_leaves_the_backend() {
+    let code = shipped_bots_cmd();
+    let listed = block_after(&code, "pub(crate) struct BotSavedApiConnection {");
+    for word in ["secret", "token", "password", "api_key:", "key:"] {
+        assert!(
+            !listed.replace("has_api_key", "").contains(word),
+            "the list of saved connections names a field for a key (`{word}`):\n{listed}"
+        );
+    }
+    assert!(listed.contains("has_api_key: bool"));
+
+    assert_eq!(
+        calls_outside(&code, "copy_saved_api_key", &["bots_copy_saved_api_key"]),
+        0,
+        "a saved connection's key is copied by something other than the person's own command"
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "saved_key_of",
+            &["collect_saved_api_connections", "copy_saved_api_key"]
+        ),
+        0,
+        "a saved connection's key is read somewhere other than the count and the copy"
+    );
+    let copy: String = block_after(&code, "fn copy_saved_api_key(")
+        .split_whitespace()
+        .collect();
+    let same = copy
+        .find("same_address(")
+        .expect("the copy asks whether the bot's address is the connection's");
+    let read = copy.find("saved_key_of(").expect("the copy reads the key");
+    let save = copy
+        .find("save_endpoint_api_key(")
+        .expect("the copy saves through the typed key's rule");
+    assert!(
+        same < read && read < save,
+        "the address is judged before the key is read, and the key is saved through the typed key's door"
+    );
+    assert!(
+        block_after(&code, "fn saved_api_rows(").contains("auth_env.trim().is_empty()"),
+        "a row that asks for a sign-in but names no key variable is no API connection"
+    );
+
+    let js = strip_comments(BOTS_JS);
+    let call = js
+        .split_once("invokePerson(\"bots_copy_saved_api_key\"")
+        .map(|(_, tail)| tail.split_once(')').map_or(tail, |(call, _)| call))
+        .expect("the window copies a saved key through invokePerson");
+    assert!(
+        call.contains("bot_id")
+            && call.contains("saved_api_id")
+            && !call.contains("key:")
+            && !call.contains("api_key"),
+        "the window sends a key, or more than two names, to the copy: {call}"
+    );
+}
+
+/// What the window lists of the IDE's other tools is never something a bot is made on: the backend marks each row as
+/// not runnable and refuses a bot on a provider it has no road for, and the window draws a row with no way to pick it.
+#[test]
+fn the_ides_other_tools_are_listed_and_never_chosen() {
+    let code = shipped_bots_cmd();
+    let external = block_after(&code, "pub(crate) fn collect_external_providers(");
+    assert!(
+        external.contains("runnable_as_bot: false") && !external.contains("runnable_as_bot: true"),
+        "an external tool is marked runnable"
+    );
+    assert!(
+        external.contains("installed: row.installed"),
+        "an external tool's installed flag is not the window's own check"
+    );
+    assert!(
+        block_after(&code, "pub(crate) fn collect_providers(").contains("RUNNABLE_PROVIDERS"),
+        "the form's providers are not the one list of runnable providers"
+    );
+    for command in ["bots_create", "bots_update"] {
+        assert!(
+            block_after(&code, &format!("fn {command}(")).contains("ensure_runnable_provider("),
+            "`{command}` saves a bot on a provider it does not run"
+        );
+    }
+    let sharing = block_after(&code, "fn collect_shared_context(");
+    assert!(
+        sharing.contains("detected_agents_past_shims()"),
+        "the installed check of the Bots lists reads a PATH with the window's stand-ins in it"
+    );
+    assert!(
+        !code.contains("command -v"),
+        "an installed verdict is read off a shell's `command -v`"
+    );
+
+    let js = strip_comments(BOTS_JS);
+    let list = block_after(&js, "function renderExternalProviders(");
+    let row = block_after(&js, "function externalRow(");
+    assert!(
+        list.contains("externalRow("),
+        "the list of the IDE's other tools is drawn by some other row than the one that says it is not available"
+    );
+    for chosen in [
+        "new Option(",
+        "addEventListener(",
+        "formProvider",
+        "<option",
+    ] {
+        for drawing in [list, row] {
+            assert!(
+                !drawing.contains(chosen),
+                "a row of the IDE's other tools can be picked (`{chosen}`):\n{drawing}"
+            );
+        }
+    }
+    assert!(
+        row.contains("aria-disabled"),
+        "a row of the IDE's other tools does not say it is not available"
     );
 }
 
@@ -1303,4 +1678,123 @@ fn the_windows_failure_words_are_the_backends_tokens() {
             "a failed send does not say its endpoint's host: {site}"
         );
     }
+}
+
+/// The window tells the person how long a draft may take, and the number it says
+/// is the wall the backend holds the model to.
+#[test]
+fn the_window_names_the_wall_the_draft_is_held_to() {
+    let backend = shipped_bots_cmd();
+    let (_, after) = backend
+        .split_once("const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(")
+        .expect("cmd/bots.rs keeps the draft's wall as `AUTOGEN_WALL_TIMEOUT`");
+    let (seconds, _) = after.split_once(')').expect("the wall's number");
+    assert!(
+        strip_comments(BOTS_JS).contains(&format!("const AUTOGEN_WALL_SECONDS = {seconds};")),
+        "the window names another wall than the backend's {seconds} seconds"
+    );
+}
+
+/// A room's discussion is the one relay guard widened, never a second engine:
+/// the guard counts its budget and keeps its time, the one window loop runs its
+/// turns, what it holds in flight is never saved so a restart resumes nothing,
+/// and only the person's hand opens, renews or changes any of it. A tag keeps
+/// its own road, and a room carries two new fields and no more.
+#[test]
+fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own() {
+    let core = shipped_source(RELAY_CORE);
+    for field in ["pub max_replies: u8,", "pub clock: ChainClock,"] {
+        let at = core
+            .find(field)
+            .unwrap_or_else(|| panic!("`{field}` left the relay guard"));
+        assert!(
+            core[..at].trim_end().ends_with("#[serde(skip)]"),
+            "`{field}` is saved with the guard, and a restart could resume a discussion"
+        );
+    }
+    assert_eq!(core.matches("pub struct RelayGuardState").count(), 1);
+    assert!(
+        block_after(&core, "pub fn renew_by_person_with(").contains("hand != TurnHand::Person"),
+        "a budget of any size is opened by the person's hand alone"
+    );
+
+    let runtime = shipped_source(BOTS_RUNTIME);
+    assert_eq!(
+        runtime.matches("HashMap<String, RelayGuardState>").count(),
+        1,
+        "a room has the one guard"
+    );
+    assert_eq!(runtime.matches("fn run_relay_window(").count(), 1);
+    let admit = block_after(&runtime, "fn try_relay_reply(");
+    assert!(
+        admit.contains("relay.reply_budget()")
+            && admit.contains("relay.start_turn_clock(now_ms)")
+            && !admit.contains("MAX_PEER_REPLIES"),
+        "a hop is admitted by the guard's own budget and clock"
+    );
+    assert!(
+        block_after(&runtime, "pub(crate) fn continue_discussion(")
+            .contains("hand != TurnHand::Person"),
+        "an extra round starts by the person's hand alone"
+    );
+    assert!(
+        block_after(&runtime, "pub(crate) fn cancel_turn(").contains("chain_waits_after("),
+        "a Stop between two turns of a chain ends the chain, so the next turn never begins"
+    );
+    assert!(
+        block_after(&runtime, "fn run_relay_window(").contains("let_chair_conclude("),
+        "the chair's conclusion is no bot answering itself when every other member stood aside"
+    );
+
+    let code = shipped_bots_cmd();
+    assert!(
+        !BOTS_CMD.contains("#[cfg(test)]"),
+        "cmd/bots.rs keeps no test of its own: they live in main_unit_tests.rs"
+    );
+    let send = block_after(&code, "fn send_message_turn(");
+    assert!(
+        send.contains("room_discussion_for(state.config_root(), &registry, &channel_id, trimmed)"),
+        "a message sent to a room asks the room whether it opens a discussion"
+    );
+    assert!(
+        block_after(&code, "fn room_discussion_for(")
+            .contains("opens_discussion(registry, &members, text)"),
+        "an untagged message opens the room's discussion, a tagged one does not"
+    );
+    assert!(
+        block_after(&code, "fn drain_human_queue(")
+            .contains("run.members.first() == Some(&bot.id)"),
+        "a queued message opens the discussion only for the chair it was queued for"
+    );
+    let round = block_after(&code, "pub(crate) async fn bots_discussion_round(");
+    assert!(
+        round.contains(".continue_discussion(")
+            && round.contains("run_relay_hops(")
+            && round.contains("ChannelMessageKind::DiscussionConclusion"),
+        "an extra round runs through the one relay loop, and only under a conclusion"
+    );
+    let human = block_after(&code, "fn run_human_message_turn(");
+    assert!(
+        human.contains("start_discussion_after_turn(") && human.contains("start_relay_after_turn("),
+        "the first turn opens the discussion's window, or the relay's when a bot was tagged"
+    );
+    assert!(
+        human.contains("peer_hops_after_reply(") && !human.contains("relay_hops_from_mentions("),
+        "a tag in a room that discusses asks no peer: the relay's hops come through the one helper that knows it"
+    );
+
+    let store = shipped_source(BOTS_STORE);
+    let meta = block_after(&store, "pub(crate) struct ChannelMeta {");
+    assert!(
+        meta.contains("member_bot_ids: Vec<String>,") && meta.contains("topic: Option<String>,")
+    );
+    assert!(
+        !store.contains("chair_bot_id") && !store.contains("rounds"),
+        "the first member is the chair, and one round is the default: neither is stored"
+    );
+    let update = block_after(&store, "pub(crate) fn update_channel_meta(");
+    assert!(
+        update.contains("hand != TurnHand::Person") && update.contains("save_channels_meta("),
+        "a room changes by the person's hand alone, through the one writer of the file"
+    );
 }

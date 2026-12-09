@@ -243,6 +243,12 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_save_docs",
     "bots_send_message",
     "bots_resolve_approval",
+    "bots_cancel_turn",
+    "bots_create_channel",
+    // A room's name, topic and member order, and a room's extra round: the person's
+    // own choices, the second one a model call on their accounts.
+    "bots_update_channel_meta",
+    "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",
     "bots_routine_delete",
@@ -258,11 +264,13 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_routine_save",
     "bots_routine_toggle",
     // A bot made or changed carries its endpoint, and a key follows that endpoint;
-    // the key put into the keychain and taken out of it is the person's press too.
+    // the key put into the keychain and taken out of it is the person's press too,
+    // and so is copying one of the IDE's saved connection keys beside a bot.
     "bots_create",
     "bots_update",
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
+    "bots_copy_saved_api_key",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

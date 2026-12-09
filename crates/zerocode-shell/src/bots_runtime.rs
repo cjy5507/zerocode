@@ -8,17 +8,18 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use serde::Serialize;
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
-    BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
-    ChannelMessageKind, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
-    QueuedHumanMessage, QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState,
-    ResourceKey, ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec,
-    RoutineTickAction, TurnFailure, TurnHand,
+    BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotsError, ChainClock,
+    ChannelMessage, ChannelMessageKind, DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS,
+    MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage, QueuedMessageStatus, RelayDecision,
+    RelayDenyReason, RelayGuardState, ResourceKey, ResourceLockTable, RoutineRecord,
+    RoutineScheduler, RoutineSpec, RoutineTickAction, TurnFailure, TurnHand, discussion_turns,
 };
 
 use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending_human_queue};
@@ -38,6 +39,9 @@ pub(crate) struct PendingRelayHop {
     pub(crate) triggered_by_bot_id: String,
     pub(crate) source_text: String,
     pub(crate) reply_to_seq: u64,
+    /// Where this turn stands in a room's discussion; `None` for a hop that
+    /// answers an `@mention`, which is a peer relay as it always was.
+    pub(crate) role: Option<DiscussionRole>,
 }
 
 /// What a relay hop was admitted with.
@@ -55,6 +59,10 @@ struct PendingRelayState {
     hops: VecDeque<PendingRelayHop>,
     total_replies_used: u64,
     max_replies: u64,
+    /// Turns of an extra round that were allowed to stand aside, and how many did:
+    /// when all did, the chair is told nothing was added.
+    passable_turns: u8,
+    skipped_turns: u8,
 }
 
 impl PendingRelayState {
@@ -101,6 +109,14 @@ pub(crate) struct ActiveBotTurn {
     pub(crate) human_takeover: bool,
 }
 
+/// What the card asks the person: to allow or refuse one request
+/// (`approval`), or to answer the questions the agent asked (`question`).
+pub(crate) const APPROVAL_CARD: &str = "approval";
+pub(crate) const QUESTION_CARD: &str = "question";
+
+/// The longest one answer to a question the person may give.
+const MAX_ANSWER_CHARS: usize = 4_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct BotApproval {
     pub(crate) id: String,
@@ -110,6 +126,74 @@ pub(crate) struct BotApproval {
     pub(crate) summary: String,
     pub(crate) created_at_ms: i64,
     pub(crate) status: String,
+    /// [`APPROVAL_CARD`] or [`QUESTION_CARD`].
+    pub(crate) kind: String,
+    /// What a [`QUESTION_CARD`] asks, in the order it is answered.
+    pub(crate) questions: Vec<BotQuestionPrompt>,
+}
+
+/// One question of a [`QUESTION_CARD`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct BotQuestionPrompt {
+    pub(crate) id: String,
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) options: Vec<BotQuestionOption>,
+    /// Whether the person may answer in their own words as well.
+    pub(crate) other: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct BotQuestionOption {
+    pub(crate) label: String,
+    pub(crate) description: String,
+}
+
+/// What wakes a turn that waits on the person: the card's new status, and for
+/// a question the answers that go with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalReply {
+    pub(crate) status: String,
+    pub(crate) answers: Vec<Vec<String>>,
+}
+
+impl ApprovalReply {
+    fn status(status: &str) -> Self {
+        Self {
+            status: status.to_string(),
+            answers: Vec::new(),
+        }
+    }
+}
+
+/// One turn's stop signal: set once, by the person's press, and read by the
+/// turn that runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnCancel(Arc<AtomicBool>);
+
+impl TurnCancel {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// The flag the endpoint runner polls, which cannot hold a `TurnCancel`.
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
+
+    /// Whether this call is the one that set it.
+    fn cancel(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// What one press of Stop did to a turn that was running.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoppedTurn {
+    /// The cards the turn was waiting on, now closed.
+    pub(crate) approvals: Vec<BotApproval>,
+    /// Whether messages queued for the bot were paused.
+    pub(crate) queue_changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -185,7 +269,9 @@ struct BotsRuntimeState {
     routines: RoutineScheduler,
     deferred_routines: VecDeque<RoutineTickAction>,
     approvals: Vec<BotApproval>,
-    approval_waiters: HashMap<String, mpsc::Sender<String>>,
+    approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
+    /// The stop signal of every turn that is running, by room and bot.
+    turn_cancels: HashMap<(String, String), TurnCancel>,
     last_emit_ms: i64,
 }
 
@@ -215,12 +301,22 @@ impl BotsRuntimeState {
     }
 
     fn pause_queue_for_bot(&mut self, bot_id: &str, reason: QueuedMessageStatus) -> bool {
+        self.pause_queue_where(|item| item.bot_id == bot_id, reason)
+    }
+
+    /// Pauses each pending message `held` names; what is already paused or
+    /// stopped stays as it was.
+    fn pause_queue_where(
+        &mut self,
+        held: impl Fn(&QueuedHumanMessage) -> bool,
+        reason: QueuedMessageStatus,
+    ) -> bool {
         let Some(queue) = self.human_queue.as_mut() else {
             return false;
         };
         let mut changed = false;
         for item in &mut queue.entries {
-            if item.bot_id == bot_id && item.status == QueuedMessageStatus::Pending {
+            if held(item) && item.status == QueuedMessageStatus::Pending {
                 item.status = reason;
                 changed = true;
             }
@@ -230,6 +326,16 @@ impl BotsRuntimeState {
             let _ = save_pending_human_queue(&queue.config_root, &queue.entries);
         }
         changed
+    }
+
+    /// Whether the room's chain is open with `bot_id` the last to have spoken in
+    /// it: no turn runs, yet the next one is about to begin.
+    fn chain_waits_after(&self, channel_id: &str, bot_id: &str) -> bool {
+        self.running_relays.get(channel_id).is_some_and(|open| {
+            self.relays.get(channel_id).is_some_and(|relay| {
+                relay.generation == *open && relay.last_speaker_bot_id.as_deref() == Some(bot_id)
+            })
+        })
     }
 }
 
@@ -337,19 +443,112 @@ impl BotsRuntime {
         now_ms: i64,
         hops: VecDeque<PendingRelayHop>,
     ) -> Option<RelayWindow> {
+        self.start_window(
+            channel_id,
+            generation,
+            now_ms,
+            hops,
+            MAX_PEER_REPLIES,
+            ChainClock::WholeChain,
+        )
+    }
+
+    /// Starts the room's discussion once the chair's first turn has ended: every
+    /// other member, then the chair's conclusion, is `members` replies after it
+    /// (`members - 1` and the conclusion), each on a clock of its own.
+    pub(crate) fn start_discussion_after_turn(
+        &self,
+        channel_id: &str,
+        generation: u64,
+        now_ms: i64,
+        hops: VecDeque<PendingRelayHop>,
+        members: usize,
+    ) -> Option<RelayWindow> {
+        self.start_window(
+            channel_id,
+            generation,
+            now_ms,
+            hops,
+            discussion_turns(members).saturating_sub(1),
+            ChainClock::PerTurn {
+                turn_ms: DEFAULT_CHAIN_BUDGET_MS,
+            },
+        )
+    }
+
+    fn start_window(
+        &self,
+        channel_id: &str,
+        generation: u64,
+        now_ms: i64,
+        hops: VecDeque<PendingRelayHop>,
+        max_replies: u8,
+        clock: ChainClock,
+    ) -> Option<RelayWindow> {
         let mut state = self.lock_state();
         let relay = state.relays.get_mut(channel_id)?;
-        if relay.generation != generation || relay.deadline_ms.is_some() {
+        if relay.generation != generation
+            || !relay.start_chain(now_ms, DEFAULT_CHAIN_BUDGET_MS, max_replies, clock)
+        {
             return None;
         }
-        relay.deadline_ms = Some(now_ms.saturating_add(DEFAULT_CHAIN_BUDGET_MS));
         Some(RelayWindow {
             generation,
             pending: PendingRelayState {
                 channel_id: channel_id.to_string(),
                 hops,
                 total_replies_used: 0,
-                max_replies: u64::from(MAX_PEER_REPLIES),
+                max_replies: u64::from(max_replies),
+                passable_turns: 0,
+                skipped_turns: 0,
+            },
+        })
+    }
+
+    /// The person's `+1 round`: the room's members speak once more and the chair
+    /// concludes again, `members + 1` replies in all, each on a clock of its own.
+    /// Only the person's hand starts it, and not while the room is still busy.
+    pub(crate) fn continue_discussion(
+        &self,
+        hand: TurnHand,
+        channel_id: &str,
+        members: usize,
+        now_ms: i64,
+        hops: VecDeque<PendingRelayHop>,
+    ) -> Result<RelayWindow, String> {
+        let mut state = self.lock_state();
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired.to_string());
+        }
+        if state.running_relays.contains_key(channel_id) {
+            return Err("the room is still busy with a turn".to_string());
+        }
+        let turns = discussion_turns(members);
+        let relay = state.relays.entry(channel_id.to_string()).or_default();
+        let generation = relay
+            .renew_by_person_with(
+                hand,
+                now_ms,
+                DEFAULT_CHAIN_BUDGET_MS,
+                turns,
+                ChainClock::PerTurn {
+                    turn_ms: DEFAULT_CHAIN_BUDGET_MS,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        state.pending_relays.remove(channel_id);
+        state
+            .running_relays
+            .insert(channel_id.to_string(), generation);
+        Ok(RelayWindow {
+            generation,
+            pending: PendingRelayState {
+                channel_id: channel_id.to_string(),
+                hops,
+                total_replies_used: 0,
+                max_replies: u64::from(turns),
+                passable_turns: 0,
+                skipped_turns: 0,
             },
         })
     }
@@ -423,7 +622,7 @@ impl BotsRuntime {
     ) -> BotsRelayContinueResponse {
         let mut response = BotsRelayContinueResponse::default();
         let channel_id = &window.pending.channel_id;
-        while let Some(hop) = window.pending.hops.pop_front() {
+        while let Some(mut hop) = window.pending.hops.pop_front() {
             let Ok(saved) = load_bots() else {
                 break;
             };
@@ -432,6 +631,12 @@ impl BotsRuntime {
             };
             if hop.bot_id == hop.triggered_by_bot_id {
                 continue;
+            }
+            // The chair is told when the whole extra round stood aside, and may follow its own turn.
+            if let Some(DiscussionRole::Conclude { all_passed }) = &mut hop.role {
+                *all_passed = window.pending.passable_turns > 0
+                    && window.pending.skipped_turns == window.pending.passable_turns;
+                self.let_chair_conclude(channel_id, window.generation);
             }
             let decision = self.try_relay_reply(
                 channel_id,
@@ -454,7 +659,8 @@ impl BotsRuntime {
                         bot,
                         &hop,
                         RelayGrant {
-                            system_hint,
+                            // A discussion turn is asked by its own role instead.
+                            system_hint: system_hint.filter(|_| hop.role.is_none()),
                             deadline_ms,
                         },
                     );
@@ -462,7 +668,16 @@ impl BotsRuntime {
                     // the call came to, the slot stays spent and is not taken twice.
                     self.finish_reserved_peer_reply(channel_id, &bot.id);
                     if let Some(message) = message {
-                        if message.kind != ChannelMessageKind::TurnFailed {
+                        if matches!(hop.role, Some(DiscussionRole::Speak { may_pass: true, .. })) {
+                            window.pending.passable_turns =
+                                window.pending.passable_turns.saturating_add(1);
+                            if message.kind == ChannelMessageKind::DiscussionSkip {
+                                window.pending.skipped_turns =
+                                    window.pending.skipped_turns.saturating_add(1);
+                            }
+                        }
+                        // A discussion's turns are its own; what they mention asks no one.
+                        if hop.role.is_none() && message.kind != ChannelMessageKind::TurnFailed {
                             window.pending.hops.extend(relay_hops_from_mentions(
                                 &message.text,
                                 &saved.bots,
@@ -507,14 +722,112 @@ impl BotsRuntime {
         }
     }
 
+    /// The chair's conclusion closes a round the chair spoke in, so it is no bot
+    /// answering itself even when every other member stood aside, was busy or is
+    /// gone: the last speaker is forgotten for it. The round's reply budget and
+    /// clocks still bound it, and a Stop still ends it.
+    fn let_chair_conclude(&self, channel_id: &str, generation: u64) {
+        if let Some(relay) = self
+            .lock_state()
+            .relays
+            .get_mut(channel_id)
+            .filter(|relay| relay.generation == generation)
+        {
+            relay.last_speaker_bot_id = None;
+        }
+    }
+
     /// Frees the turn's resources and pauses its queue on failure before anything else can start.
     pub(crate) fn finish_turn(&self, bot_id: &str, final_mood: BotMood) -> bool {
         let mut state = self.lock_state();
         state.active_turns.remove(bot_id);
+        state
+            .turn_cancels
+            .retain(|(_, turn_bot), _| turn_bot != bot_id);
         state.locks.release_all_for_bot(bot_id);
         state.moods.insert(bot_id.to_string(), final_mood);
         final_mood == BotMood::Failed
             && state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTurnFailed)
+    }
+
+    /// The stop signal of the turn `bot_id` runs in `channel_id`. A turn that
+    /// was never admitted has none to press, so it gets one nobody holds.
+    pub(crate) fn turn_cancel(&self, channel_id: &str, bot_id: &str) -> TurnCancel {
+        self.lock_state()
+            .turn_cancels
+            .get(&(channel_id.to_string(), bot_id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The person's Stop: ends the turn `bot_id` runs in `channel_id` and
+    /// nothing else. Whoever waits on the person for it is woken with
+    /// `cancelled`, the room's automatic chain ends where it stands, and what
+    /// the person queued in that room waits for them to resume it; no other
+    /// room's queue is touched. A press in the gap between two turns of the
+    /// chain — `bot_id` spoke the chain's last turn and the next has not begun —
+    /// ends the chain the same way, so that turn never begins. `None` when no
+    /// turn of that bot runs in that room and no chain waits on it, or when an
+    /// earlier press already stopped it — a late press does nothing twice.
+    /// Requires `TurnHand::Person`.
+    pub(crate) fn cancel_turn(
+        &self,
+        hand: TurnHand,
+        channel_id: &str,
+        bot_id: &str,
+    ) -> Result<Option<StoppedTurn>, BotsError> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired);
+        }
+        let mut state = self.lock_state();
+        let held = (channel_id.to_string(), bot_id.to_string());
+        let running = state.turn_cancels.get(&held).cloned();
+        match &running {
+            Some(turn) => {
+                if !turn.cancel() {
+                    return Ok(None);
+                }
+            }
+            None if state.chain_waits_after(channel_id, bot_id) => {}
+            None => return Ok(None),
+        }
+        let waiting: Vec<String> = state
+            .approvals
+            .iter()
+            .filter(|card| {
+                card.bot_id == bot_id && card.channel_id == channel_id && card.status == "pending"
+            })
+            .map(|card| card.id.clone())
+            .collect();
+        let mut approvals = Vec::new();
+        for id in waiting {
+            if let Some(card) = state.approvals.iter_mut().find(|card| card.id == id) {
+                card.status = "cancelled".to_string();
+                approvals.push(card.clone());
+            }
+            if let Some(waiter) = state.approval_waiters.remove(&id) {
+                let _ = waiter.send(ApprovalReply::status("cancelled"));
+            }
+        }
+        state.pending_relays.remove(channel_id);
+        if let Some(relay) = state.relays.get_mut(channel_id) {
+            *relay = RelayGuardState {
+                generation: relay.generation.saturating_add(1),
+                ..RelayGuardState::default()
+            };
+        }
+        let queue_changed = state.pause_queue_where(
+            |item| item.channel_id == channel_id,
+            QueuedMessageStatus::PausedStopped,
+        );
+        // A bot between two turns may be at work in another room: its mood is that room's.
+        if running.is_some() || !state.active_turns.contains_key(bot_id) {
+            state.moods.insert(bot_id.to_string(), BotMood::Idle);
+        }
+        Ok(Some(StoppedTurn {
+            approvals,
+            queue_changed,
+        }))
     }
 
     pub(crate) fn hydrate_human_queue(
@@ -732,9 +1045,11 @@ impl BotsRuntime {
                 return Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted));
             }
             // The last allowed turn can finish after the deadline and leave peers waiting.
-            if relay.replies_used >= MAX_PEER_REPLIES {
+            if relay.replies_used >= relay.reply_budget() {
                 return Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted));
             }
+            // A room's discussion gives each turn its own clock, so a long one is not cut at 120 s.
+            relay.start_turn_clock(now_ms);
         }
         // An endpoint bot's reply is made by a model that is about to be called, so
         // its slot is taken now, before the call. What it is asked to answer is held to
@@ -800,7 +1115,7 @@ impl BotsRuntime {
                     item.status = "take_control".to_string();
                 }
                 if let Some(tx) = state.approval_waiters.remove(&appr_id) {
-                    let _ = tx.send("take_control".to_string());
+                    let _ = tx.send(ApprovalReply::status("take_control"));
                 }
             }
         } else {
@@ -810,7 +1125,10 @@ impl BotsRuntime {
     }
 
     /// Registers an approval card and returns a oneshot-like receiver woken when the user decides.
-    pub(crate) fn register_approval_waiter(&self, approval: BotApproval) -> mpsc::Receiver<String> {
+    pub(crate) fn register_approval_waiter(
+        &self,
+        approval: BotApproval,
+    ) -> mpsc::Receiver<ApprovalReply> {
         let mut state = self.lock_state();
         let approval_id = approval.id.clone();
         enqueue_approval_locked(&mut state, approval);
@@ -834,12 +1152,15 @@ impl BotsRuntime {
         self.lock_state().approvals.clone()
     }
 
-    /// Resolves a pending approval card (`allow` | `deny` | `take_control`). Requires `TurnHand::Person`.
+    /// Resolves a pending approval card (`allow` | `deny` | `take_control`).
+    /// Allowing a question card carries the person's answers, one list for
+    /// each question; an approval card takes none. Requires `TurnHand::Person`.
     pub(crate) fn resolve_approval(
         &self,
         hand: TurnHand,
         approval_id: &str,
         decision: &str,
+        answers: Option<Vec<Vec<String>>>,
     ) -> Result<BotApproval, String> {
         if hand != TurnHand::Person {
             return Err(BotsError::HumanHandRequired.to_string());
@@ -857,6 +1178,11 @@ impl BotsRuntime {
             "take_control" => "take_control",
             other => return Err(format!("invalid approval decision `{other}`")),
         };
+        let answers = if status == "allowed" {
+            checked_answers(&state.approvals[pos], answers)?
+        } else {
+            Vec::new()
+        };
         state.approvals[pos].status = status.to_string();
         let updated = state.approvals[pos].clone();
         if status == "take_control" {
@@ -865,11 +1191,17 @@ impl BotsRuntime {
         let next_mood = match status {
             "allowed" => BotMood::Working,
             "take_control" => BotMood::Waiting,
+            // A refusal goes back to the bot, which goes on and ends the turn itself; until it does the turn is
+            // still on, and the person's Stop with it.
+            _ if state.active_turns.contains_key(&updated.bot_id) => BotMood::Working,
             _ => BotMood::Idle,
         };
         state.moods.insert(updated.bot_id.clone(), next_mood);
         if let Some(tx) = state.approval_waiters.remove(approval_id) {
-            let _ = tx.send(status.to_string());
+            let _ = tx.send(ApprovalReply {
+                status: status.to_string(),
+                answers,
+            });
         }
         Ok(updated)
     }
@@ -1113,7 +1445,59 @@ fn record_active_turn_locked(
             human_takeover: false,
         },
     );
+    state.turn_cancels.insert(
+        (channel_id.to_string(), bot.id.clone()),
+        TurnCancel::default(),
+    );
     state.moods.insert(bot.id.clone(), BotMood::Working);
+}
+
+/// The answers a question card takes, checked against what it asked: one
+/// non-empty list for each question, each answer one of the offered labels —
+/// or the person's own words where the question allows them. An approval card
+/// takes none.
+fn checked_answers(
+    card: &BotApproval,
+    answers: Option<Vec<Vec<String>>>,
+) -> Result<Vec<Vec<String>>, String> {
+    if card.kind != QUESTION_CARD {
+        return match answers {
+            Some(given) if !given.is_empty() => Err("this card asks no questions".to_string()),
+            _ => Ok(Vec::new()),
+        };
+    }
+    let given = answers.unwrap_or_default();
+    if given.len() != card.questions.len() {
+        return Err(format!(
+            "expected {} answers, got {}",
+            card.questions.len(),
+            given.len()
+        ));
+    }
+    let mut kept = Vec::with_capacity(given.len());
+    for (question, answer) in card.questions.iter().zip(given) {
+        let answer: Vec<String> = answer
+            .into_iter()
+            .map(|words| words.trim().to_string())
+            .collect();
+        if answer.is_empty() || answer.iter().any(String::is_empty) {
+            return Err(format!("question `{}` needs an answer", question.id));
+        }
+        for words in &answer {
+            if words.chars().count() > MAX_ANSWER_CHARS {
+                return Err(format!("the answer to `{}` is too long", question.id));
+            }
+            let offered = question.options.iter().any(|option| option.label == *words);
+            if !offered && !question.other && !question.options.is_empty() {
+                return Err(format!(
+                    "`{words}` is not one of the choices of question `{}`",
+                    question.id
+                ));
+            }
+        }
+        kept.push(answer);
+    }
+    Ok(kept)
 }
 
 fn enqueue_approval_locked(state: &mut BotsRuntimeState, approval: BotApproval) {
@@ -1199,6 +1583,7 @@ pub(crate) fn format_channel_history(
             ChannelMessageKind::SystemHandoff => {
                 "(the user took direct control of this turn)".to_string()
             }
+            ChannelMessageKind::DiscussionSkip => "(had nothing new to add)".to_string(),
             ChannelMessageKind::TurnFailed => match TurnFailure::from_word(&msg.text) {
                 TurnFailure::Account => "(its turn did not run: the account it is bound to \
                      was not confirmed as the one in use)"
@@ -1254,8 +1639,91 @@ pub(crate) fn relay_hops_from_mentions(
             triggered_by_bot_id: speaker_id.to_string(),
             source_text: source.to_string(),
             reply_to_seq,
+            role: None,
         })
         .collect()
+}
+
+/// The bots the person's message and the reply it got name, to be asked in turn.
+/// In a room that discusses, a message that opens no discussion — a tag — is
+/// answered by the tagged bot alone: what it says there asks no one, as in the
+/// discussion's own turns, so what the room's cost line says runs is all that runs.
+pub(crate) fn peer_hops_after_reply(
+    room_discusses: bool,
+    person_text: &str,
+    reply: &str,
+    bots: &[BotSpec],
+    speaker_id: &str,
+    reply_to_seq: u64,
+) -> VecDeque<PendingRelayHop> {
+    if room_discusses {
+        return VecDeque::new();
+    }
+    relay_hops_from_mentions(
+        &format!("{person_text}\n{reply}"),
+        bots,
+        speaker_id,
+        reply_to_seq,
+    )
+}
+
+/// The bots of a room's member list that still exist, in the room's order.
+pub(crate) fn room_members(registry: &BotRegistry, member_ids: &[String]) -> Vec<String> {
+    member_ids
+        .iter()
+        .filter(|id| registry.get(id).is_some())
+        .cloned()
+        .collect()
+}
+
+/// Whether the person's message opens the room's discussion: two member bots at
+/// least, and nobody tagged. A tag keeps its own road — that bot answers alone.
+pub(crate) fn opens_discussion(registry: &BotRegistry, members: &[String], text: &str) -> bool {
+    members.len() >= 2 && parse_mentioned_bot_ids(text, &registry.bots, "").is_empty()
+}
+
+/// The turns that follow a room's first turn, in order. The first round is each
+/// member after the chair, who has just spoken; an extra round is every member,
+/// the chair first, and each of them may stand aside. Either way the chair closes.
+pub(crate) fn discussion_hops(
+    members: &[String],
+    person_text: &str,
+    reply_to_seq: u64,
+    extra_round: bool,
+) -> VecDeque<PendingRelayHop> {
+    let Some(chair) = members.first() else {
+        return VecDeque::new();
+    };
+    let of = u8::try_from(members.len()).unwrap_or(u8::MAX);
+    let source = bounded_relay_text(person_text);
+    let hop = |bot_id: &str, from: &str, role: DiscussionRole| PendingRelayHop {
+        bot_id: bot_id.to_string(),
+        triggered_by_bot_id: from.to_string(),
+        source_text: source.to_string(),
+        reply_to_seq,
+        role: Some(role),
+    };
+    let mut hops = VecDeque::new();
+    let mut previous = if extra_round {
+        "person"
+    } else {
+        chair.as_str()
+    };
+    for (at, member) in members.iter().enumerate().skip(usize::from(!extra_round)) {
+        let role = DiscussionRole::Speak {
+            index: u8::try_from(at + 1).unwrap_or(u8::MAX),
+            of,
+            may_pass: extra_round,
+        };
+        hops.push_back(hop(member.as_str(), previous, role));
+        previous = member.as_str();
+    }
+    hops.push_back(hop(
+        chair.as_str(),
+        previous,
+        DiscussionRole::Conclude { all_passed: false },
+    ));
+    hops
 }
 
 /// Resolves `@id` and `@display name` in first-mention order, omitting the speaker.
@@ -1366,6 +1834,27 @@ mod tests {
         }
     }
 
+    /// A card asking to allow or refuse one request, as a wire turn puts it up.
+    fn approval_card(
+        id: &str,
+        bot_id: &str,
+        channel_id: &str,
+        tool: &str,
+        at_ms: i64,
+    ) -> BotApproval {
+        BotApproval {
+            id: id.to_string(),
+            bot_id: bot_id.to_string(),
+            channel_id: channel_id.to_string(),
+            tool: tool.to_string(),
+            summary: format!("Run {tool}"),
+            created_at_ms: at_ms,
+            status: "pending".to_string(),
+            kind: APPROVAL_CARD.to_string(),
+            questions: Vec::new(),
+        }
+    }
+
     #[test]
     fn multiplex_codex_bots_share_one_process_and_idle_holds_zero() {
         let rt = BotsRuntime::default();
@@ -1404,23 +1893,15 @@ mod tests {
             let mut state = rt.lock_state();
             enqueue_approval_locked(
                 &mut state,
-                BotApproval {
-                    id: "appr-1".to_string(),
-                    bot_id: "claude-1".to_string(),
-                    channel_id: "ch-main".to_string(),
-                    tool: "browser".to_string(),
-                    summary: "Sign in required".to_string(),
-                    created_at_ms: 2_000,
-                    status: "pending".to_string(),
-                },
+                approval_card("appr-1", "claude-1", "ch-main", "browser", 2_000),
             );
         }
         assert!(
-            rt.resolve_approval(TurnHand::Bot, "appr-1", "allow")
+            rt.resolve_approval(TurnHand::Bot, "appr-1", "allow", None)
                 .is_err()
         );
         let resolved = rt
-            .resolve_approval(TurnHand::Person, "appr-1", "take_control")
+            .resolve_approval(TurnHand::Person, "appr-1", "take_control", None)
             .expect("person resolve");
         assert_eq!(resolved.status, "take_control");
     }
@@ -1446,21 +1927,19 @@ mod tests {
     #[test]
     fn approval_waiter_wakes_immediately_when_person_resolves() {
         let rt = BotsRuntime::default();
-        let rx = rt.register_approval_waiter(BotApproval {
-            id: "appr-live-1".to_string(),
-            bot_id: "claude-1".to_string(),
-            channel_id: "ch-main".to_string(),
-            tool: "bash".to_string(),
-            summary: "Run cargo check".to_string(),
-            created_at_ms: 1_000,
-            status: "pending".to_string(),
-        });
-        rt.resolve_approval(TurnHand::Person, "appr-live-1", "allow")
+        let rx = rt.register_approval_waiter(approval_card(
+            "appr-live-1",
+            "claude-1",
+            "ch-main",
+            "bash",
+            1_000,
+        ));
+        rt.resolve_approval(TurnHand::Person, "appr-live-1", "allow", None)
             .expect("person resolve");
         let decision = rx
             .recv_timeout(std::time::Duration::from_millis(50))
             .expect("waiter receives decision immediately");
-        assert_eq!(decision, "allowed");
+        assert_eq!(decision, ApprovalReply::status("allowed"));
     }
 
     #[test]
@@ -2830,15 +3309,13 @@ mod tests {
     fn bots_human_queue_waits_for_approvals_but_not_for_expired_cards() {
         let (_root, rt) = human_queue_runtime();
         let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
-        let _waiter = rt.register_approval_waiter(BotApproval {
-            id: "ticket-a".to_string(),
-            bot_id: bot.id.clone(),
-            channel_id: RELAY_CHANNEL.to_string(),
-            tool: "review".to_string(),
-            summary: "Review the patch.".to_string(),
-            created_at_ms: 1_000,
-            status: "pending".to_string(),
-        });
+        let _waiter = rt.register_approval_waiter(approval_card(
+            "ticket-a",
+            &bot.id,
+            RELAY_CHANNEL,
+            "review",
+            1_000,
+        ));
         enqueue(&rt, &bot.id, "first");
         assert!(
             rt.take_next_pending_human_message(&bot, 2_000)
@@ -3052,6 +3529,1004 @@ mod tests {
 
         let after_remove = rt.remove_routine("r-daily").expect("remove");
         assert!(after_remove.is_empty());
+    }
+
+    /// The person's Stop ends one turn and only that turn: its waiter wakes
+    /// with `cancelled` at once, a late answer finds nothing to answer, the
+    /// room's chain cannot start, what was queued behind it waits for the
+    /// person — and another room's turn, card and queue are not touched.
+    #[test]
+    fn stop_ends_one_turn_once_and_leaves_every_other_room_alone() {
+        let (_root, rt) = human_queue_runtime();
+        let registry = relay_registry();
+        let (bot_a, bot_b, bot_d) = (
+            registry.get("bot-a").unwrap(),
+            registry.get("bot-b").unwrap(),
+            registry.get("bot-d").unwrap(),
+        );
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, bot_a, 1_000)
+            .unwrap();
+        let admission_b = rt
+            .begin_human_turn(TurnHand::Person, "ch-other", bot_b, 1_000)
+            .unwrap();
+        let waiting_a = rt.register_approval_waiter(approval_card(
+            "appr-a",
+            "bot-a",
+            RELAY_CHANNEL,
+            "shell",
+            1_100,
+        ));
+        let waiting_b = rt
+            .register_approval_waiter(approval_card("appr-b", "bot-b", "ch-other", "shell", 1_100));
+        enqueue(&rt, "bot-a", "behind-the-stopped-turn");
+        enqueue(&rt, "bot-c", "a-peers-message-in-the-room");
+        let mut same_bot_elsewhere = queued_message("bot-a", "same-bot-another-room");
+        same_bot_elsewhere.channel_id = "ch-other".to_string();
+        rt.enqueue_human_message(TurnHand::Person, same_bot_elsewhere)
+            .unwrap();
+        let mut elsewhere = queued_message("bot-d", "another-room");
+        elsewhere.channel_id = "ch-other".to_string();
+        rt.enqueue_human_message(TurnHand::Person, elsewhere)
+            .unwrap();
+
+        assert_eq!(
+            rt.cancel_turn(TurnHand::Bot, RELAY_CHANNEL, "bot-a"),
+            Err(BotsError::HumanHandRequired),
+            "only the person's own press stops a turn"
+        );
+        assert!(!rt.turn_cancel(RELAY_CHANNEL, "bot-a").is_cancelled());
+        assert_eq!(
+            rt.cancel_turn(TurnHand::Person, "ch-other", "bot-a"),
+            Ok(None),
+            "bot-a runs no turn in that room"
+        );
+
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+            .unwrap()
+            .expect("the turn was running");
+        assert!(stopped.queue_changed);
+        assert_eq!(
+            stopped
+                .approvals
+                .iter()
+                .map(|card| (card.id.as_str(), card.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("appr-a", "cancelled")]
+        );
+        assert_eq!(
+            waiting_a.try_recv(),
+            Ok(ApprovalReply::status("cancelled")),
+            "the turn that waits on the person wakes at once"
+        );
+        assert!(waiting_a.try_recv().is_err(), "and is woken once");
+        assert!(rt.turn_cancel(RELAY_CHANNEL, "bot-a").is_cancelled());
+        assert!(
+            rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+                .unwrap()
+                .is_none(),
+            "a second press has nothing left to stop"
+        );
+
+        // The person's late answer to the card the stop closed does nothing.
+        assert_eq!(
+            rt.resolve_approval(TurnHand::Person, "appr-a", "allow", None),
+            Err("approval is no longer pending".to_string())
+        );
+        assert!(waiting_a.try_recv().is_err());
+
+        // The mood is the stopped bot's alone; the room's chain cannot start; the room frees.
+        let moods = rt.moods_snapshot(&[bot_a.clone(), bot_b.clone(), bot_d.clone()]);
+        assert_eq!(moods["bot-a"], BotMood::Idle);
+        assert_eq!(moods["bot-b"], BotMood::Waiting);
+        assert!(
+            rt.start_relay_after_turn(
+                RELAY_CHANNEL,
+                admission.generation,
+                2_000,
+                relay_hops_from_mentions("@bot-c go", &registry.bots, "bot-a", 1),
+            )
+            .is_none(),
+            "no peer is asked to carry on after a stop"
+        );
+        rt.finish_turn("bot-a", BotMood::Idle);
+        rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
+        assert!(!rt.lock_state().running_relays.contains_key(RELAY_CHANNEL));
+
+        // What was queued in that room waits for the person, whoever it is for,
+        // and nothing drains by itself; no other room's queue is touched.
+        assert_eq!(
+            rt.queued_human_messages_snapshot()
+                .iter()
+                .map(|item| (item.id.as_str(), item.status))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "behind-the-stopped-turn",
+                    QueuedMessageStatus::PausedStopped
+                ),
+                (
+                    "a-peers-message-in-the-room",
+                    QueuedMessageStatus::PausedStopped
+                ),
+                ("same-bot-another-room", QueuedMessageStatus::Pending),
+                ("another-room", QueuedMessageStatus::Pending),
+            ]
+        );
+        assert!(!rt.queued_human_message_is_ready("bot-a"));
+        assert!(
+            rt.take_next_pending_human_message(bot_a, 3_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(rt.ready_queued_bots_in_channel(RELAY_CHANNEL).is_empty());
+
+        // The other room's turn, its card and its queued message go on as they were.
+        assert!(!rt.turn_cancel("ch-other", "bot-b").is_cancelled());
+        assert!(waiting_b.try_recv().is_err());
+        assert!(
+            rt.approvals_snapshot()
+                .iter()
+                .any(|card| card.id == "appr-b" && card.status == "pending")
+        );
+        rt.finish_turn("bot-b", BotMood::Responded);
+        rt.finish_relay_window("ch-other", admission_b.generation);
+        assert!(rt.queued_human_message_is_ready("bot-d"));
+
+        // The person resumes the stopped bot's queue when they choose to.
+        rt.resume_queued_human_messages(TurnHand::Person, "bot-a")
+            .unwrap();
+        assert!(rt.queued_human_message_is_ready("bot-a"));
+    }
+
+    #[test]
+    fn a_question_card_takes_the_answers_it_asked_for_and_no_others() {
+        let rt = BotsRuntime::default();
+        let mut card = approval_card("q-1", "bot-a", "ch-main", "request_user_input", 1_000);
+        card.kind = QUESTION_CARD.to_string();
+        card.questions = vec![
+            BotQuestionPrompt {
+                id: "colour".to_string(),
+                header: "Colour".to_string(),
+                question: "Which colour?".to_string(),
+                options: ["red", "blue"]
+                    .map(|label| BotQuestionOption {
+                        label: label.to_string(),
+                        description: String::new(),
+                    })
+                    .to_vec(),
+                other: false,
+            },
+            BotQuestionPrompt {
+                id: "why".to_string(),
+                header: "Why".to_string(),
+                question: "Why?".to_string(),
+                options: Vec::new(),
+                other: true,
+            },
+        ];
+        let waiting = rt.register_approval_waiter(card);
+        let answer = |answers: Option<Vec<Vec<&str>>>| {
+            rt.resolve_approval(
+                TurnHand::Person,
+                "q-1",
+                "allow",
+                answers.map(|rows| {
+                    rows.into_iter()
+                        .map(|row| row.into_iter().map(str::to_string).collect())
+                        .collect()
+                }),
+            )
+        };
+
+        assert!(
+            answer(None).is_err(),
+            "a question is not allowed without its answers"
+        );
+        assert!(
+            answer(Some(vec![vec!["red"]])).is_err(),
+            "one answer for two questions"
+        );
+        assert!(
+            answer(Some(vec![vec!["green"], vec!["it is"]])).is_err(),
+            "green was not offered"
+        );
+        assert!(
+            answer(Some(vec![vec!["red"], vec![" "]])).is_err(),
+            "a blank answer"
+        );
+        assert!(
+            answer(Some(vec![vec![], vec!["it is"]])).is_err(),
+            "an empty answer list"
+        );
+        assert!(waiting.try_recv().is_err(), "a refused answer wakes nobody");
+        assert_eq!(
+            rt.approvals_snapshot()[0].status,
+            "pending",
+            "and the card stays open"
+        );
+
+        let resolved = answer(Some(vec![vec!["red"], vec!["  because  "]])).expect("valid answers");
+        assert_eq!(resolved.status, "allowed");
+        assert_eq!(
+            waiting.try_recv(),
+            Ok(ApprovalReply {
+                status: "allowed".to_string(),
+                answers: vec![vec!["red".to_string()], vec!["because".to_string()]],
+            })
+        );
+
+        // An approval card asks nothing, and a refusal carries no answers.
+        rt.register_approval_waiter(approval_card("a-1", "bot-a", "ch-main", "shell", 2_000));
+        assert!(
+            rt.resolve_approval(
+                TurnHand::Person,
+                "a-1",
+                "allow",
+                Some(vec![vec!["yes".to_string()]])
+            )
+            .is_err()
+        );
+        let refused =
+            rt.register_approval_waiter(approval_card("a-2", "bot-a", "ch-main", "shell", 2_000));
+        rt.resolve_approval(
+            TurnHand::Person,
+            "a-2",
+            "deny",
+            Some(vec![vec!["x".to_string()]]),
+        )
+        .expect("a refusal is a refusal whatever rides with it");
+        assert_eq!(refused.try_recv(), Ok(ApprovalReply::status("denied")));
+    }
+
+    #[test]
+    fn a_refused_card_leaves_the_turn_on_so_its_stop_stays() {
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-a", BotProvider::Claude, "profile-a");
+        let mood = || rt.moods_snapshot(std::slice::from_ref(&bot))["bot-a"];
+
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1_000)
+            .expect("the turn starts");
+        for (id, tool) in [("appr-1", "shell"), ("appr-2", "request_user_input")] {
+            let waiting =
+                rt.register_approval_waiter(approval_card(id, "bot-a", "ch-main", tool, 2_000));
+            assert_eq!(mood(), BotMood::Waiting, "the turn waits on the card");
+            rt.resolve_approval(TurnHand::Person, id, "deny", None)
+                .expect("the person refuses");
+            assert_eq!(waiting.try_recv(), Ok(ApprovalReply::status("denied")));
+            assert_eq!(
+                mood(),
+                BotMood::Working,
+                "the bot goes on with the refusal, so the turn is still on"
+            );
+        }
+        assert!(
+            !rt.turn_cancel("ch-main", "bot-a").is_cancelled(),
+            "the refusal is not a stop"
+        );
+        assert!(
+            rt.cancel_turn(TurnHand::Person, "ch-main", "bot-a")
+                .expect("the person's press")
+                .is_some(),
+            "the turn can still be stopped after its cards were refused"
+        );
+        assert_eq!(mood(), BotMood::Idle, "a stop is what rests the bot");
+
+        // With no turn on, a refusal has nothing running to keep.
+        rt.finish_turn("bot-a", BotMood::Idle);
+        rt.register_approval_waiter(approval_card("appr-3", "bot-a", "ch-main", "shell", 3_000));
+        rt.resolve_approval(TurnHand::Person, "appr-3", "deny", None)
+            .expect("the person refuses");
+        assert_eq!(mood(), BotMood::Idle);
+    }
+
+    // ---- A room's discussion: the same relay guard, run by fake turns. ----
+
+    const TOPIC: &str = "Which launch comes first";
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    /// The person's untagged message in a room of `members`: the chair answers first
+    /// (the person's own turn), then the rest of the round is waiting in the window.
+    fn open_discussion(
+        rt: &BotsRuntime,
+        registry: &BotRegistry,
+        members: &[String],
+        text: &str,
+    ) -> RelayWindow {
+        let chair = registry.get(&members[0]).unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, chair, 1_000)
+            .unwrap();
+        rt.finish_turn(&chair.id, BotMood::Responded);
+        rt.start_discussion_after_turn(
+            RELAY_CHANNEL,
+            admission.generation,
+            1_000,
+            discussion_hops(members, text, 1, false),
+            members.len(),
+        )
+        .unwrap()
+    }
+
+    /// One turn the discussion asked for, as the turn's runner saw it.
+    struct AskedTurn {
+        bot: String,
+        role: DiscussionRole,
+        began_ms: i64,
+        deadline_ms: i64,
+        prompt: String,
+    }
+
+    /// Runs a window of discussion turns with fake bots: each turn takes 100 s of
+    /// the clock and says what `reply` returns (`None` is a turn that was stopped).
+    fn run_discussion(
+        rt: &BotsRuntime,
+        registry: &BotRegistry,
+        window: RelayWindow,
+        clock: &std::cell::Cell<i64>,
+        mut reply: impl FnMut(&str, DiscussionRole) -> Option<String>,
+    ) -> (
+        Vec<AskedTurn>,
+        Vec<ChannelMessage>,
+        BotsRelayContinueResponse,
+    ) {
+        let generation = window.generation;
+        let (mut asked, mut kept) = (Vec::new(), Vec::new());
+        let response = rt.run_relay_window(
+            window,
+            || clock.get(),
+            || Ok(registry.clone()),
+            |_, bot, hop, grant| {
+                let role = hop.role.expect("a discussion hop has its role");
+                assert_eq!(
+                    grant.system_hint, None,
+                    "a discussion turn is asked by its role"
+                );
+                asked.push(AskedTurn {
+                    bot: bot.id.clone(),
+                    role,
+                    began_ms: clock.get(),
+                    deadline_ms: grant.deadline_ms,
+                    prompt: zerocode_core::bots::discussion_input(
+                        role,
+                        Some(TOPIC),
+                        &hop.source_text,
+                    ),
+                });
+                let said = reply(&bot.id, role);
+                clock.set(clock.get() + 100_000);
+                let Some(said) = said else {
+                    rt.finish_turn(&bot.id, BotMood::Idle);
+                    return None;
+                };
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                let (kind, text) = zerocode_core::bots::discussion_reply(role, said);
+                let message = ChannelMessage {
+                    seq: 100 + kept.len() as u64,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind,
+                    text,
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: clock.get(),
+                };
+                kept.push(message.clone());
+                Some(message)
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        (asked, kept, response)
+    }
+
+    #[test]
+    fn an_untagged_message_runs_the_chair_then_each_member_then_the_chair_concludes_each_turn_on_its_own_clock()
+     {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let text = "Which one ships first?";
+        assert!(opens_discussion(&registry, &members, text));
+
+        let window = open_discussion(&rt, &registry, &members, text);
+        let clock = std::cell::Cell::new(2_000);
+        let (asked, kept, response) =
+            run_discussion(&rt, &registry, window, &clock, |bot, role| {
+                Some(match role {
+                    DiscussionRole::Conclude { .. } => {
+                        "CONCLUSION: ship b first\nNEXT: plan it".to_string()
+                    }
+                    DiscussionRole::Speak { .. } => format!("{bot} has a view"),
+                })
+            });
+
+        // The chair's own turn came first; these are the other three of the four.
+        let order: Vec<&str> = asked.iter().map(|turn| turn.bot.as_str()).collect();
+        assert_eq!(order, ["bot-b", "bot-c", "bot-a"]);
+        assert_eq!(
+            asked.iter().map(|turn| turn.role).collect::<Vec<_>>(),
+            [
+                DiscussionRole::Speak {
+                    index: 2,
+                    of: 3,
+                    may_pass: false
+                },
+                DiscussionRole::Speak {
+                    index: 3,
+                    of: 3,
+                    may_pass: false
+                },
+                DiscussionRole::Conclude { all_passed: false },
+            ]
+        );
+        assert_eq!(
+            1 + asked.len(),
+            usize::from(zerocode_core::bots::discussion_turns(members.len())),
+            "bots 3 x 1 round + the conclusion = 4 turns"
+        );
+        assert_eq!(
+            kept.iter().map(|line| line.kind).collect::<Vec<_>>(),
+            [
+                ChannelMessageKind::Bot,
+                ChannelMessageKind::Bot,
+                ChannelMessageKind::DiscussionConclusion
+            ]
+        );
+        for turn in &asked {
+            assert!(
+                turn.prompt.contains(TOPIC) && turn.prompt.ends_with(text),
+                "{}",
+                turn.prompt
+            );
+            // Each turn has 120 s from the moment it begins, not from the chain's start.
+            assert_eq!(turn.deadline_ms, turn.began_ms + DEFAULT_CHAIN_BUDGET_MS);
+        }
+        assert!(
+            asked[2].began_ms - 1_000 > DEFAULT_CHAIN_BUDGET_MS,
+            "the last turn began after the 120 s one chain clock would have allowed"
+        );
+        assert!(response.pending_relay.is_none() && response.discarded_relay_peers.is_empty());
+        assert_eq!(response.peer_replies.len(), 3);
+        let guard = guard_of(&rt);
+        assert_eq!((guard.replies_used, guard.reply_budget()), (3, 3));
+        assert_eq!(rt.budget_snapshot().active_turns, 0);
+    }
+
+    #[test]
+    fn a_tag_answers_alone_and_a_room_of_one_or_none_never_discusses() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let text = "@bot-c one word please";
+        assert!(!opens_discussion(&registry, &members, text));
+        assert!(
+            !opens_discussion(&registry, &members, "@bot-d is not a member but is tagged"),
+            "any tag keeps the direct road"
+        );
+        assert!(opens_discussion(&registry, &members, "bot-b without a tag"));
+        assert!(!opens_discussion(&registry, &members[..1], "no tag"));
+        assert!(!opens_discussion(
+            &registry,
+            &[],
+            "a room from before members"
+        ));
+        assert_eq!(
+            room_members(&registry, &names(&["bot-a", "ghost", "bot-b"])),
+            ["bot-a", "bot-b"],
+            "a bot that was deleted drops out of the room"
+        );
+
+        // The tagged bot's own turn is the whole of it: no hop, no turn, no conclusion.
+        let tagged = registry.get("bot-c").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
+            .unwrap();
+        rt.finish_turn("bot-c", BotMood::Responded);
+        let hops = relay_hops_from_mentions(
+            &format!("{text}\nA plain reply."),
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert!(hops.is_empty());
+        let window = rt
+            .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, hops)
+            .unwrap();
+        let mut turns = 0;
+        let response = rt.run_relay_window(
+            window,
+            || 2_000,
+            || Ok(registry.clone()),
+            |_, _, _, _| {
+                turns += 1;
+                None
+            },
+        );
+        assert_eq!(turns, 0);
+        assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
+        let guard = guard_of(&rt);
+        assert_eq!(
+            (guard.reply_budget(), guard.clock),
+            (MAX_PEER_REPLIES, ChainClock::WholeChain)
+        );
+    }
+
+    #[test]
+    fn stop_in_the_second_turn_ends_it_and_nothing_of_the_rest_runs_or_is_kept() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let window = open_discussion(&rt, &registry, &members, "Which one ships first?");
+        let generation = window.generation;
+        let clock = std::cell::Cell::new(2_000);
+        let mut stopped = None;
+        let (asked, kept, response) = run_discussion(&rt, &registry, window, &clock, |bot, _| {
+            assert_eq!(bot, "bot-b", "no turn runs after the one that was stopped");
+            stopped = Some(rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, bot));
+            None
+        });
+
+        assert!(
+            matches!(stopped, Some(Ok(Some(_)))),
+            "the press found the turn"
+        );
+        assert_eq!(asked.len(), 1, "turns 3 and 4 never began");
+        assert!(
+            kept.is_empty() && response.peer_replies.is_empty(),
+            "no partial words are kept"
+        );
+        assert!(response.pending_relay.is_none() && rt.pending_relays_snapshot().is_empty());
+        let guard = guard_of(&rt);
+        assert!(
+            guard.generation > generation,
+            "the chain ended where it stood"
+        );
+        assert_eq!((guard.replies_used, guard.deadline_ms), (0, None));
+        assert_eq!(rt.budget_snapshot().active_turns, 0, "every bot is at rest");
+        assert_eq!(
+            rt.request_peer_reply(RELAY_CHANNEL, "bot-c", "ping", 9_000, registry.get("bot-c")),
+            Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)),
+            "nothing can carry on after a Stop"
+        );
+    }
+
+    #[test]
+    fn a_tag_in_a_room_that_discusses_asks_no_peer_whatever_the_reply_names() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let reply = "Done. Ask @bot-b and @bot-d to check it too.";
+        for (what, person) in [
+            ("one tag", "@bot-c one word please"),
+            ("two tags", "@bot-c @bot-a both of you, one word"),
+        ] {
+            // The tagged bot's reply names two other bots; a room that discusses asks neither.
+            let hops = peer_hops_after_reply(true, person, reply, &registry.bots, "bot-c", 1);
+            assert!(hops.is_empty(), "{what}: a tag is answered alone");
+            let tagged = registry.get("bot-c").unwrap();
+            let admission = rt
+                .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
+                .unwrap();
+            rt.finish_turn("bot-c", BotMood::Responded);
+            let window = rt
+                .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, hops)
+                .unwrap();
+            let mut turns = 0;
+            let response = rt.run_relay_window(
+                window,
+                || 2_000,
+                || Ok(registry.clone()),
+                |_, _, _, _| {
+                    turns += 1;
+                    None
+                },
+            );
+            rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
+            assert_eq!(
+                turns, 0,
+                "{what}: no relay turn begins after the tagged one"
+            );
+            assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
+            assert_eq!(guard_of(&rt).replies_used, 0, "{what}");
+        }
+
+        // A room that does not discuss keeps the relay it always had: the names the reply
+        // holds are asked in turn.
+        let hops = peer_hops_after_reply(
+            false,
+            "@bot-c one word please",
+            reply,
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert_eq!(
+            hops.iter()
+                .map(|hop| hop.bot_id.as_str())
+                .collect::<Vec<_>>(),
+            ["bot-b", "bot-d"]
+        );
+    }
+
+    #[test]
+    fn the_chair_still_concludes_when_every_other_member_is_busy_or_gone() {
+        let text = "Which one ships first?";
+        let members = names(&["bot-a", "bot-b"]);
+        for extra_round in [false, true] {
+            for gone in [true, false] {
+                let rt = BotsRuntime::default();
+                let registry = mixed_registry(&[]);
+                let clock = std::cell::Cell::new(2_000);
+                let window = if extra_round {
+                    clock.set(500_000);
+                    rt.continue_discussion(
+                        TurnHand::Person,
+                        RELAY_CHANNEL,
+                        members.len(),
+                        500_000,
+                        discussion_hops(&members, text, 7, true),
+                    )
+                    .unwrap()
+                } else {
+                    open_discussion(&rt, &registry, &members, text)
+                };
+                // The only other member is deleted while the round runs, or is busy in another room.
+                let mut shown = registry.clone();
+                if gone {
+                    shown.bots.retain(|bot| bot.id != "bot-b");
+                } else {
+                    rt.begin_system_turn("ch-elsewhere", registry.get("bot-b").unwrap(), 1_000)
+                        .unwrap();
+                }
+                let (asked, kept, response) =
+                    run_discussion(&rt, &shown, window, &clock, |_, role| match role {
+                        DiscussionRole::Speak { .. } => Some("The same view.".to_string()),
+                        DiscussionRole::Conclude { .. } => Some("CONCLUSION: ship a".to_string()),
+                    });
+                let what = format!("extra round {extra_round}, member gone {gone}");
+                assert_eq!(
+                    asked
+                        .iter()
+                        .map(|turn| (
+                            turn.bot.as_str(),
+                            matches!(turn.role, DiscussionRole::Conclude { .. })
+                        ))
+                        .collect::<Vec<_>>(),
+                    if extra_round {
+                        vec![("bot-a", false), ("bot-a", true)]
+                    } else {
+                        vec![("bot-a", true)]
+                    },
+                    "{what}: the chair concludes after whatever turns could run"
+                );
+                assert_eq!(
+                    kept.last().map(|line| line.kind),
+                    Some(ChannelMessageKind::DiscussionConclusion),
+                    "{what}: the conclusion card is kept"
+                );
+                assert_eq!(response.peer_replies.len(), kept.len(), "{what}");
+                assert!(response.pending_relay.is_none(), "{what}");
+                let used = guard_of(&rt).replies_used;
+                assert_eq!(
+                    used,
+                    if extra_round { 2 } else { 1 },
+                    "{what}: the budget bounds it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stop_pressed_between_two_turns_ends_the_chain_before_the_next_turn_begins() {
+        let text = "Which one ships first?";
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+
+        // Between the chair's turn and the second one: nothing runs, yet the chain is open.
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let window = open_discussion(&rt, &registry, &members, text);
+        let generation = window.generation;
+        assert!(
+            rt.lock_state().turn_cancels.is_empty(),
+            "no turn is running"
+        );
+        assert!(
+            rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-d")
+                .unwrap()
+                .is_none(),
+            "a bot that spoke no turn of the chain is nobody's to stop"
+        );
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+            .unwrap();
+        assert!(stopped.is_some(), "the press ended the chain it found open");
+        let clock = std::cell::Cell::new(2_000);
+        let (asked, kept, response) = run_discussion(&rt, &registry, window, &clock, |bot, _| {
+            panic!("turn of {bot} began after the Stop")
+        });
+        assert!(asked.is_empty() && kept.is_empty() && response.peer_replies.is_empty());
+        assert!(response.pending_relay.is_none() && rt.pending_relays_snapshot().is_empty());
+        let guard = guard_of(&rt);
+        assert!(guard.generation > generation, "the generation moved on");
+        assert_eq!((guard.replies_used, guard.deadline_ms), (0, None));
+        assert!(
+            rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+                .unwrap()
+                .is_none(),
+            "a second press has nothing left to stop"
+        );
+        assert_eq!(
+            rt.request_peer_reply(RELAY_CHANNEL, "bot-b", "ping", 9_000, registry.get("bot-b")),
+            Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted))
+        );
+        assert_eq!(rt.budget_snapshot().active_turns, 0);
+
+        // Between the second turn and the third: the second stands, the rest never begin.
+        let rt = BotsRuntime::default();
+        let window = open_discussion(&rt, &registry, &members, text);
+        let (loads, pressed) = (std::cell::Cell::new(0), std::cell::Cell::new(None));
+        let mut begun = Vec::new();
+        let response = rt.run_relay_window(
+            window,
+            || 2_000,
+            || {
+                loads.set(loads.get() + 1);
+                if loads.get() == 2 {
+                    let stopped = rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-b");
+                    pressed.set(Some(stopped.expect("the person's press").is_some()));
+                }
+                Ok(registry.clone())
+            },
+            |_, bot, hop, _| {
+                begun.push(bot.id.clone());
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                Some(ChannelMessage {
+                    seq: 100,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind: ChannelMessageKind::Bot,
+                    text: "a view".to_string(),
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: 2_000,
+                })
+            },
+        );
+        assert_eq!(pressed.get(), Some(true), "the press found the chain open");
+        assert_eq!(begun, ["bot-b"], "turns 3 and 4 never began");
+        assert_eq!(response.peer_replies.len(), 1);
+        assert!(response.pending_relay.is_none() && rt.pending_relays_snapshot().is_empty());
+    }
+
+    #[test]
+    fn an_extra_round_where_everyone_stands_aside_goes_straight_to_the_chairs_updated_conclusion() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let text = "Which one ships first?";
+        let clock = std::cell::Cell::new(2_000);
+        let first = open_discussion(&rt, &registry, &members, text);
+        run_discussion(&rt, &registry, first, &clock, |_, _| {
+            Some("a view".to_string())
+        });
+
+        let hops = discussion_hops(&members, text, 7, true);
+        assert_eq!(
+            hops.iter()
+                .map(|hop| hop.bot_id.as_str())
+                .collect::<Vec<_>>(),
+            ["bot-a", "bot-b", "bot-c", "bot-a"],
+            "every member once more, the chair first, and the chair closes"
+        );
+        assert_eq!(hops[0].triggered_by_bot_id, "person");
+        let all_quiet = rt
+            .continue_discussion(
+                TurnHand::Person,
+                RELAY_CHANNEL,
+                members.len(),
+                500_000,
+                hops,
+            )
+            .unwrap();
+        clock.set(500_000);
+        let mut words = ["PASS", "없음", "pass."].into_iter();
+        let (asked, kept, response) =
+            run_discussion(&rt, &registry, all_quiet, &clock, |_, role| match role {
+                DiscussionRole::Speak { .. } => words.next().map(str::to_string),
+                DiscussionRole::Conclude { .. } => Some("CONCLUSION: unchanged".to_string()),
+            });
+        assert_eq!(
+            kept.iter().map(|line| line.kind).collect::<Vec<_>>(),
+            [
+                ChannelMessageKind::DiscussionSkip,
+                ChannelMessageKind::DiscussionSkip,
+                ChannelMessageKind::DiscussionSkip,
+                ChannelMessageKind::DiscussionConclusion
+            ]
+        );
+        assert!(
+            kept[..3].iter().all(|line| line.text.is_empty()),
+            "a stood-aside turn keeps no words"
+        );
+        assert_eq!(asked[3].role, DiscussionRole::Conclude { all_passed: true });
+        assert!(asked[3].prompt.contains("restate the standing conclusion"));
+        assert!(asked[0].prompt.contains("single word PASS"));
+        assert!(response.pending_relay.is_none());
+        let guard = guard_of(&rt);
+        assert_eq!(
+            (guard.replies_used, guard.reply_budget()),
+            (4, 4),
+            "bots 3 + 1 conclusion = N + 1"
+        );
+
+        // One member with something to add keeps the chair's conclusion an ordinary one.
+        let hops = discussion_hops(&members, text, 7, true);
+        let some_talk = rt
+            .continue_discussion(
+                TurnHand::Person,
+                RELAY_CHANNEL,
+                members.len(),
+                900_000,
+                hops,
+            )
+            .unwrap();
+        let (asked, kept, _) =
+            run_discussion(&rt, &registry, some_talk, &clock, |bot, role| match role {
+                DiscussionRole::Speak { .. } if bot == "bot-b" => {
+                    Some("One more point.".to_string())
+                }
+                DiscussionRole::Speak { .. } => Some("없음".to_string()),
+                DiscussionRole::Conclude { .. } => Some("CONCLUSION: updated".to_string()),
+            });
+        assert_eq!(
+            asked[3].role,
+            DiscussionRole::Conclude { all_passed: false }
+        );
+        assert_eq!(kept[1].kind, ChannelMessageKind::Bot);
+        assert_eq!(kept[0].kind, ChannelMessageKind::DiscussionSkip);
+    }
+
+    #[test]
+    fn a_restart_leaves_no_discussion_to_resume() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let _waiting = open_discussion(&rt, &registry, &members, "Which one ships first?");
+        let saved = serde_json::to_string(&guard_of(&rt)).expect("the guard's own form");
+        assert!(!saved.contains("max_replies") && !saved.contains("clock"));
+
+        // A new run of the app starts from nothing: no waiting turn, no open chain, no running turn.
+        let restarted = BotsRuntime::default();
+        assert!(restarted.pending_relays_snapshot().is_empty());
+        assert_eq!(restarted.budget_snapshot().active_turns, 0);
+        assert_eq!(
+            restarted.request_peer_reply(
+                RELAY_CHANNEL,
+                "bot-b",
+                "ping",
+                5_000,
+                registry.get("bot-b")
+            ),
+            Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted))
+        );
+        // And what the guard saved reads back as a plain relay's, never a discussion's.
+        let back: RelayGuardState = serde_json::from_str(&saved).expect("reads back");
+        assert_eq!(
+            (back.reply_budget(), back.clock),
+            (MAX_PEER_REPLIES, ChainClock::WholeChain)
+        );
+    }
+
+    #[test]
+    fn a_bot_or_a_routine_can_neither_open_a_round_nor_stop_a_turn_nor_renew_a_discussion() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                rt.continue_discussion(
+                    hand,
+                    RELAY_CHANNEL,
+                    3,
+                    1_000,
+                    discussion_hops(&members, "q", 1, true)
+                )
+                .err(),
+                Some(BotsError::HumanHandRequired.to_string())
+            );
+            assert_eq!(
+                rt.cancel_turn(hand, RELAY_CHANNEL, "bot-b").err(),
+                Some(BotsError::HumanHandRequired)
+            );
+            assert_eq!(
+                rt.stop_relay(hand, RELAY_CHANNEL),
+                Err(BotsError::HumanHandRequired)
+            );
+        }
+        assert!(rt.lock_state().relays.is_empty(), "a refusal opens nothing");
+
+        // A bot's own reply spends the budget a person opened and never raises it.
+        let window = open_discussion(&rt, &registry, &members, "q");
+        drop(window);
+        let before = guard_of(&rt);
+        assert_eq!(before.reply_budget(), 3);
+        assert!(matches!(
+            rt.request_peer_reply(
+                RELAY_CHANNEL,
+                "bot-b",
+                "hello",
+                2_000,
+                registry.get("bot-b")
+            ),
+            Ok(RelayDecision::Allow { reply_index: 1, .. })
+        ));
+        assert_eq!(guard_of(&rt).reply_budget(), 3);
+        // Even the person cannot start an extra round while the room is still at work.
+        assert!(
+            rt.continue_discussion(
+                TurnHand::Person,
+                RELAY_CHANNEL,
+                3,
+                3_000,
+                discussion_hops(&members, "q", 1, true)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_rounds_turns_name_who_speaks_in_what_place() {
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let first = discussion_hops(&members, "q", 5, false);
+        assert_eq!(
+            first
+                .iter()
+                .map(|hop| (
+                    hop.bot_id.as_str(),
+                    hop.triggered_by_bot_id.as_str(),
+                    hop.role.unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "bot-b",
+                    "bot-a",
+                    DiscussionRole::Speak {
+                        index: 2,
+                        of: 3,
+                        may_pass: false
+                    }
+                ),
+                (
+                    "bot-c",
+                    "bot-b",
+                    DiscussionRole::Speak {
+                        index: 3,
+                        of: 3,
+                        may_pass: false
+                    }
+                ),
+                (
+                    "bot-a",
+                    "bot-c",
+                    DiscussionRole::Conclude { all_passed: false }
+                ),
+            ]
+        );
+        assert!(
+            first
+                .iter()
+                .all(|hop| hop.reply_to_seq == 5 && hop.source_text == "q")
+        );
+        let extra = discussion_hops(&members, "q", 5, true);
+        assert!(
+            extra
+                .iter()
+                .take(3)
+                .all(|hop| matches!(hop.role, Some(DiscussionRole::Speak { may_pass: true, .. })))
+        );
+        assert_eq!(extra.len(), 4);
     }
 
     impl BotsRuntime {
