@@ -18,11 +18,10 @@ members = [
     "crates/zerocode-shell-cmd-jira",
     "crates/zerocode-shell-cmd-linear",
     "crates/zerocode-shell",
-    "tools/asar-reader",
 ]
 
 [workspace.package]
-version = "1.1.203"
+version = "1.1.204"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
