@@ -38458,6 +38458,8 @@ mod bot_turns {
                 account_id: account_id.map(str::to_string),
                 model: "auto".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: workspace_path.map(str::to_string),
             custom_endpoint: None,
@@ -40863,6 +40865,8 @@ mod bot_turns {
                 account_id: None,
                 model: "qwen2.5-coder:14b".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -42055,8 +42059,8 @@ mod bots_shared_context {
     #[test]
     fn providers_report_their_wire_capabilities() {
         let providers = collect_providers();
-        let [codex, claude, antigravity, endpoint] = providers.as_slice() else {
-            panic!("expected the four runnable providers")
+        let [codex, claude, antigravity, acp, endpoint] = providers.as_slice() else {
+            panic!("expected the five runnable providers")
         };
         assert_eq!(codex.provider, BotProvider::Codex);
         assert_eq!(codex.wire_kind, BotWireKind::AppServer);
@@ -42066,6 +42070,9 @@ mod bots_shared_context {
         assert!(claude.supports_effort && !claude.supports_multiplexing);
         assert_eq!(antigravity.provider, BotProvider::Antigravity);
         assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
+        assert_eq!(acp.provider, BotProvider::Acp);
+        assert_eq!(acp.wire_kind, BotWireKind::Acp);
+        assert!(!acp.supports_effort && !acp.reports_system_login);
         // An endpoint bot has no account, no login to report and no effort to
         // pick; each of its turns is a process of its own.
         assert_eq!(endpoint.provider, BotProvider::ZoEndpoint);
@@ -42125,8 +42132,11 @@ mod bots_shared_context {
                 .iter()
                 .filter(|row| row.provider == meta.provider)
                 .collect();
-            if meta.provider.uses_custom_endpoint() {
-                assert!(rows.is_empty(), "an endpoint bot has no account row");
+            if meta.provider.uses_custom_endpoint() || meta.provider == BotProvider::Acp {
+                assert!(
+                    rows.is_empty(),
+                    "an endpoint or ACP bot has no ZeroCode-managed account row"
+                );
                 assert!(!meta.reports_system_login);
                 continue;
             }
@@ -42580,7 +42590,7 @@ mod bots_providers {
     }
 
     #[test]
-    fn the_forms_providers_are_the_four_a_bot_runs_on_and_acp_is_refused() {
+    fn the_forms_providers_are_the_five_a_bot_runs_on_including_acp() {
         let providers = collect_providers();
         assert_eq!(
             providers
@@ -42591,6 +42601,7 @@ mod bots_providers {
                 BotProvider::Codex,
                 BotProvider::Claude,
                 BotProvider::Antigravity,
+                BotProvider::Acp,
                 BotProvider::ZoEndpoint
             ]
         );
@@ -42598,17 +42609,13 @@ mod bots_providers {
         for meta in &providers {
             assert_eq!(ensure_runnable_provider(meta.provider), Ok(()));
         }
-        assert_eq!(
-            ensure_runnable_provider(BotProvider::Acp),
-            Err("provider_not_runnable".to_string()),
-            "a bot is not saved on a provider that has no road, and none is run in its place"
-        );
     }
 
-    /// The tools of the catalog that no bot runs on are listed as they are: installed or not, never runnable, each
-    /// with a reason in a word the window words, and the four a bot does run on are not among them.
+    /// The tools of the catalog outside the four named providers are listed as installed or not;
+    /// allowlisted ACP tools (`opencode`, `goose`) are runnable as bots while interactive-only or
+    /// unwired tools stay non-runnable.
     #[test]
-    fn the_ides_other_tools_are_listed_with_a_status_and_none_runs_as_a_bot() {
+    fn the_ides_other_tools_are_listed_with_a_status_and_allowlisted_acp_runs_as_a_bot() {
         let rows = collect_external_providers(&presence(&[
             AgentKind::Zo,
             AgentKind::Claude,
@@ -42617,22 +42624,38 @@ mod bots_providers {
             AgentKind::Grok,
             AgentKind::Devin,
         ]));
-        let listed: Vec<(&str, bool, Option<&str>)> = rows
+        let listed: Vec<(&str, bool, bool, Option<&str>)> = rows
             .iter()
-            .map(|row| (row.id.as_str(), row.installed, row.reason_code))
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    row.installed,
+                    row.runnable_as_bot,
+                    row.reason_code,
+                )
+            })
             .collect();
         assert_eq!(
             listed,
             [
-                (AgentKind::Devin.slug(), true, Some("interactive_only")),
-                (AgentKind::Opencode.slug(), false, Some("acp_not_wired")),
-                (AgentKind::Grok.slug(), true, Some("acp_not_wired")),
+                (
+                    AgentKind::Devin.slug(),
+                    true,
+                    false,
+                    Some("interactive_only")
+                ),
+                (AgentKind::Opencode.slug(), false, true, None),
+                (AgentKind::Grok.slug(), true, false, Some("acp_not_wired")),
             ],
-            "the installed ones and the two the person named, in the catalog's order, without the four bots run on"
+            "the installed ones and the two the person named, in the catalog's order"
         );
         for row in &rows {
-            assert!(!row.runnable_as_bot, "{} is runnable as a bot", row.id);
-            assert_eq!(row.status, "not_yet_supported", "{}", row.id);
+            let expected_status = if row.runnable_as_bot {
+                "supported"
+            } else {
+                "not_yet_supported"
+            };
+            assert_eq!(row.status, expected_status, "{}", row.id);
             assert_eq!(
                 row.label,
                 zerocode_core::agent::agent_spec(&row.id)
@@ -42723,7 +42746,12 @@ mod bots_providers {
                 (AgentKind::Grok.slug(), true)
             ]
         );
-        assert!(rows.iter().all(|row| !row.runnable_as_bot));
+        assert!(
+            rows.iter().all(|row| {
+                row.runnable_as_bot == zerocode_core::agent::acp_bot_wire_road(&row.id).is_some()
+            }),
+            "only allowlisted ACP CLIs report runnable_as_bot"
+        );
     }
 
     /// What the IDE saved: a key-signed connection with its key, a local server with none, one whose key is not
@@ -42880,6 +42908,8 @@ mod bots_providers {
                 account_id: None,
                 model: "acme-large".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: Some(BotCustomEndpoint {
@@ -43055,6 +43085,8 @@ mod bots_providers {
                 account_id: None,
                 model: "gpt-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43136,6 +43168,8 @@ mod bots_providers {
                 account_id: None,
                 model: "gpt-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43219,6 +43253,8 @@ mod bots_providers {
                 account_id: None,
                 model: "model-x".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43334,18 +43370,54 @@ mod bots_providers {
             r#"{{"event":"step_update","step_type":"text","delta":"{huge_delta}"}}"#
         ));
         assert_eq!(capped_acc.live_text.len(), 512 * 1024);
+
+        // Real agy 1.5.x nested stream-json envelope (`init.*`, `step_update.text_delta`,
+        // `step_update.step_type = user_input | agent_response`, `result.status = SUCCESS | ERROR`).
+        let mut nested = AgyStreamAccumulator::default();
+        nested.ingest_line(
+            r#"{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-neon"}}"#,
+        );
+        assert_eq!(nested.activity, BotActivityKind::Thinking);
+        nested.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        );
+        assert_eq!(nested.activity, BotActivityKind::Thinking);
+        nested.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#,
+        );
+        nested.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"world!"}}"#,
+        );
+        assert_eq!(nested.live_text, "Hello world!");
+        assert_eq!(nested.activity, BotActivityKind::WritingReply);
+        nested.ingest_line(
+            r#"{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"Hello world!\n","usage":{"input_tokens":13944,"output_tokens":36,"cache_read_tokens":1000}}}"#,
+        );
+        assert_eq!(nested.finish_reply().expect("nested reply"), "Hello world!");
+        assert_eq!(nested.input_tokens, Some(13944));
+        assert_eq!(nested.output_tokens, Some(36));
+        assert_eq!(nested.cached_tokens, Some(1000));
+
+        let mut nested_err = AgyStreamAccumulator::default();
+        nested_err.ingest_line(
+            r#"{"event":"result","result":{"status":"ERROR","response":"","error":"bad input"}}"#,
+        );
+        assert!(nested_err.finish_reply().is_err());
     }
 
     #[test]
     fn composer_attachments_reject_secrets_and_unpicked_outside_paths_and_mask_tokens() {
-        use crate::cmd::bots::resolve_composer_attachments;
+        use crate::cmd::bots::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
+        let cfg = tempfile::tempdir().expect("cfg");
         let ws = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside");
 
         std::fs::write(ws.path().join(".env"), "SECRET=123").expect("write env");
-        let err = resolve_composer_attachments(
+        let err = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-main",
             &[ComposerAttachmentInput {
                 path: ws.path().join(".env").to_string_lossy().into_owned(),
                 line_start: None,
@@ -43359,7 +43431,9 @@ mod bots_providers {
 
         let outside_file = outside.path().join("notes.txt");
         std::fs::write(&outside_file, "outside secret").expect("write outside");
-        let err_outside = resolve_composer_attachments(
+        let err_outside = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-main",
             &[ComposerAttachmentInput {
                 path: outside_file.to_string_lossy().into_owned(),
                 line_start: None,
@@ -43374,7 +43448,9 @@ mod bots_providers {
         let ws_file = ws.path().join("config.txt");
         let fake_tok = format!("sk-ant-api03-{}", "A".repeat(32));
         std::fs::write(&ws_file, format!("line1\nkey={fake_tok}\nline3\n")).expect("write ws");
-        let (block, metas) = resolve_composer_attachments(
+        let (block, metas, images) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-main",
             &[ComposerAttachmentInput {
                 path: "config.txt".to_string(),
                 line_start: Some(2),
@@ -43384,6 +43460,7 @@ mod bots_providers {
             |_| false,
         )
         .expect("workspace attachment ok");
+        assert!(images.is_empty());
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].display_path, "config.txt");
         assert_eq!(metas[0].line_start, Some(2));
@@ -43415,6 +43492,8 @@ mod bots_providers {
                 account_id: Some("profile-a1".to_string()),
                 model: "claude-sonnet".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43451,9 +43530,20 @@ mod bots_providers {
             BotTurnErrorKind::RateLimited
         );
         assert_eq!(
+            BotTurnErrorKind::classify("The usage limit has been reached for your account", false),
+            BotTurnErrorKind::RateLimited
+        );
+        assert_eq!(
             BotTurnErrorKind::classify("account expired", true),
             BotTurnErrorKind::AuthRequired
         );
+        let pre_token_rl = crate::cmd::bots::TurnError::from("429 too many requests".to_string());
+        assert!(!pre_token_rl.emitted_output());
+        assert_eq!(pre_token_rl.error_kind(), BotTurnErrorKind::RateLimited);
+        let mid_turn_rl = crate::cmd::bots::TurnError::from("429 too many requests".to_string())
+            .with_emitted_output(true);
+        assert!(mid_turn_rl.emitted_output());
+        assert_eq!(mid_turn_rl.error_kind(), BotTurnErrorKind::RateLimited);
 
         let brief = parse_git_workspace_brief(
             "acme",
@@ -43657,6 +43747,8 @@ mod bots_providers {
                 account_id: None,
                 model: "gpt-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43927,6 +44019,473 @@ mod bots_providers {
     }
 }
 
+mod wire_switch_tests {
+    use crate::cmd::wire::{execute_wire_switch, handoff_turns_from_transcript, is_noop_switch};
+    use zerocode_core::conversation_handoff::HandoffRole;
+    use zerocode_core::transcript::TranscriptTurn;
+
+    fn sample_turn(role: &str, text: &str) -> TranscriptTurn {
+        TranscriptTurn {
+            role: role.to_string(),
+            text: text.to_string(),
+            at_ms: None,
+            tool: None,
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extracts_handoff_turns_filtering_non_conversational_roles() {
+        let turns = [
+            sample_turn("user", "Inspect build error"),
+            sample_turn("thinking", "Internal reasoning step"),
+            sample_turn("tool", "shell · cargo test"),
+            sample_turn("tool_result", "error[E0425]: cannot find value"),
+            sample_turn("assistant", "Found missing import in lib.rs"),
+            sample_turn("system", "Context limit approaching"),
+        ];
+
+        let mapped = handoff_turns_from_transcript(&turns);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(mapped[0].role, HandoffRole::User);
+        assert_eq!(mapped[0].text.as_ref(), "Inspect build error");
+        assert_eq!(mapped[1].role, HandoffRole::Assistant);
+        assert_eq!(mapped[1].text.as_ref(), "Found missing import in lib.rs");
+        assert_eq!(mapped[2].role, HandoffRole::System);
+        assert_eq!(mapped[2].text.as_ref(), "Context limit approaching");
+    }
+
+    #[test]
+    fn detects_noop_switch_across_agent_model_and_effort() {
+        assert!(is_noop_switch(
+            "claude",
+            Some("claude-sonnet"),
+            Some("high"),
+            "claude",
+            Some("claude-sonnet"),
+            Some(" high "),
+        ));
+        assert!(is_noop_switch(
+            "codex",
+            None,
+            None,
+            "codex",
+            Some(""),
+            Some("   "),
+        ));
+        assert!(!is_noop_switch(
+            "claude",
+            Some("claude-sonnet"),
+            Some("high"),
+            "claude",
+            Some("claude-opus"),
+            Some("high"),
+        ));
+        assert!(!is_noop_switch(
+            "claude",
+            Some("claude-sonnet"),
+            Some("high"),
+            "claude",
+            Some("claude-sonnet"),
+            Some("medium"),
+        ));
+        assert!(!is_noop_switch("claude", None, None, "codex", None, None,));
+    }
+
+    #[test]
+    fn handshake_failure_leaves_old_wire_untouched() {
+        let turns = [sample_turn("user", "Hello")];
+        let mut stopped = Vec::new();
+        let mut sent = false;
+
+        let result = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "codex",
+            true,
+            || Err::<(u32, ()), String>("handshake timed out".to_string()),
+            |_, _| {
+                sent = true;
+                Ok(())
+            },
+            |id| {
+                stopped.push(id);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap_err(), "handshake timed out");
+        assert!(!sent);
+        assert!(stopped.is_empty());
+    }
+
+    #[test]
+    fn handoff_delivery_failure_stops_new_wire_and_preserves_old_wire() {
+        let turns = [sample_turn("user", "Continue refactor")];
+        let mut stopped = Vec::new();
+
+        let result = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "codex",
+            true,
+            || Ok((22, "new-wire")),
+            |_, _| Err("broken pipe on stdin".to_string()),
+            |id| {
+                stopped.push(id);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap_err(), "broken pipe on stdin");
+        assert_eq!(stopped, vec![22]);
+    }
+
+    #[test]
+    fn stops_old_wire_only_after_new_wire_stands_and_optional_handoff_delivers() {
+        let turns = [
+            sample_turn("user", "First message"),
+            sample_turn("assistant", "First reply"),
+        ];
+        let events = std::cell::RefCell::new(Vec::new());
+
+        let (wire, bundle) = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "gemini",
+            true,
+            || {
+                events.borrow_mut().push("stand:35".to_string());
+                Ok((35, "gemini-wire"))
+            },
+            |_, prompt| {
+                assert!(prompt.contains("First message"));
+                assert!(prompt.contains("First reply"));
+                events.borrow_mut().push("send:35".to_string());
+                Ok(())
+            },
+            |id| {
+                events.borrow_mut().push(format!("stop:{id}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(wire, "gemini-wire");
+        assert_eq!(bundle.included_turns, 2);
+        assert_eq!(events.into_inner(), vec!["stand:35", "send:35", "stop:10"]);
+    }
+
+    #[test]
+    fn skips_send_when_send_handoff_is_false_or_turns_are_empty() {
+        let turns = [sample_turn("user", "Context only")];
+        let mut sent = false;
+        let mut stopped = Vec::new();
+
+        let (_, bundle) = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "codex",
+            false,
+            || Ok((40, "codex-wire")),
+            |_, _| {
+                sent = true;
+                Ok(())
+            },
+            |id| {
+                stopped.push(id);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(!sent);
+        assert_eq!(bundle.included_turns, 1);
+        assert_eq!(stopped, vec![10]);
+    }
+}
+
+mod live_account_switch_tests {
+    use super::*;
+    use crate::live_account_switch::{
+        MAX_PENDING_SWITCHES, PendingSwitch, codex_home_matches_target, enter_relaunch_or_queue,
+        on_pane_closed, pending_count, pending_switch_for, queue_pending_switch,
+        queue_pending_switch_in,
+    };
+    use zerocode_core::live_account_switch::LiveProvider;
+    use zerocode_core::{AgentKind, ProviderSession, SessionKey};
+
+    #[test]
+    fn pending_queue_is_bounded_and_evicts_oldest() {
+        let mut map: HashMap<TermId, PendingSwitch> = HashMap::new();
+        for idx in 0..(MAX_PENDING_SWITCHES + 25) {
+            let term = (idx as TermId) + 1;
+            queue_pending_switch_in(
+                &mut map,
+                term,
+                LiveProvider::Anthropic,
+                AgentKind::Claude,
+                Some(format!("acct-{idx}")),
+                (idx as u64) + 1,
+            );
+            assert!(map.len() <= MAX_PENDING_SWITCHES);
+        }
+        assert_eq!(map.len(), MAX_PENDING_SWITCHES);
+        assert!(!map.contains_key(&1), "oldest entry should be evicted");
+        assert!(
+            map.contains_key(&((MAX_PENDING_SWITCHES + 25) as TermId)),
+            "newest entry should be retained"
+        );
+    }
+
+    #[test]
+    fn reswitch_replaces_pending_target_for_same_pane_and_close_clears_it() {
+        let term: TermId = 9_800_001;
+        on_pane_closed(term);
+        let before = pending_count();
+
+        queue_pending_switch(
+            term,
+            LiveProvider::OpenAi,
+            AgentKind::Codex,
+            Some("codex-a"),
+        );
+        assert_eq!(
+            pending_switch_for(term).and_then(|entry| entry.target_account),
+            Some("codex-a".to_string())
+        );
+
+        queue_pending_switch(term, LiveProvider::OpenAi, AgentKind::Codex, None);
+        assert_eq!(pending_count(), before + 1);
+        assert_eq!(
+            pending_switch_for(term).and_then(|entry| entry.target_account),
+            None,
+            "newer switch must replace older pending target rather than queueing twice"
+        );
+
+        on_pane_closed(term);
+        assert!(pending_switch_for(term).is_none());
+        assert_eq!(pending_count(), before);
+    }
+
+    #[test]
+    fn account_switch_callers_and_pane_lifecycle_hooks_are_wired() {
+        let usage_cmd = include_str!("cmd/usage.rs");
+        for fn_sig in [
+            "pub(crate) async fn select_antigravity_account(",
+            "fn codex_account_switched(",
+            "async fn person_switched(",
+        ] {
+            let body = block_after(usage_cmd, fn_sig);
+            assert!(
+                body.contains("live_account_switch::on_account_switched("),
+                "{fn_sig} must notify live_account_switch::on_account_switched:\n{body}"
+            );
+        }
+        for fn_sig in [
+            "pub(crate) fn codex_usage(",
+            "pub(crate) async fn select_codex_account(",
+            "pub(crate) fn apply_codex_account_switch(",
+        ] {
+            let body = block_after(usage_cmd, fn_sig);
+            assert!(
+                body.contains("codex_account_switched("),
+                "{fn_sig} must notify codex_account_switched:\n{body}"
+            );
+        }
+
+        let usage_rt = include_str!("usage_runtime.rs");
+        let apply_agy = block_after(usage_rt, "pub(super) fn apply_antigravity_account_switch(");
+        assert!(
+            apply_agy.contains("live_account_switch::on_account_switched("),
+            "apply_antigravity_account_switch must notify live_account_switch::on_account_switched"
+        );
+
+        let pane_rt = include_str!("pane_runtime.rs");
+        let note_state = block_after(pane_rt, "pub(super) fn note_pane_state(");
+        assert!(
+            note_state.contains("live_account_switch::on_pane_turn_finished("),
+            "note_pane_state must notify live_account_switch::on_pane_turn_finished"
+        );
+
+        let shell_rt = include_str!("shell_runtime.rs");
+        let forget_pane = block_after(shell_rt, "pub(super) fn forget_term_state(");
+        assert!(
+            forget_pane.contains("live_account_switch::on_pane_closed("),
+            "forget_term_state must clear live_account_switch state on pane close"
+        );
+    }
+
+    #[test]
+    fn live_switch_enforces_worker_permission_retirement_and_wire_safety_contracts() {
+        let live_src = include_str!("live_account_switch.rs");
+        assert!(
+            live_src.contains("use crate::{ShellStateExt as _, TermId};")
+                || live_src.contains("use crate::ShellStateExt as _;"),
+            "live_account_switch.rs must import ShellStateExt"
+        );
+        assert!(
+            live_src.contains("seated_live_workers_read()")
+                && !live_src.contains("seated_live_workers()"),
+            "live_account_switch.rs must fail closed on seated_live_workers_read()"
+        );
+        assert!(
+            live_src.contains("relaunch_keeps_permission(")
+                && live_src.contains("known_tuning(")
+                && live_src.contains("cmd::board::resume_command(")
+                && live_src.contains("ResumeDoor::for_live_relaunch("),
+            "live_account_switch.rs must reuse permission/tuning/resume/door helpers"
+        );
+        assert!(
+            live_src.contains("Protocol::ClaudeStream") && !live_src.contains("\"claude-stream\""),
+            "live_account_switch.rs must use Protocol::ClaudeStream rather than a string literal"
+        );
+        assert!(
+            live_src.contains("codex_home_matches_target(")
+                && live_src.contains("codex-home-differs"),
+            "live_account_switch.rs must skip Codex panes whose CODEX_HOME differs from target"
+        );
+        let once_body = block_after(live_src, "fn relaunch_pane_once(");
+        let input_recheck_idx = once_body
+            .find("human_input::line_of(term)")
+            .expect("relaunch_pane_once must re-check human_input::line_of");
+        let remove_term_idx = once_body
+            .find("state.terminals().remove(&term)")
+            .expect("relaunch_pane_once must remove old terminal");
+        assert!(
+            input_recheck_idx < remove_term_idx,
+            "human_input::line_of must be checked before removing old terminal"
+        );
+        assert!(
+            live_src.contains("forget_term_state(")
+                && live_src.contains("announce_retired_terminal("),
+            "live_account_switch.rs must retire failed relaunches cleanly"
+        );
+
+        let usage_rt = include_str!("usage_runtime.rs");
+        let auto_report = block_after(usage_rt, "pub(super) fn antigravity_account_usage_report(");
+        assert!(
+            auto_report.contains("live_account_switch::on_account_switched(")
+                && !auto_report.contains("announce_google_login("),
+            "Google auto-switch must route through live_account_switch::on_account_switched"
+        );
+
+        let wire_src = include_str!("wire_runtime.rs");
+        let pending_body = block_after(wire_src, "pub(crate) fn pending_account_switch_for(");
+        let pending_idx = pending_body
+            .find("pending_switches.load(")
+            .expect("pending_switches fast-path check");
+        let running_idx = pending_body
+            .find("session.running()")
+            .expect("session.running() check");
+        assert!(
+            pending_idx < running_idx,
+            "pending_account_switch_for must check pending_switches before running()"
+        );
+        let reload_body = block_after(wire_src, "pub(crate) fn reload_claude_session(");
+        assert!(
+            reload_body.contains("state.switching = true")
+                && reload_body.contains("spawn_and_handshake_wire(")
+                && reload_body.contains("apply_mode("),
+            "reload_claude_session must guard switching, reuse spawn_and_handshake_wire, and reapply mode"
+        );
+    }
+
+    #[test]
+    fn codex_live_switch_checks_codex_home_match() {
+        let system_home = PathBuf::from("/Users/dev/.codex");
+        let runtime_home = PathBuf::from("/Users/dev/zerocode/codex/runtime");
+        let session_id = "019a1111-2222-7333-8444-555566667777";
+        let codex_session = |home: &Path| ProviderSession {
+            key: SessionKey::SessionId,
+            id: session_id.to_string(),
+            transcript_path: Some(
+                home.join("sessions/2026/12/11")
+                    .join(format!("rollout-2026-12-11T10-00-00-{session_id}.jsonl"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        };
+        let system_session = codex_session(&system_home);
+        let managed_session = codex_session(&runtime_home);
+        let managed_env = vec![(
+            zerocode_core::codex_account::HOME_VAR.to_string(),
+            runtime_home.to_string_lossy().into_owned(),
+        )];
+        let system_env: Vec<(String, String)> = Vec::new();
+
+        // Managed -> managed shares the runtime CODEX_HOME: allowed.
+        assert!(codex_home_matches_target(
+            &managed_session,
+            &managed_env,
+            Some(&system_home),
+        ));
+        // System -> system shares ~/.codex: allowed.
+        assert!(codex_home_matches_target(
+            &system_session,
+            &system_env,
+            Some(&system_home),
+        ));
+        // System ~/.codex -> managed runtime home differs: skipped cleanly.
+        assert!(!codex_home_matches_target(
+            &system_session,
+            &managed_env,
+            Some(&system_home),
+        ));
+        // Managed runtime home -> system ~/.codex differs: skipped cleanly.
+        assert!(!codex_home_matches_target(
+            &managed_session,
+            &system_env,
+            Some(&system_home),
+        ));
+    }
+
+    #[test]
+    fn in_flight_relaunch_queues_newer_switch_instead_of_dropping() {
+        let term: TermId = 9_800_002;
+        on_pane_closed(term);
+
+        let guard = enter_relaunch_or_queue(
+            term,
+            LiveProvider::Anthropic,
+            AgentKind::Claude,
+            Some("acct-b"),
+        )
+        .expect("first switch should hold in-flight guard");
+
+        assert!(
+            enter_relaunch_or_queue(
+                term,
+                LiveProvider::Anthropic,
+                AgentKind::Claude,
+                Some("acct-c"),
+            )
+            .is_none(),
+            "concurrent switch while in-flight must not start a second relaunch"
+        );
+        assert_eq!(
+            pending_switch_for(term).and_then(|entry| entry.target_account),
+            Some("acct-c".to_string()),
+            "concurrent switch while in-flight must be queued rather than dropped"
+        );
+
+        drop(guard);
+        let resumed = enter_relaunch_or_queue(
+            term,
+            LiveProvider::Anthropic,
+            AgentKind::Claude,
+            Some("acct-c"),
+        );
+        assert!(resumed.is_some(), "dropping guard must release the slot");
+        drop(resumed);
+        on_pane_closed(term);
+    }
+}
+
 mod bots_208_fixes {
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
@@ -43961,6 +44520,8 @@ mod bots_208_fixes {
                 account_id: None,
                 model: "claude-sonnet-4-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44146,6 +44707,7 @@ mod bots_208_fixes {
                 account_id: None,
                 model: b1.binding.model.clone(),
                 effort: None,
+                acp_agent_id: None,
                 workspace_path: here.path().to_path_buf(),
                 role_hash: 1,
             };
@@ -44633,5 +45195,348 @@ mod scm_git_blame_tests {
             git_blame_for_file(repo.path(), "untracked.txt", None).expect("untracked"),
             GitBlameResult::Unavailable
         );
+    }
+
+    #[test]
+    fn warm_session_fingerprint_isolates_acp_agent_id_and_antigravity_account() {
+        use crate::bots_runtime::WarmSessionFingerprint;
+        use zerocode_core::bots::{BotProvider, BotRegistry, BotRuntimeBinding, BotSpec};
+
+        let fp_opencode = WarmSessionFingerprint {
+            provider: BotProvider::Acp,
+            account_id: None,
+            model: "auto".to_string(),
+            effort: None,
+            acp_agent_id: Some("opencode".to_string()),
+            workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
+            role_hash: 1,
+        };
+        let mut fp_goose = fp_opencode.clone();
+        fp_goose.acp_agent_id = Some("goose".to_string());
+        assert_ne!(fp_opencode, fp_goose);
+
+        let fp_agy_a = WarmSessionFingerprint {
+            provider: BotProvider::Antigravity,
+            account_id: Some("agy-acc-a".to_string()),
+            model: "gemini-3-pro".to_string(),
+            effort: None,
+            acp_agent_id: None,
+            workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
+            role_hash: 1,
+        };
+        let mut fp_agy_b = fp_agy_a.clone();
+        fp_agy_b.account_id = Some("agy-acc-b".to_string());
+        assert_ne!(fp_agy_a, fp_agy_b);
+
+        let mut reg = BotRegistry::default();
+        let bad = BotSpec {
+            id: "bot-bad-acp".to_string(),
+            name: "Bad ACP".to_string(),
+            summary: "test".to_string(),
+            appearance: zerocode_core::bots::BotAppearance {
+                shape: "bloub".to_string(),
+                palette: "emerald".to_string(),
+                mood: zerocode_core::bots::BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Acp,
+                account_id: None,
+                model: "auto".to_string(),
+                effort: None,
+                acp_agent_id: Some("bash".to_string()),
+                backup_account_ids: Vec::new(),
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        assert_eq!(
+            reg.add_bot(bad).unwrap_err().to_string(),
+            "acp_agent_not_allowed"
+        );
+    }
+
+    #[test]
+    fn remote_bot_approval_enforces_only_allow_once_and_reject_once() {
+        use crate::bots_runtime::{BotApproval, BotsRuntime};
+        use crate::cmd::bots::resolve_bot_approval_remote_in;
+
+        let rt = BotsRuntime::default();
+        let card = BotApproval {
+            id: "appr-remote-1".to_string(),
+            bot_id: "bot-1".to_string(),
+            channel_id: "ch-main".to_string(),
+            tool: "bash".to_string(),
+            summary: "Run tests".to_string(),
+            created_at_ms: 1_000,
+            status: "pending".to_string(),
+            kind: "approval".to_string(),
+            questions: Vec::new(),
+        };
+        let _waiter = rt.register_approval_waiter(card);
+
+        for forbidden in ["allow_always", "allow_session", "allow", "take_control", ""] {
+            assert_eq!(
+                resolve_bot_approval_remote_in(&rt, "appr-remote-1", forbidden).unwrap_err(),
+                "remote_only_allows_once",
+                "`{forbidden}` must be refused remotely"
+            );
+        }
+
+        let resolved =
+            resolve_bot_approval_remote_in(&rt, "appr-remote-1", "allow_once").expect("allow_once");
+        assert_eq!(resolved.status, "allowed");
+
+        let card2 = BotApproval {
+            id: "appr-remote-2".to_string(),
+            bot_id: "bot-1".to_string(),
+            channel_id: "ch-main".to_string(),
+            tool: "bash".to_string(),
+            summary: "Run rm".to_string(),
+            created_at_ms: 1_001,
+            status: "pending".to_string(),
+            kind: "approval".to_string(),
+            questions: Vec::new(),
+        };
+        let _waiter2 = rt.register_approval_waiter(card2);
+        let denied = resolve_bot_approval_remote_in(&rt, "appr-remote-2", "reject_once")
+            .expect("reject_once");
+        assert_eq!(denied.status, "denied");
+    }
+
+    #[test]
+    fn resolve_composer_attachments_with_images_recognizes_staged_channel_images() {
+        use crate::bots_attachments::stage_image_bytes;
+        use crate::cmd::bots::resolve_composer_attachments_with_images;
+        use crate::computer_use::screenshot_png::RgbaImage;
+        use zerocode_core::bots::ComposerAttachmentInput;
+
+        let cfg = tempfile::tempdir().expect("config");
+        let png = RgbaImage::new(64, 48, vec![128u8; 64 * 48 * 4])
+            .expect("rgba")
+            .encode()
+            .expect("png");
+        let staged = stage_image_bytes(cfg.path(), "ch-img", &png, "clip.png").expect("stage");
+
+        let (block, metas, images) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-img",
+            &[ComposerAttachmentInput {
+                path: staged.path.clone(),
+                line_start: None,
+                line_end: None,
+            }],
+            None,
+            |_| false,
+        )
+        .expect("resolve staged image");
+
+        assert!(block.is_empty());
+        assert_eq!(images.len(), 1);
+        assert_eq!(metas.len(), 1);
+        assert!(metas[0].is_image);
+        assert_eq!(metas[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(metas[0].width, Some(64));
+        assert_eq!(metas[0].height, Some(48));
+        assert_eq!(metas[0].stored_rel_path, staged.stored_rel_path);
+    }
+}
+
+mod multi_repo_tests {
+    use super::*;
+
+    #[test]
+    fn aggregates_multi_repo_workspace_status_with_worktree_and_per_repo_error() {
+        let temp = tempfile::tempdir().expect("temp multi-repo workspace");
+        let root = temp.path();
+
+        test_git(root, &["init", "-q", "-b", "main"]);
+        test_git(root, &["config", "user.name", "ZeroCode Test"]);
+        test_git(root, &["config", "user.email", "zerocode@example.invalid"]);
+        std::fs::write(root.join("README.md"), "# workspace\n").expect("readme");
+        std::fs::write(
+            root.join(".gitignore"),
+            "worktrees/\nservices/\nnode_modules/\nbroken/\n",
+        )
+        .expect("gitignore");
+        test_git(root, &["add", "README.md", ".gitignore"]);
+        test_git(root, &["commit", "-q", "-m", "initial"]);
+
+        let worktree_dir = root.join("worktrees/feature-wt");
+        std::fs::create_dir_all(root.join("worktrees")).expect("worktrees dir");
+        test_git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/wt",
+                worktree_dir.to_str().expect("utf8 worktree path"),
+            ],
+        );
+        std::fs::write(worktree_dir.join("dirty.txt"), "changed\n").expect("dirty worktree");
+
+        let api = root.join("services/api");
+        std::fs::create_dir_all(&api).expect("api dir");
+        test_git(&api, &["init", "-q", "-b", "develop"]);
+        test_git(&api, &["config", "user.name", "ZeroCode Test"]);
+        test_git(&api, &["config", "user.email", "zerocode@example.invalid"]);
+        std::fs::write(api.join("lib.rs"), "pub fn a() {}\n").expect("lib.rs");
+        test_git(&api, &["add", "lib.rs"]);
+        test_git(&api, &["commit", "-q", "-m", "init api"]);
+        let canary_marker = root.join("fsmonitor-ran.marker");
+        let canary_cmd = format!(
+            "touch \"{}\"",
+            canary_marker.to_string_lossy().replace('\\', "/")
+        );
+        test_git(&api, &["config", "core.fsmonitor", &canary_cmd]);
+
+        let broken = root.join("broken/repo");
+        std::fs::create_dir_all(&broken).expect("broken dir");
+        std::fs::write(broken.join(".git"), "gitdir: ./missing-gitdir\n").expect("broken pointer");
+
+        let ignored = root.join("node_modules/ignored-pkg");
+        std::fs::create_dir_all(&ignored).expect("ignored dir");
+        test_git(&ignored, &["init", "-q", "-b", "main"]);
+
+        let report = crate::cmd::multi_repo::collect_multi_repo_status(root, Some(3));
+        assert!(!canary_marker.exists());
+        assert_eq!(report.limit_hit, None);
+        assert_eq!(report.dirty_repos, 1);
+        assert_eq!(
+            report
+                .repos
+                .iter()
+                .map(|entry| entry.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["", "broken/repo", "services/api", "worktrees/feature-wt"]
+        );
+
+        let root_entry = &report.repos[0];
+        assert!(root_entry.is_root);
+        assert!(!root_entry.is_worktree);
+        assert_eq!(root_entry.error, None);
+        assert!(!root_entry.status_skipped_untrusted);
+        let root_status = root_entry.status.as_ref().expect("root status");
+        assert_eq!(root_status.branch.as_deref(), Some("main"));
+        assert_eq!(root_status.untracked, 0);
+        assert!(root_status.clean);
+
+        let broken_entry = &report.repos[1];
+        assert!(!broken_entry.is_root);
+        assert!(broken_entry.is_worktree);
+        assert_eq!(broken_entry.status, None);
+        assert_eq!(broken_entry.error, None);
+        assert!(broken_entry.status_skipped_untrusted);
+
+        let api_entry = &report.repos[2];
+        assert!(!api_entry.is_root);
+        assert!(!api_entry.is_worktree);
+        assert_eq!(api_entry.status, None);
+        assert_eq!(api_entry.error, None);
+        assert!(api_entry.status_skipped_untrusted);
+
+        let wt_entry = &report.repos[3];
+        assert!(!wt_entry.is_root);
+        assert!(wt_entry.is_worktree);
+        assert_eq!(wt_entry.error, None);
+        assert!(!wt_entry.status_skipped_untrusted);
+        let wt_status = wt_entry.status.as_ref().expect("worktree status");
+        assert_eq!(wt_status.branch.as_deref(), Some("feature/wt"));
+        assert_eq!(wt_status.untracked, 1);
+        assert!(!wt_status.clean);
+    }
+
+    #[test]
+    fn multi_repo_workspace_without_root_git_discovers_nested_repos_without_running_git() {
+        let temp = tempfile::tempdir().expect("temp parent workspace");
+        let root = temp.path();
+
+        let repo_a = root.join("repo-a");
+        std::fs::create_dir_all(&repo_a).expect("repo-a");
+        test_git(&repo_a, &["init", "-q", "-b", "main"]);
+        test_git(&repo_a, &["config", "user.name", "ZeroCode Test"]);
+        test_git(
+            &repo_a,
+            &["config", "user.email", "zerocode@example.invalid"],
+        );
+        std::fs::write(repo_a.join("a.txt"), "ok\n").expect("a.txt");
+        test_git(&repo_a, &["add", "a.txt"]);
+        test_git(&repo_a, &["commit", "-q", "-m", "init a"]);
+
+        let repo_b = root.join("repo-b");
+        std::fs::create_dir_all(&repo_b).expect("repo-b");
+        test_git(&repo_b, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_b.join("untracked.txt"), "dirty\n").expect("untracked.txt");
+
+        let report = crate::cmd::multi_repo::collect_multi_repo_status(root, None);
+        assert_eq!(report.repos.len(), 2);
+        assert_eq!(report.dirty_repos, 0);
+        assert!(report.repos.iter().all(|entry| !entry.is_root));
+        assert_eq!(report.repos[0].rel_path, "repo-a");
+        assert_eq!(report.repos[0].status, None);
+        assert_eq!(report.repos[0].error, None);
+        assert!(report.repos[0].status_skipped_untrusted);
+        assert_eq!(report.repos[1].rel_path, "repo-b");
+        assert_eq!(report.repos[1].status, None);
+        assert_eq!(report.repos[1].error, None);
+        assert!(report.repos[1].status_skipped_untrusted);
+    }
+
+    #[test]
+    fn broken_trusted_worktree_records_per_repo_error_without_aborting_root() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let root = temp.path();
+
+        test_git(root, &["init", "-q", "-b", "main"]);
+        test_git(root, &["config", "user.name", "ZeroCode Test"]);
+        test_git(root, &["config", "user.email", "zerocode@example.invalid"]);
+        std::fs::write(root.join("README.md"), "# workspace\n").expect("readme");
+        std::fs::write(root.join(".gitignore"), "worktrees/\n").expect("gitignore");
+        test_git(root, &["add", "README.md", ".gitignore"]);
+        test_git(root, &["commit", "-q", "-m", "initial"]);
+
+        std::fs::create_dir_all(root.join(".git/worktrees/broken-wt"))
+            .expect("corrupt worktree gitdir");
+        let broken_wt = root.join("worktrees/broken-wt");
+        std::fs::create_dir_all(&broken_wt).expect("broken worktree dir");
+        std::fs::write(
+            root.join(".git/worktrees/broken-wt/gitdir"),
+            format!("{}\n", broken_wt.join(".git").display()),
+        )
+        .expect("broken worktree back-pointer");
+        std::fs::write(
+            broken_wt.join(".git"),
+            "gitdir: ../../.git/worktrees/broken-wt\n",
+        )
+        .expect("broken worktree pointer");
+
+        let report = crate::cmd::multi_repo::collect_multi_repo_status(root, Some(3));
+        assert_eq!(report.repos.len(), 2);
+        assert_eq!(report.dirty_repos, 0);
+
+        let root_entry = &report.repos[0];
+        assert!(root_entry.is_root);
+        assert_eq!(root_entry.error, None);
+        assert!(!root_entry.status_skipped_untrusted);
+        assert!(root_entry.status.as_ref().expect("root status").clean);
+
+        let broken_entry = &report.repos[1];
+        assert_eq!(broken_entry.rel_path, "worktrees/broken-wt");
+        assert!(broken_entry.is_worktree);
+        assert!(!broken_entry.status_skipped_untrusted);
+        assert_eq!(broken_entry.status, None);
+        assert!(broken_entry.error.is_some());
+    }
+
+    #[test]
+    fn skips_whole_filesystem_root_without_scanning() {
+        let report = crate::cmd::multi_repo::collect_multi_repo_status(Path::new("/"), None);
+        assert!(report.repos.is_empty());
+        assert_eq!(report.limit_hit, None);
+        assert_eq!(report.visited_dirs, 0);
+        assert_eq!(report.dirty_repos, 0);
     }
 }

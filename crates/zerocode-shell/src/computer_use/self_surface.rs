@@ -148,6 +148,8 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "set_antigravity_usage_enabled",
     "set_antigravity_autoswitch_mode",
     "apply_antigravity_account_switch",
+    "set_codex_autoswitch_mode",
+    "apply_codex_account_switch",
     "remove_claude_account",
     "remove_codex_account",
     "select_claude_account",
@@ -253,6 +255,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_update_channel_meta",
     "bots_delete_channel",
     "bots_clear_channel",
+    "bots_fork_channel",
+    "bots_rewind_channel",
+    "bots_undo_rewind_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",
@@ -280,6 +285,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_append_memory",
     "bots_retry_turn",
     "bots_pick_context_files",
+    "bots_paste_clipboard_image",
+    "bots_stage_dropped_files",
+    "bots_handoff_to_ide",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a
@@ -305,6 +313,7 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     "claude_account_usage",
     "claude_token_usage",
     "codex_account_list",
+    "codex_account_switch_plan",
     "codex_token_usage",
     "google_account",
     "type_value_keys",
