@@ -67,8 +67,7 @@ function syncSettingsKeepsPlace() {
  * Orca's settings draws ONE section at a time: the rail holds the sections
  * (`SettingsSidebar`) and `activeSectionId` picks the pane. Ours holds only
  * the sections this window actually has, in Orca's own groups. */
-/* Which pane a named control lives on, for the two rows that open settings
- * pointed at a control rather than a screen. */
+/* A shortcut can name a pane directly, or a control to focus within one. */
 const PANE_OF = {
   "terminal-command": "terminal",
   "settings-keys": "shortcuts",
@@ -107,6 +106,7 @@ const PANE_OF = {
 const settingsRailItems = [...settingsView.querySelectorAll(".settings-rail-item")];
 /* Remembered across closes, the way Orca keeps `activeSectionId`. */
 let settingsPane = "general";
+let settingsSearchOrigin = null;
 
 /* ---- one canonical settings document ------------------------------------
  *
@@ -1088,6 +1088,11 @@ const settingsRailItemById = new Map(
 );
 const settingsPaneWordsCache = new Map();
 
+function revealSettingsSection() {
+  if (!settingsView.hidden) settingsRailItemById.get(settingsPane)?.scrollIntoView({ block: "nearest" });
+}
+new ResizeObserver(revealSettingsSection).observe(el("settings-rail-list"));
+
 function invalidateSettingsSearchIndex(pane = null) {
   if (pane) settingsPaneWordsCache.delete(pane);
   else settingsPaneWordsCache.clear();
@@ -1130,13 +1135,34 @@ function showSettingsPane(pane) {
   if (pane === "hooks") pane = "agents";
   if (pane === "ssh-hosts" || pane === "remote-servers" || pane === "remote-link") pane = "ssh";
   const arriving = settingsView.hidden || pane !== settingsPane;
+  if (pane !== settingsPane) settingsFrame.scrollTop = 0;
   settingsPane = pane;
+  const query = el("settings-search").value.trim();
+  const showing = settingsPaneAvailable(pane) && paneMatches(pane, query.toLowerCase());
+  for (const [id, section] of settingsPaneById) {
+    section.hidden = id !== pane || !showing;
+  }
+  for (const item of settingsRailItems) {
+    if (showing && item.dataset.pane === pane) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
+  const nothing = el("settings-nothing");
+  nothing.hidden = showing;
+  syncSettingsKeepsPlace();
+  if (!showing) {
+    say(nothing, () => t("settings.nothing", "「{{query}}」에 해당하는 설정이 없습니다", { query }));
+    return;
+  }
+  revealSettingsSection();
   // 디자인 페이지는 테마 스위치로 창의 테마 속성을 잠시 바꾼다: 떠나면 사람이 고른 테마로 돌아간다.
   if (pane === "design-system") {
     if (arriving && designPageAvailable()) enterDesignPage();
   } else {
     leaveDesignPage();
   }
+  // Filtering or returning to the page that started the search isn't a
+  // fresh visit. In particular, keep an unfinished connection open.
+  if (settingsSearchOrigin !== null && (!arriving || pane === settingsSearchOrigin)) return;
   if (pane === "appearance" && arriving) {
     void refreshIdeThemeCatalog({ force: true });
   }
@@ -1172,12 +1198,12 @@ function showSettingsPane(pane) {
   // 프로필은 다른 창이 만든 것도 이 목록의 것이라, 올 때마다 파일을 다시
   // 읽는다 — 읽기 하나 값이고 이 페이지는 자주 열리지 않는다.
   if (pane === "browser") void refreshBrowserProfiles().then(paintBrowserProfiles);
-  if (pane === "stats") paintStatsUsage();
   // The same on-arrival rule the two pages above hold: a first scan reads
   // every transcript on the disk, so it is spent when somebody looks rather
   // than at boot, and only while there is no answer yet — 다시 확인 carries
   // the rest.
   if (pane === "stats") {
+    paintStatsUsage();
     // The counted figures are cheap to ask for and change on their own, so
     // they are re-read on every arrival rather than once.
     void refreshStatsHead();
@@ -1200,7 +1226,10 @@ function showSettingsPane(pane) {
     if (arriving) {
       void modelConnectionsController.refresh();
       void prepareRouterEditor();
+      // Opening from outside defers this until the managed panel is visible.
+      if (!settingsView.hidden) void refreshTypeSafe();
     }
+    modelConnectionsController.flushIfDirty();
   }
   if (pane === "quick-commands" && arriving) void refreshSettingsQuickCommands();
   // The feed is asked on arrival (the backend judges the policy) and the
@@ -1230,34 +1259,13 @@ function showSettingsPane(pane) {
     if (arriving || requested === "remote-link") void refreshRemoteLink();
   }
   if (pane === "macos-permissions" && arriving) void refreshDeveloperPermissions();
-  const query = el("settings-search").value.trim().toLowerCase();
-  // A section that is on screen but does not answer the query would be the
-  // rail saying one thing and the page another. Orca resolves it the same
-  // way: `SettingsSection` renders only when it is BOTH active and a match.
-  const showing = settingsPaneAvailable(pane) && paneMatches(pane, query);
-  for (const held of settingsView.querySelectorAll(".settings-pane")) {
-    held.hidden = held.dataset.pane !== pane || !showing;
-  }
-  const nothing = el("settings-nothing");
-  nothing.hidden = showing;
-  if (!showing) {
-    say(nothing, () => t("settings.nothing", "「{{query}}」에 해당하는 설정이 없습니다", {
-      query: el("settings-search").value.trim(),
-    }));
-  }
-  for (const item of settingsRailItems) {
-    if (item.dataset.pane === pane) item.setAttribute("aria-current", "page");
-    else item.removeAttribute("aria-current");
-  }
-  syncSettingsKeepsPlace();
-  if (pane === "judgment-models" && showing) {
-    if (typeof modelConnectionsController !== "undefined") modelConnectionsController.flushIfDirty();
-    if (arriving) void refreshTypeSafe();
-  }
 }
 
 settingsRailItems.forEach((item) => {
-  item.addEventListener("click", () => showSettingsPane(item.dataset.pane));
+  item.addEventListener("click", () => {
+    settingsSearchOrigin = null;
+    showSettingsPane(item.dataset.pane);
+  });
 });
 
 /* The query narrows the rail, and the rail decides the page.
@@ -1269,25 +1277,37 @@ settingsRailItems.forEach((item) => {
  * names and the page a section absent from it. */
 function paintSettingsSearch(preferred = settingsPane) {
   const query = el("settings-search").value.trim().toLowerCase();
-  const standing = [];
+  if (query) settingsSearchOrigin ??= preferred;
+  else preferred = settingsSearchOrigin ?? preferred;
+  const prefixes = [];
+  const titles = [];
+  let first, exact;
   for (const item of settingsRailItems) {
-    const shown = settingsPaneAvailable(item.dataset.pane) && paneMatches(item.dataset.pane, query);
+    const pane = item.dataset.pane;
+    const shown = settingsPaneAvailable(pane) && paneMatches(pane, query);
     item.hidden = !shown;
-    if (shown) standing.push(item.dataset.pane);
+    if (!shown || !query) continue;
+    first ??= pane;
+    const name = item.textContent.trim().toLowerCase();
+    if (name === query) exact = pane;
+    else if (name.startsWith(query)) prefixes.push(pane);
+    else if (name.includes(query)) titles.push(pane);
   }
   for (const box of settingsView.querySelectorAll(".settings-rail-group-box")) {
-    box.hidden = ![...box.querySelectorAll(".settings-rail-item")].some((item) => !item.hidden);
+    box.hidden = !box.querySelector(".settings-rail-item:not([hidden])");
   }
-  showSettingsPane(standing.includes(preferred) ? preferred : (standing[0] ?? preferred));
+  // "S" still fits several names. Don't visit each one on the way to "Stats".
+  const names = prefixes.length ? prefixes : titles;
+  const keep = !settingsRailItemById.get(preferred)?.hidden;
+  const match = names.length === 1 || !keep ? names[0] ?? first : preferred;
+  showSettingsPane(exact ?? match ?? preferred);
+  if (!query) settingsSearchOrigin = null;
 }
 
 listen("settings:open", (ev) => {
   if (isPopout) return;
-  setSettingsOpen(true);
   const pane = ev?.payload;
-  if (typeof pane === "string" && settingsPaneById.has(pane) && settingsPaneAvailable(pane)) {
-    showSettingsPane(pane);
-  }
+  setSettingsOpen(true, settingsPaneById.has(pane) && settingsPaneAvailable(pane) ? pane : null);
 }).catch(() => {});
 
 el("settings-search").addEventListener("input", () => paintSettingsSearch());
@@ -2767,15 +2787,12 @@ const deferredAgentMarks = typeof IntersectionObserver === "function"
     })
   : null;
 
-/* The two marks the window carries itself (2026-11-05, the person: 「다운받아서
- * 하는게 더 효율적」). Claude's site favicon is its old tile and Codex's is
- * OpenAI's knot, never Codex's own cloud — so these two travel with the window,
- * drawn by LobeHub's MIT icon set (ui/marks/LICENSE-lobe-icons.txt). They show
- * from the first paint and offline. Every other agent still wears the favicon
- * the backend fetches. */
+// Bundled marks (LobeHub MIT + first-party zo.svg): painted offline from first frame.
 const CARRIED_AGENT_MARKS = Object.freeze({
   claude: "marks/claude.svg",
   codex: "marks/codex.svg",
+  antigravity: "marks/antigravity.svg",
+  zo: "marks/zo.svg",
 });
 
 /* An agent's face: the tile now, its real mark when there is one.
@@ -3198,46 +3215,36 @@ function agentRow(row) {
   // a label. Through `openExternal`, so the backend's scheme guard is the one
   // that decides what a browser may be handed. No link for a row with no
   // vendor page (`zo`): a button leading nowhere is worse than none.
-  if (row.homepage_url) {
-    const away = document.createElement("button");
-    away.className = "agent-row-link";
-    away.type = "button";
-    away.innerHTML = icon("external");
-    const said = row.installed
-      ? t("settings.agents.docs", "문서")
-      : t("settings.agents.install", "설치");
-    away.dataset.tip = said;
-    away.setAttribute("aria-label", said);
-    away.addEventListener("click", () => openExternal(row.homepage_url));
-    line.appendChild(away);
-  }
-  if (row.id === "zo") line.querySelector(".agent-row-body").appendChild(zoIntegrationNode());
+  //
   // An AVAILABLE row is a door in its whole width — a recorded deviation from
   // Orca, whose `AgentRow` clicks nowhere. The end icon alone was reported
   // missed three times over ("설치 클릭해도 반응없고", "에이전트 클릭해도
   // 이동안하고"): on a row whose only verb is "go get it", the 28px icon is
   // the target a person aims past. Installed rows stay plain — their body
   // holds the launch line, and a field that navigates when missed would be
-  // worse than the small door was. The guard keeps the inner link from
-  // firing the same URL twice.
-  if (!row.installed && row.homepage_url) {
-    line.classList.add("agent-row-door");
-    line.setAttribute("role", "link");
-    line.tabIndex = 0;
-    line.setAttribute(
-      "aria-label",
-      `${row.name} — ${t("settings.agents.install", "설치")}`,
-    );
-    line.addEventListener("click", (event) => {
-      if (event.target.closest(".agent-row-link")) return;
-      openExternal(row.homepage_url);
-    });
-    line.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" && event.key !== " ") return;
-      event.preventDefault();
-      openExternal(row.homepage_url);
-    });
+  // worse than the small door was. On an available row the icon is only the
+  // door's picture, with no button of its own, so one press opens the page once.
+  if (row.homepage_url) {
+    const away = document.createElement(row.installed ? "button" : "span");
+    away.className = "agent-row-link";
+    away.innerHTML = icon("external");
+    const open = () => openExternal(row.homepage_url);
+    if (row.installed) {
+      away.type = "button";
+      labelButton(away, t("settings.agents.docs", "문서"));
+      away.addEventListener("click", open);
+    } else {
+      const install = t("settings.agents.install", "설치");
+      away.dataset.tip = install;
+      away.setAttribute("aria-hidden", "true");
+      line.classList.add("agent-row-door");
+      actsAsButton(line, open);
+      line.setAttribute("role", "link");
+      line.setAttribute("aria-label", `${row.name} — ${install}`);
+    }
+    line.appendChild(away);
   }
+  if (row.id === "zo") line.querySelector(".agent-row-body").appendChild(zoIntegrationNode());
   return line;
 }
 
@@ -3404,21 +3411,21 @@ function paintAgents(editedAgent = null) {
         row.readiness?.evidence, launchPlans.get(row.id)],
       force: row.id === editedAgent,
       make: () => agentRow(row),
-    })) : [{
+    })) : empty ? [{
       key: "", shape: empty, make: () => {
         const line = document.createElement("p");
         line.className = "agent-row agent-row-name";
         line.textContent = empty;
         return line;
       },
-    }]);
+    }] : []);
   };
   fill(
     el("agent-installed"),
     installed,
     t("settings.agents.noneInstalled", "PATH에서 찾은 에이전트가 없습니다"),
   );
-  fill(el("agent-available"), available, "");
+  fill(el("agent-available"), available);
   paintAgentPills();
   paintAgentPermissionMode();
 }
@@ -4911,7 +4918,7 @@ function flowScheduleRow(job) {
 async function toggleFlowSchedule(job, toggle) {
   toggle.disabled = true;
   try {
-    automations = await invoke("enable_automation", { id: job.id, enabled: !job.enabled }, { hand: handNow() });
+    applyAutomations(await invoke("enable_automation", { id: job.id, enabled: !job.enabled }, { hand: handNow() }));
     await refreshFlows();
   } catch (error) {
     showFlowError(error);
@@ -8986,10 +8993,10 @@ function workerCell(state, agent, row) {
   for (const select of [model, effort]) select.disabled = typesafeBusy;
   const fields = workerNode("div", "worker-models-fields");
   fields.append(model, effort);
+  cell.append(fields);
+  if (!written && !warning) return cell;
   const foot = workerNode("div", "worker-models-cell-foot");
-  foot.append(workerNode("span", "worker-models-said", warning ?? (written
-    ? t("settings.workerModels.written", "직접 정함")
-    : t("settings.workerModels.autoNow", "자동"))));
+  foot.append(workerNode("span", "worker-models-said", warning ?? t("settings.workerModels.written", "직접 정함")));
   if (written) {
     const reset = workerNode("button", "worker-models-reset", t("settings.workerModels.reset", "자동으로"));
     reset.type = "button";
@@ -8998,7 +9005,7 @@ function workerCell(state, agent, row) {
     reset.setAttribute("aria-label", t("settings.workerModels.resetLabel", "{{agent}} {{difficulty}}을(를) 자동으로", { agent: who, difficulty }));
     foot.append(reset);
   }
-  cell.append(fields, foot);
+  cell.append(foot);
   return cell;
 }
 
@@ -10106,13 +10113,20 @@ function paintLocaleChoice(code, { refresh = true, persist = true } = {}) {
   paintExplainStatus();
   paintOpenInApplications();
   paintBrowserPrefs();
+  if (!settingsView.hidden && settingsPane === "browser") paintBrowserProfiles();
+  if (!settingsView.hidden && settingsPane === "design-system") void paintDesignPage();
   // Agent pills, permission badges and row notes are built dynamically, so
   // `applyLocale` cannot reach their source keys after they exist.
   paintAgents();
   if (!settingsView.hidden && settingsPane === "provider-accounts") {
     paintClaudeAccounts();
     paintCodexAccounts();
+    paintAntigravityAccounts();
     paintCliLogins();
+  }
+  if (!settingsView.hidden && settingsPane === "stats") {
+    paintStatsHead();
+    paintUsageStats();
   }
   paintStackedWorkCount();
   // The status bar's 「답할 일」 and the sidebar badge: the inbox paints them only
@@ -10193,6 +10207,7 @@ function paintLocaleChoice(code, { refresh = true, persist = true } = {}) {
   // 그리고 첫 실행 마법사, 떠 있다면. `say`가 문장은 되돌려 놓지만 단계 표시의
   // aria 라벨은 속성이고, 속성은 아무도 다시 쓰지 않는다.
   if (!el("onb-scrim").hidden) paintOnboarding();
+  if (!settingsView.hidden && el("settings-search").value.trim()) paintSettingsSearch();
   if (refresh) {
     refreshScm().catch(() => {});
     refreshWorktrees();
@@ -12069,10 +12084,12 @@ terminalCommandField.addEventListener("change", async () => {
 let settingsSection = null;
 let settingsReturnFocus = null;
 
-/* `focus` names the control this dialog should open on. Three controls used to
- * lead here and all three called this with one argument, so 자동화, 단축키 and
- * the gear were three names for the top of one dialog — which is the shape a
- * dead control has even when the thing it opens is real. */
+/* `focus` names the control this dialog should open on, or a pane by its
+ * name. Three controls used to lead here and all three called this with one
+ * argument, so 자동화, 단축키 and the gear were three names for the top of one
+ * dialog — which is the shape a dead control has even when the thing it opens
+ * is real. The destination is resolved before the dialog opens, so the
+ * remembered pane never loads in between. */
 function setSettingsOpen(on, focus = null) {
   const wasOpen = !settingsView.hidden;
   if (on && !wasOpen) {
@@ -12112,10 +12129,11 @@ function setSettingsOpen(on, focus = null) {
     // The query does NOT survive the close, unlike the pane. A screen that
     // reopens already narrowed by something typed an hour ago is a screen
     // missing most of itself for a reason nobody can see.
+    settingsSearchOrigin = null;
     el("settings-search").value = "";
     // Search selects a pane itself. Choose the destination once so opening
     // here runs only the active pane's on-arrival probes.
-    paintSettingsSearch(PANE_OF[focus] ?? settingsPane);
+    paintSettingsSearch(PANE_OF[focus] ?? focus ?? settingsPane);
   }
   settingsSection = on ? focus : null;
   settingsView.hidden = !on;
@@ -12135,21 +12153,23 @@ function setSettingsOpen(on, focus = null) {
     if (typeof modelConnectionsController !== "undefined") modelConnectionsController.flushIfDirty();
     if (!wasOpen) void refreshTypeSafe();
   }
-  if (on && focus) {
-    const at = el(focus);
+  if (on) {
+    const control = PANE_OF[focus] ? el(focus) : null;
+    const at = control?.matches(".settings-status:empty") ? control.parentElement : control;
     for (let details = at?.closest("details:not([open])"); details; details = details.parentElement?.closest("details:not([open])")) {
       details.open = true;
     }
-    at?.scrollIntoView({ block: "center" });
-    // A no-op on the sections that are not focusable, which is the honest
-    // outcome: bring it into view and leave the caret where it was.
-    at?.focus({ preventScroll: true });
-  } else if (on) {
-    // Nothing in particular to land on, so the screen itself takes the focus.
-    // Left on the sink, the caret would still be sitting in a terminal this
-    // screen is covering.
-    settingsView.scrollTop = 0;
-    settingsView.focus({ preventScroll: true });
+    if (at) {
+      at.scrollIntoView({ block: "center" });
+      at.focus({ preventScroll: true });
+    } else if (focus) {
+      settingsFrame.scrollTop = 0;
+    }
+    // Nothing in particular to land on — or a status or a still-loading list
+    // that cannot take it — so the screen itself takes the focus. Left on the
+    // sink, the caret would still be sitting in a terminal this screen is
+    // covering.
+    if (!at || !settingsView.contains(document.activeElement)) settingsView.focus({ preventScroll: true });
   }
   paintNavCurrent();
   if (!on && wasOpen) {
@@ -12642,11 +12662,13 @@ async function turnOnSecondBrainIngest() {
   button.disabled = true;
   try {
     if (ingest.automationId) {
-      automations = await invoke("enable_automation", { id: ingest.automationId, enabled: true }, { hand });
+      const updated = await invoke("enable_automation", { id: ingest.automationId, enabled: true }, { hand });
+      applyAutomations(updated);
     } else {
       if (agentRows.length === 0) await refreshAgents();
       const automation = newAutomationDraft({ ...AUTO_TEMPLATES["raw-ingest"](), workspace: vault });
-      automations = await invoke("save_automation", { automation }, { hand });
+      const updated = await invoke("save_automation", { automation }, { hand });
+      applyAutomations(updated);
     }
     paintAutomations();
   } catch (error) {
@@ -12832,6 +12854,13 @@ let autoSort = null;
 let autoDetailTab = "overview";
 let autoRunsRequest = 0;
 let autoRefreshGeneration = 0;
+/* The read that is out now, and the one a window return started: a `focus`
+ * that follows that return's `visibilitychange` is the same return (the Bots
+ * screen pairs them the same way). A failed read is not an empty list. */
+let activeAutoRefresh = null;
+let shownAutoRefresh = null;
+let autoLoadFailed = false;
+let autoLoadErrorText = "";
 let autoViewMode = "list";
 let autoAllRuns = [];
 let autoPausedOpen = false;
@@ -12988,21 +13017,51 @@ for (const tab of document.querySelectorAll("[data-auto-page]")) {
   tab.addEventListener("click", () => setAutoPage(tab.dataset.autoPage));
 }
 
-async function refreshAutomations() {
+/* A job list the person's own action just returned: it outranks any read still out. */
+function applyAutomations(rows) {
+  ++autoRefreshGeneration;
+  activeAutoRefresh = null;
+  shownAutoRefresh = null;
+  autoLoading = false;
+  autoLoadFailed = false;
+  autoLoadErrorText = "";
+  automations = rows ?? [];
+}
+
+async function refreshAutomations({ fromVisibility = false } = {}) {
   const generation = ++autoRefreshGeneration;
+  const request = { generation, focusSuppressed: false };
+  activeAutoRefresh = request;
+  shownAutoRefresh = fromVisibility ? request : null;
   autoLoading = true;
   paintAutomations();
+  const live = () => generation === autoRefreshGeneration;
   try {
-    if (agentRows.length === 0) await refreshAgents();
-    const rows = (await invoke("list_automations")) ?? [];
-    if (generation !== autoRefreshGeneration) return;
+    if (agentRows.length === 0) await refreshAgents().catch(() => {});
+    const read = () => invoke("list_automations");
+    let rows;
+    try {
+      rows = (await read()) ?? [];
+    } catch (error) {
+      // Only a read the paired `focus` skipped is read again, once.
+      if (!(request.focusSuppressed && activeAutoRefresh === request && shownAutoRefresh === request
+        && !document.hidden && !autoView.hidden && live())) throw error;
+      rows = (await read()) ?? [];
+      if (!(live() && shownAutoRefresh === request && !document.hidden && !autoView.hidden)) throw error;
+    }
+    if (!live()) return;
     automations = rows;
+    autoLoadFailed = false;
+    autoLoadErrorText = "";
   } catch (error) {
-    if (generation !== autoRefreshGeneration) return;
+    if (!live()) return;
     showError(error);
-    automations = [];
+    autoLoadFailed = true;
+    autoLoadErrorText = String(error?.message || error || "");
   } finally {
-    if (generation === autoRefreshGeneration) autoLoading = false;
+    if (live()) autoLoading = false;
+    if (activeAutoRefresh === request) activeAutoRefresh = null;
+    if (shownAutoRefresh === request) shownAutoRefresh = null;
   }
   if (generation !== autoRefreshGeneration) return;
   if (autoSelectedId && !selectedAutomation()) autoSelectedId = null;
@@ -13184,11 +13243,32 @@ function paintAutoOwed() {
   strip.replaceChildren(...nodes);
 }
 
+function paintAutoLoadError(hidden) {
+  let box = document.getElementById("auto-load-error");
+  if (!box) {
+    if (hidden) return;
+    box = document.createElement("div");
+    box.id = "auto-load-error";
+    box.className = "auto-empty";
+    box.setAttribute("role", "alert");
+    const message = document.createElement("p");
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.addEventListener("click", () => void refreshAutomations());
+    box.append(message, retry);
+    el("auto-list-page").prepend(box);
+  }
+  box.querySelector("p").textContent = autoLoadErrorText;
+  box.querySelector("button").textContent = t("app.refresh", "새로고침");
+  box.hidden = hidden;
+}
+
 function paintAutomations() {
   const initialLoading = autoLoading && automations.length === 0;
   el("auto-loading").hidden = !initialLoading;
   el("auto-refresh").classList.toggle("is-loading", autoLoading);
-  el("auto-empty").hidden = initialLoading || automations.length > 0;
+  el("auto-empty").hidden = initialLoading || autoLoadFailed || automations.length > 0;
+  paintAutoLoadError(!autoLoadFailed || initialLoading || automations.length > 0);
   el("auto-catalog").hidden = initialLoading || automations.length === 0;
   paintAutoOwed();
 
@@ -13250,7 +13330,7 @@ function paintAutomations() {
         else autoJustToggledIds.delete(current.id);
         invoke("enable_automation", { id: current.id, enabled: !current.enabled }, { hand: handNow() })
           .then((updated) => {
-            automations = updated;
+            applyAutomations(updated);
             paintAutomations();
             paintAutomationDetail();
           })
@@ -14588,7 +14668,7 @@ async function saveAutomation(hand) {
     return;
   }
   try {
-    automations = await invoke("save_automation", { automation }, { hand });
+    applyAutomations(await invoke("save_automation", { automation }, { hand }));
   } catch (error) {
     // Shown on the form rather than as a window-wide error: what is wrong is
     // a field the person is looking at — the schedule it cannot read, or an
@@ -14914,7 +14994,7 @@ async function approveAutomationFlowAgain(row) {
   });
   if (confirmed !== true) return;
   try {
-    automations = await invoke("approve_automation_flow", { id: row.id, seen }, { hand: flowHand(started) });
+    applyAutomations(await invoke("approve_automation_flow", { id: row.id, seen }, { hand: flowHand(started) }));
     paintAutomations();
     paintAutomationDetail();
   } catch (error) {
@@ -14950,7 +15030,7 @@ el("auto-detail-toggle").addEventListener("click", async () => {
   const button = el("auto-detail-toggle");
   button.disabled = true;
   try {
-    automations = await invoke("enable_automation", { id: row.id, enabled: !row.enabled }, { hand: handNow() });
+    applyAutomations(await invoke("enable_automation", { id: row.id, enabled: !row.enabled }, { hand: handNow() }));
     paintAutomations();
     paintAutomationDetail();
   } catch (error) {
@@ -15030,11 +15110,18 @@ el("auto-cal-today")?.addEventListener("click", () => {
   autoCalSelectedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   paintAutomationCalendar();
 });
+window.addEventListener("blur", () => { shownAutoRefresh = null; });
 window.addEventListener("focus", () => {
-  if (!autoView.hidden) void refreshAutomations();
+  if (autoView.hidden) return;
+  if (activeAutoRefresh && activeAutoRefresh === shownAutoRefresh && !document.hidden) {
+    activeAutoRefresh.focusSuppressed = true;
+    return;
+  }
+  void refreshAutomations();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && !autoView.hidden) void refreshAutomations();
+  if (document.hidden) shownAutoRefresh = null;
+  if (document.visibilityState === "visible" && !autoView.hidden) void refreshAutomations({ fromVisibility: true });
   if (!document.hidden) maybePollAntigravityLogin();
 });
 for (const button of document.querySelectorAll("[data-auto-filter]")) {
@@ -15057,7 +15144,7 @@ for (const button of document.querySelectorAll("[data-auto-sort]")) {
 }
 
 async function deleteAutomationAndHistory(automation, hand) {
-  automations = await invoke("delete_automation", { id: automation.id }, { hand });
+  applyAutomations(await invoke("delete_automation", { id: automation.id }, { hand }));
   if (autoSelectedId === automation.id) autoSelectedId = null;
   closeAutoForm();
   autoRuns = [];
@@ -15466,24 +15553,21 @@ async function deleteBrowserProfile(profile) {
   paintBrowserProfiles();
 }
 
-/* 한 프로필 카드 — 원본 `BrowserProfileRow`를 우리 계약 위에 다시 세운 것.
- * 카드 자체가 단추라 눌러 기본을 고르고(활성 배지), 스테이징이 앉아 있으면
- * "적용 대기" 칩이 선다(원본엔 없는, 스테이징 주입 계약을 눈에 보이게 한
- * 우리 쪽 이득). 오른쪽 액션은 카드의 "기본으로"와 섞이지 않는다. */
+/* Picking the default, importing and removing are sibling controls. */
 function browserProfileRow(profile) {
   const row = document.createElement("div");
   row.className = "browser-profile-row";
   const active = profile.isDefault === true;
   if (active) row.classList.add("is-active");
-  // 위임된 툴팁 한 줄(네이티브 title 금지 — 게이트) + 마우스와 키보드를 한
-  // 손으로 쥐는 actsAsButton(row 게이트). 카드 자체가 "새 탭 기본으로" 단추다.
-  row.dataset.tip = active
-    ? t("settings.browser.profileClearDefault", "다시 누르면 내장 기본 저장소로 돌아갑니다")
-    : t("settings.browser.profileMakeDefault", "새 브라우저 탭을 이 프로필로 엽니다");
-  actsAsButton(row, () => void toggleDefaultBrowserProfile(active ? null : profile.id));
 
   const identity = document.createElement("div");
   identity.className = "browser-profile-identity";
+  identity.dataset.browserProfile = profile.id;
+  identity.dataset.tip = active
+    ? t("settings.browser.profileClearDefault", "다시 누르면 내장 기본 저장소로 돌아갑니다")
+    : t("settings.browser.profileMakeDefault", "새 브라우저 탭을 이 프로필로 엽니다");
+  identity.setAttribute("aria-pressed", String(active));
+  actsAsButton(identity, () => void toggleDefaultBrowserProfile(active ? null : profile.id));
   const head = document.createElement("div");
   head.className = "browser-profile-head";
   const name = document.createElement("p");
@@ -15552,8 +15636,6 @@ function browserProfileRow(profile) {
 
   const acts = document.createElement("div");
   acts.className = "browser-profile-acts";
-  // 액션은 카드의 "기본으로" 클릭으로 새면 안 된다.
-  acts.addEventListener("click", (event) => event.stopPropagation());
 
   const bring = document.createElement("button");
   bring.type = "button";
@@ -15575,8 +15657,7 @@ function browserProfileRow(profile) {
   drop.type = "button";
   drop.className = "icon-btn browser-profile-del is-halt";
   drop.innerHTML = icon("trash");
-  drop.dataset.tip = t("settings.browser.profileDelete", "프로필 삭제");
-  drop.setAttribute("aria-label", t("settings.browser.profileDelete", "프로필 삭제"));
+  labelButton(drop, t("settings.browser.profileDelete", "프로필 삭제"));
   drop.addEventListener("click", () => void deleteBrowserProfile(profile));
 
   acts.append(bring, drop);
@@ -15585,8 +15666,12 @@ function browserProfileRow(profile) {
 }
 
 function paintBrowserProfiles() {
+  const focused = document.activeElement?.dataset.browserProfile;
+  const list = el("browser-profile-list");
   el("browser-profile-empty").hidden = browserProfiles.length > 0;
-  el("browser-profile-list").replaceChildren(...browserProfiles.map(browserProfileRow));
+  list.replaceChildren(...browserProfiles.map(browserProfileRow));
+  if (focused) list.querySelector(`[data-browser-profile="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  invalidateSettingsSearchIndex("browser");
 }
 
 el("browser-profile-new").addEventListener("click", (event) => {

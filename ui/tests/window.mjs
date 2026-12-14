@@ -11386,17 +11386,17 @@ const selectFaces = await page.evaluate(async () => {
   }
   const seen = { count: all.length, native, markless };
   // 그리고 행이 그리던 표식은 사라졌다.
-  showSettingsPane("stats");
+  showSettingsPane("appearance");
   await new Promise((done) => setTimeout(done, 40));
-  const provider = document.getElementById("settings-usage-provider");
-  const field = provider.closest(".settings-field");
+  const theme = document.getElementById("app-theme");
+  const field = theme.closest(".settings-field");
   const rowMark = getComputedStyle(field, "::after");
   seen.rowMark = rowMark.maskImage === "none" && rowMark.backgroundImage === "none"
     ? "gone"
     : "still drawn";
   // 표식이 앉을 자리는 컨트롤 안에 있다.
-  seen.room = Math.round(parseFloat(getComputedStyle(provider).paddingInlineEnd));
-  seen.ownsMark = getComputedStyle(provider).backgroundImage !== "none";
+  seen.room = Math.round(parseFloat(getComputedStyle(theme).paddingInlineEnd));
+  seen.ownsMark = getComputedStyle(theme).backgroundImage !== "none";
   setSettingsOpen(false);
   return seen;
 });
@@ -16355,6 +16355,183 @@ ok(
   JSON.stringify(autoEmpty),
 );
 
+/* Coming back to the Automations screen reads the list once, and a failed read
+ * is not the same as an empty list (W3, W5). The window's return fires
+ * `visibilitychange` and `focus` together; the first read stands for both
+ * (the Bots screen's pairing), a failed one is read again once, and a late
+ * read never writes over what the person just changed. */
+const autoReturn = await page.evaluate(async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const row = (id, enabled) => ({
+    id, name: `점검 ${id}`, enabled, workspace: "/tmp/side", workspace_mode: "existing",
+    base_branch: null, agent: "codex", prompt: "무엇이 깨졌나", command: "", reuse_session: false,
+    schedule: { cadence: "weekdays", time: "09:00", day_of_week: 1, custom: "" },
+    precheck: "", precheck_timeout_seconds: 60, missed_run_grace_minutes: 60,
+    last_run_at: null, runs: 0, cron: "0 9 * * 1-5", next_run_at: null,
+  });
+  const shown = (id) => !el(id)?.hidden && Boolean(el(id));
+  const setHidden = (hidden) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true, get: () => (hidden ? "hidden" : "visible"),
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  const comeBack = () => {
+    setHidden(true);
+    setHidden(false);
+    window.dispatchEvent(new Event("focus"));
+  };
+  const heldAnswers = {};
+  for (const name of ["list_automations", "list_agents", "delete_automation"]) {
+    heldAnswers[name] = window.__ANSWER__[name];
+  }
+  const heldAgents = agentRows;
+  let calls = 0;
+  let impl = () => [];
+  window.__ANSWER__.list_automations = () => { calls += 1; return impl(calls); };
+  const held = {};
+  const seen = {};
+  // A failed read says so through `showError`, which writes on the stage: kept off it here.
+  const realShowError = showError;
+  const toldErrors = [];
+  showError = (error) => { toldErrors.push(String(error)); };
+  try {
+    el("nav-automations").click();
+    await wait(200);
+
+    // 1. one read for the paired return; a plain blur then focus reads again.
+    calls = 0;
+    impl = () => new Promise((done) => { held.release = done; });
+    comeBack();
+    await wait(60);
+    seen.pairedWhileHeld = calls;
+    held.release([]);
+    await wait(80);
+    impl = () => [];
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await wait(80);
+    seen.afterBlurFocus = calls;
+
+    // a blur between the return and the focus makes that focus a fresh read.
+    calls = 0;
+    impl = () => new Promise((done) => { held.release = done; });
+    setHidden(true);
+    setHidden(false);
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await wait(60);
+    seen.blurBetween = calls;
+    held.release([]);
+    await wait(60);
+    impl = () => [];
+
+    // 2. a failed first read of the pair is read once more.
+    calls = 0;
+    impl = (n) => (n === 1 ? Promise.reject(new Error("boom")) : [row("a1", true)]);
+    comeBack();
+    await wait(120);
+    seen.retryCalls = calls;
+    seen.retryCatalog = shown("auto-catalog") && !shown("auto-load-error");
+    // both reads failing stops at two and says so; the list shown is not wiped.
+    await refreshAutomations();
+    impl = () => [];
+    await refreshAutomations();
+    calls = 0;
+    impl = () => Promise.reject(new Error("still down"));
+    comeBack();
+    await wait(120);
+    seen.bothFailCalls = calls;
+    seen.bothFail = {
+      error: shown("auto-load-error"), empty: shown("auto-empty"),
+      text: el("auto-load-error")?.textContent.includes("still down") ?? false,
+    };
+
+    // 4. a failed read of an empty list is not "no automations"; Refresh reads again.
+    impl = () => [];
+    await refreshAutomations();
+    impl = () => Promise.reject(new Error("down"));
+    await refreshAutomations();
+    seen.emptyFail = {
+      empty: shown("auto-empty"), error: shown("auto-load-error"), catalog: shown("auto-catalog"),
+    };
+    impl = () => [];
+    el("auto-load-error")?.querySelector("button")?.click();
+    await wait(80);
+    seen.afterRetry = { empty: shown("auto-empty"), error: shown("auto-load-error") };
+
+    // 3. a failed read keeps the list that is on screen.
+    impl = () => [row("a1", true)];
+    await refreshAutomations();
+    impl = () => Promise.reject(new Error("down"));
+    await refreshAutomations();
+    seen.keptList = {
+      catalog: shown("auto-catalog"), empty: shown("auto-empty"), error: shown("auto-load-error"),
+      rows: automations.length,
+    };
+
+    // 5. a delete that lands while an older read is out is not written over.
+    impl = () => [row("a1", true)];
+    await refreshAutomations();
+    impl = () => new Promise((done) => { held.late = done; });
+    const older = refreshAutomations();
+    await wait(30);
+    window.__ANSWER__.delete_automation = () => [];
+    await deleteAutomationAndHistory(row("a1", true), undefined);
+    held.late([row("a1", true)]);
+    await older;
+    await wait(40);
+    seen.lateRead = { rows: automations.length, empty: shown("auto-empty") };
+
+    // 6. a failed agent list does not stop or mark the automations read.
+    impl = () => [row("a2", true)];
+    agentRows = [];
+    window.__ANSWER__.list_agents = () => Promise.reject(new Error("no agents"));
+    await refreshAutomations();
+    seen.agentsDown = { rows: automations.length, error: shown("auto-load-error") };
+    seen.told = toldErrors.length;
+  } finally {
+    delete document.hidden;
+    delete document.visibilityState;
+    for (const [name, answer] of Object.entries(heldAnswers)) {
+      if (answer === undefined) delete window.__ANSWER__[name];
+      else window.__ANSWER__[name] = answer;
+    }
+    agentRows = heldAgents;
+    showError = realShowError;
+    setAutoOpen(false);
+  }
+  return seen;
+});
+ok(
+  "a paired window return reads the automation list once and a blur then focus reads again",
+  autoReturn.pairedWhileHeld === 1 && autoReturn.afterBlurFocus === 2 &&
+    autoReturn.blurBetween === 2,
+  JSON.stringify(autoReturn),
+);
+ok(
+  "a failed first read of the pair is read once more and two failures say so",
+  autoReturn.retryCalls === 2 && autoReturn.retryCatalog && autoReturn.bothFailCalls === 2 &&
+    autoReturn.bothFail.error && !autoReturn.bothFail.empty && autoReturn.bothFail.text &&
+    autoReturn.told >= 3,
+  JSON.stringify(autoReturn),
+);
+ok(
+  "a failed automation read is not shown as no automations and Refresh clears it",
+  !autoReturn.emptyFail.empty && autoReturn.emptyFail.error && !autoReturn.emptyFail.catalog &&
+    autoReturn.afterRetry.empty && !autoReturn.afterRetry.error &&
+    autoReturn.keptList.catalog && !autoReturn.keptList.empty && !autoReturn.keptList.error &&
+    autoReturn.keptList.rows === 1,
+  JSON.stringify(autoReturn),
+);
+ok(
+  "a late automation read does not write over a delete and a failed agent list does not block it",
+  autoReturn.lateRead.rows === 0 && autoReturn.lateRead.empty &&
+    autoReturn.agentsDown.rows === 1 && !autoReturn.agentsDown.error,
+  JSON.stringify(autoReturn),
+);
+
 /* The populated scheduler route, driven through list → detail → editor. */
 await page.evaluate(() => {
   window.__ANSWER__.list_automations = () => [
@@ -18456,7 +18633,8 @@ const vendorDoor = await page.evaluate(async () => {
   // 줄이 산다.
   const row = document.querySelector("#agent-available .agent-row");
   doors.availableIsDoor = row.classList.contains("agent-row-door") &&
-    row.getAttribute("role") === "link";
+    row.getAttribute("role") === "link" && row.tabIndex === 0 &&
+    !row.querySelector('button, a[href], [tabindex="0"]');
   row.querySelector(".agent-row-name").click();
   await new Promise((done) => setTimeout(done, 50));
   doors.afterBodyClick = opened.length;
@@ -18653,11 +18831,10 @@ const ourAgent = await page.evaluate(async () => {
   seen.label = pillOf("zo")?.querySelector(".agent-pill-label").textContent;
   seen.listed = [...document.querySelectorAll("#agent-installed .agent-row-name")]
     .map((one) => one.textContent);
-  // An empty domain is not a domain: the tile stays and the backend is never
-  // asked about nothing.
+  // ZO carries ZeroCode's own mark (`ui/marks/zo.svg`) from the first paint
+  // and never asks the backend for an empty domain.
   const face = pillOf("zo").querySelector(".agent-ico");
-  seen.lettered = face.classList.contains("is-lettered") && !face.querySelector("img");
-  seen.letter = face.querySelector(".agent-ico-letter")?.textContent;
+  seen.carried = face.classList.contains("is-carried") && face.querySelector("img")?.getAttribute("src") === "marks/zo.svg";
   seen.askedAboutNothing = window.__ICON_ASKED__.includes("");
   // No vendor page either, so ZO's row offers no external door — a link that
   // leads nowhere is worse than none. Its neighbours keep theirs.
@@ -18765,7 +18942,7 @@ ok(
   ourAgent.order[0] === "auto" && ourAgent.order[1] === "blank" &&
     ourAgent.order[2] === "zo" && ourAgent.label === "ZO" &&
     ourAgent.listed[0] === "ZO" &&
-    ourAgent.lettered && ourAgent.letter === "Z" && !ourAgent.askedAboutNothing &&
+    ourAgent.carried && !ourAgent.askedAboutNothing &&
     ourAgent.zoKeepsNoDoor &&
     ourAgent.saved === "zo" && ourAgent.pressed === "true" &&
     ourAgent.launched === "zo" && ourAgent.emptyPrompt &&
@@ -25560,7 +25737,7 @@ try {
 
   await usageRedesignPage.setViewportSize({ width: 1280, height: 860 });
   await usageRedesignPage.locator("#usage-details").click();
-  await usageRedesignPage.locator('#settings-usage-strip [data-provider="antigravity"]').click();
+  await usageRedesignPage.locator('#settings-usage-strip [data-provider="antigravity"]').press("Enter");
   const details = await usageRedesignPage.evaluate(() => {
     const strip = el("settings-usage-strip");
     const plan = el("settings-usage-body");
@@ -25593,14 +25770,14 @@ try {
     const before = { percent: meta.textContent, tone: meta.dataset.tone };
     usagePercentageDisplay = "remaining";
     paintStatsUsage();
-    return { ids: pills.map((one) => one.dataset.provider), selected: el("settings-usage-provider").value,
+    return { ids: pills.map((one) => one.dataset.provider),
       active: pills.filter((one) => one.getAttribute("aria-pressed") === "true").map((one) => one.dataset.provider),
       focused: document.activeElement === pill, before, used, remaining: read(), breakdown,
       expectedTokens: [formatTokens(1000), formatTokens(1)] };
   });
   ok("the plan pills select the provider and detail meters mirror the tick in remaining mode",
     details.ids.join(",") === "claude,codex,antigravity,kimi,grok,opencode-go" &&
-      details.selected === "antigravity" && details.active.join(",") === "antigravity" && details.focused &&
+      details.active.join(",") === "antigravity" && details.focused &&
       details.before.percent === "82%" && details.before.tone === "hot" &&
       details.used.bucket === "Gemini 2.5 Pro" && details.used.pace === "fast" &&
       details.used.tip?.includes("30%") && details.used.tip.includes("82%") &&
@@ -25644,8 +25821,8 @@ const settingsUsage = await page.evaluate(async () => {
     if (args?.force) forced += 1;
     return heldAsk ? heldAsk(args) : { usage: window.__USAGE__ ?? null, fetching: false };
   };
-  const options = [...document.getElementById("settings-usage-provider").options]
-    .map((one) => one.value);
+  const options = [...document.querySelectorAll("#settings-usage-strip button")]
+    .map((one) => one.dataset.provider);
   const rows = document.querySelectorAll("#settings-usage-body .usage-row").length;
   document.getElementById("settings-usage-refresh").click();
   await new Promise((done) => setTimeout(done, 80));
@@ -53399,22 +53576,17 @@ ok(
   JSON.stringify(usageCardEdges),
 );
 
-/* 그리고 카드 안의 제공자 고르개는 **이름 하나의 폭**이어야 한다.
- *
- * 칸이 620이던 동안 이 칸의 `flex: 1`은 두 일을 겸했다 — 행을 채우고, 다시 확인
- * 단추를 오른쪽 끝으로 밀고. 칸이 1,096이 되자 그것이 「Claude」 한 낱말을 담은
- * 894px select가 됐다(같은 화면 아래쪽, 분석 머리의 같은 선택은 144다). 행이
- * 단추를 놓고 칸은 담은 것만큼만 넓다. */
+/* One picker: each button carries its provider's name and current usage. */
 const usageProviderWidth = await page.evaluate(async () => {
   setSettingsOpen(true);
   showSettingsPane("stats");
   await new Promise((done) => setTimeout(done, 150));
   const card = document.querySelector('.settings-pane[data-pane="stats"] .settings-usage');
-  const row = card.querySelector(".settings-action-row");
-  const pick = card.querySelector("#settings-usage-provider");
+  const row = card.querySelector(".usage-stats-head");
+  const pick = card.querySelector('#settings-usage-strip [aria-pressed="true"]');
   const again = card.querySelector("#settings-usage-refresh");
   const seen = {
-    card: Math.round(card.getBoundingClientRect().width),
+    duplicate: Boolean(card.querySelector("select")),
     row: Math.round(row.getBoundingClientRect().width),
     pick: Math.round(pick.getBoundingClientRect().width),
     // 단추의 오른쪽 끝이 행의 오른쪽 끝이다 — 고르개를 좁혀도 그 자리는 지킨다.
@@ -53424,9 +53596,9 @@ const usageProviderWidth = await page.evaluate(async () => {
   return seen;
 });
 ok(
-  "the plan card's provider picker is the width of a name, not of the card",
+  "the plan card has one compact provider selector and a trailing refresh action",
   // 행의 절반을 넘게 차지하는 고르개는 고르개가 아니라 칸이다.
-  usageProviderWidth.pick > 0 &&
+  !usageProviderWidth.duplicate && usageProviderWidth.pick > 0 &&
     usageProviderWidth.pick < usageProviderWidth.row / 2 &&
     usageProviderWidth.tail <= 1,
   JSON.stringify(usageProviderWidth),
@@ -53467,7 +53639,7 @@ const usageStatCards = await page.evaluate(async () => {
       cache_read_tokens: 44444444, cache_write_tokens: 222222, cache_reuse_rate: 0.93,
       zero_cache_read_turns: 12, turns: 480, sessions: 37, estimated_cost_usd: 1394.21,
       top_model: "claude-opus-4", top_project: "zerocode" },
-    daily: ["08-19", "08-20"].map((one, at) => day(one, 40000 + at * 9000)),
+    daily: Array.from({ length: 10 }, (_, at) => day(`2026-08-${10 + at}`, 40000 + at * 5000)),
     model_breakdown: [], project_breakdown: [], recent_sessions: [],
   };
   paintUsageStats();
@@ -53487,6 +53659,12 @@ const usageStatCards = await page.evaluate(async () => {
   const glyph = first.querySelector(".usage-stat-ico svg").getBoundingClientRect();
   seen.glyph = [Math.round(glyph.width), Math.round(glyph.height)];
 
+  const width = settingsView.style.width;
+  settingsView.style.width = "320px";
+  seen.fits = settingsFrame.scrollWidth <= settingsFrame.clientWidth + 1;
+  const totals = [...body.querySelectorAll(".usage-chart-total")];
+  seen.readable = totals.length === 10 && totals.every(node => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth + 1);
+  settingsView.style.width = width;
   usageStatsReports.claude = null;
   setSettingsOpen(false);
   return seen;
@@ -53505,6 +53683,8 @@ ok(
     JSON.stringify(usageStatCards.glyph) === JSON.stringify([16, 16]),
   JSON.stringify(usageStatCards),
 );
+ok("the ten-day ledger and its figures fit a narrow Settings pane",
+  usageStatCards.fits && usageStatCards.readable, JSON.stringify(usageStatCards));
 
 /* ---- 제공자마다 자기 스위치를 갖는다 ------------------------------------ */
 
