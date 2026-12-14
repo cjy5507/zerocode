@@ -1304,10 +1304,10 @@ const stubBackend = ({ boot, pollers }) => {
             scrollback_len: 0,
           },
     // The board's two halves. `pane_agents` is what the backend knows about
-    // running agents; `board_columns` is the Rust grouping, whose RULES are
+    // running agents; `board_snapshot` is the Rust grouping, whose RULES are
     // tested in Rust — a JS reimplementation here would be a second copy of the
     // thing the split exists to avoid. So the fixture below is real output of
-    // `zerocode_core::board::columns`, and what these tests assert is the render.
+    // `zerocode_core::board::snapshot`, and what these tests assert is the render.
     pane_agents: () => window.__PANES__ ?? [],
     // And the third source: every worker the ORCHESTRATION LEDGER still holds,
     // seat or no seat. `pane_agents` can only answer for terminals this window
@@ -1415,7 +1415,6 @@ const stubBackend = ({ boot, pollers }) => {
     artifact_reveal: (args) => ((window.__ARTIFACT_REVEALED__ = args), null),
     artifact_copy_path: (args) => ((window.__ARTIFACT_COPIED__ = args), `/data/artifacts/${args.id}`),
     artifact_delete: (args) => ((window.__ARTIFACT_DELETED__ = args), true),
-    artifact_register: (args) => ((window.__ARTIFACT_REGISTERED__ = args), null),
     // The helpers running inside those agents, for a window that opened after
     // they started. Seeded once at boot and kept true by `hook:subagent` — the
     // stub answers nothing by default, which is the state every other test
@@ -1429,18 +1428,9 @@ const stubBackend = ({ boot, pollers }) => {
     // card, for a window that opened after the work started. Empty by default,
     // which is the state every other test here runs in.
     pane_activities: () => window.__ACTIVITIES__ ?? [],
-    board_columns: (args) => {
-      // `zerocode_core::board::columns` stamps a lineage on every card it
-      // returns — a root, unless another card started this one. The fixtures
-      // below spell it out only where the TREE is what is being tested, so
-      // this fills in the root the grouping would have written. Standing in
-      // for Rust is this stub's whole job; a default in the window itself
-      // would be a rule with no producer behind it.
-      return groupedBoardColumns(args);
-    },
     board_snapshot: (args) => {
-      const columns = window.__ANSWER__.board_columns
-        ? window.__ANSWER__.board_columns(args)
+      const columns = window.__BOARD_COLUMNS__
+        ? window.__BOARD_COLUMNS__(args)
         : groupedBoardColumns(args);
       return {
         columns,
@@ -1589,16 +1579,6 @@ const stubBackend = ({ boot, pollers }) => {
       fetching: false,
       usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
     },
-    antigravity_read_current_account: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
-      isolation: "native_slot_swap",
-      accounts: [],
-      active: null,
-      current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
-      can_add: true,
-      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
-      autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
-      vault_error: null,
-    },
     antigravity_save_current_account: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
       isolation: "native_slot_swap",
       accounts: [],
@@ -1707,6 +1687,47 @@ const stubBackend = ({ boot, pollers }) => {
       const left = (window.__CODEX_ACCOUNTS__?.accounts ?? []).filter((one) => one.id !== args.id);
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, accounts: left, active: undefined };
       return window.__CODEX_ACCOUNTS__;
+    },
+    codex_account_switch_plan: () => window.__CODEX_SWITCH_PLAN__ ?? {
+      mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+      active: window.__CODEX_ACCOUNTS__?.active ?? null,
+      decision: { kind: "stay", why: "alone" },
+      fitness: [],
+      next: null,
+      last_switch_ms: null,
+      cooldown_until_ms: null,
+      picked_at_ms: null,
+      token: "codex-fixture-token",
+      now_ms: Date.now(),
+    },
+    set_codex_autoswitch_mode: (args) => {
+      if (!["off", "ask", "auto"].includes(args?.mode)) {
+        throw new Error(`${args?.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
+      }
+      window.__CODEX_AUTOSWITCH_MODE__ = args.mode;
+      return { revision: 1, codex_autoswitch_mode: args.mode };
+    },
+    apply_codex_account_switch: (args) => {
+      window.__CODEX_SWITCH_APPLIES__ = [...(window.__CODEX_SWITCH_APPLIES__ ?? []), args];
+      if (window.__CODEX_SWITCH_REFUSES__) throw new Error(window.__CODEX_SWITCH_REFUSES__);
+      const nextActive = window.__CODEX_SWITCH_TARGET__ ?? "codex-beta-2222";
+      if (window.__CODEX_ACCOUNTS__) {
+        window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, active: nextActive };
+      }
+      const nextPlan = window.__CODEX_SWITCH_APPLIED_PLAN__ ?? {
+        mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+        active: nextActive,
+        decision: { kind: "stay", why: "cooldown" },
+        fitness: [],
+        next: null,
+        last_switch_ms: Date.now(),
+        cooldown_until_ms: Date.now() + 300_000,
+        picked_at_ms: null,
+        token: "codex-applied-token",
+        now_ms: Date.now(),
+      };
+      window.__CODEX_SWITCH_PLAN__ = nextPlan;
+      return nextPlan;
     },
     // Counted forced, like the other two gauges: a login that moved has to be
     // re-read past the backend's own floor.
@@ -1999,7 +2020,6 @@ const stubBackend = ({ boot, pollers }) => {
         maintainer_can_modify: fork ? false : null,
       };
     },
-    validate_branch_name: () => null,
     worktree_prefs: () =>
       window.__WT_PREFS__ ?? { branch_prefix: "git-username", custom_prefix: null },
     save_worktree_prefs: (args) => {

@@ -886,12 +886,12 @@ const IDE_THEME_CATALOG = Object.freeze({
 });
 
 const SETTINGS_MUTATION_COMMANDS = new Set([
-  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy", "set_terminal_prefs",
+  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy",
   "patch_terminal_prefs", "patch_editing_prefs", "patch_update_prefs", "apply_ghostty_import", "set_panel_width",
   "set_notification_preference", "set_finish_notification_mode", "set_browser_home_page", "set_browser_search_engine",
   "patch_browser_link_routing", "patch_browser_user_agents", "set_browser_restore_tabs", "set_browser_default_zoom", "set_browser_open_tabs",
   "set_terminal_opacity",
-  "set_window_blur", "set_agent_teams_mode", "set_claude_remote_control", "set_claude_autoswitch_mode", "set_antigravity_usage_enabled", "set_antigravity_autoswitch_mode", "set_harness_settings", "set_default_agent",
+  "set_window_blur", "set_agent_teams_mode", "set_claude_remote_control", "set_claude_autoswitch_mode", "set_antigravity_usage_enabled", "set_antigravity_autoswitch_mode", "set_codex_autoswitch_mode", "set_harness_settings", "set_default_agent",
   "set_shortcut_visibility", "set_task_source_visibility", "set_keybinding",
   "set_diff_side_by_side", "set_conversation_timeline_view", "set_agent_pane_first_view", "set_new_chat_engine", "set_confirm_close_pinned",
   "set_computer_live_reflex", "set_computer_generator_road", "set_computer_input_policy", "set_computer_share_required", "set_emulator_real_phone",
@@ -1443,10 +1443,6 @@ class StatefulBackend {
         this.settings.terminal_shortcut_policy = args.policy;
         keys = ["terminal_shortcut_policy"];
         break;
-      case "set_terminal_prefs":
-        this.settings.terminal_prefs = { ...this.settings.terminal_prefs, ...clone(args.prefs) };
-        keys = ["terminal_prefs"];
-        break;
       case "apply_ghostty_import": {
         const patch = clone(args.patch ?? {});
         const terminal = { ...this.settings.terminal_prefs };
@@ -1849,6 +1845,11 @@ class StatefulBackend {
         if (!["off", "ask", "auto"].includes(args.mode)) throw new Error(`${args.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
         this.settings.antigravity_autoswitch_mode = args.mode;
         keys = ["antigravity_autoswitch_mode"];
+        break;
+      case "set_codex_autoswitch_mode":
+        if (!["off", "ask", "auto"].includes(args.mode)) throw new Error(`${args.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
+        this.settings.codex_autoswitch_mode = args.mode;
+        keys = ["codex_autoswitch_mode"];
         break;
       case "set_harness_settings": {
         // The Rust contract (`HarnessSettings::parse`): a launch ceiling is a whole
@@ -2349,7 +2350,6 @@ class StatefulBackend {
       // 런마다 코디 자리(t-45938: 역할 칩) — 런이 없는 창은 실제 백엔드가 빈
       // 목록으로 답한다(`cmd::board::coordinator_seats`).
       case "coordinator_seats": return [];
-      case "board_columns": return [];
       // 그래프 보드가 묻는 스냅샷 — 열 없음·주의 0·전체 0은 실제 백엔드가 카드
       // 없는 창에 답하는 그대로(`zerocode_core::board::snapshot`).
       case "board_snapshot": return { columns: [], attention_count: 0, total_count: 0 };
@@ -2725,7 +2725,37 @@ class StatefulBackend {
       }
       case "verify_claude_accounts": return [];
       case "verify_codex_accounts": return [];
-      case "codex_account_list": return { accounts: [], can_add: true };
+      case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], can_add: true });
+      case "codex_account_switch_plan":
+        return clone(this.codexSwitchPlan ?? {
+          mode: this.settings.codex_autoswitch_mode ?? "ask",
+          active: this.codexAccounts?.active ?? null,
+          decision: { kind: "stay", why: "alone" },
+          fitness: [],
+          next: null,
+          last_switch_ms: null,
+          cooldown_until_ms: null,
+          picked_at_ms: null,
+          token: "codex-fixture-token",
+          now_ms: Date.now(),
+        });
+      case "apply_codex_account_switch": {
+        if (this.codexSwitchRefusal) throw new Error(this.codexSwitchRefusal);
+        const nextActive = this.codexSwitchPlan?.decision?.to ?? this.codexAccounts?.active ?? null;
+        if (this.codexAccounts) this.codexAccounts = { ...this.codexAccounts, active: nextActive };
+        return clone(this.codexSwitchAppliedPlan ?? {
+          mode: this.settings.codex_autoswitch_mode ?? "ask",
+          active: nextActive,
+          decision: { kind: "stay", why: "cooldown" },
+          fitness: [],
+          next: null,
+          last_switch_ms: Date.now(),
+          cooldown_until_ms: Date.now() + 300_000,
+          picked_at_ms: null,
+          token: "codex-applied-token",
+          now_ms: Date.now(),
+        });
+      }
       case "antigravity_accounts":
         return clone(this.antigravityAccounts ?? {
           isolation: "native_slot_swap",
@@ -2759,17 +2789,6 @@ class StatefulBackend {
           },
           fetching: false,
           usage_enabled: this.settings.antigravity_usage_enabled === true,
-        });
-      case "antigravity_read_current_account":
-        return clone(this.antigravityAccounts ?? {
-          isolation: "native_slot_swap",
-          accounts: [],
-          active: null,
-          current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
-          can_add: true,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-          vault_error: null,
         });
       case "antigravity_save_current_account": {
         const held = this.antigravityAccounts ?? {
@@ -2924,7 +2943,6 @@ class StatefulBackend {
       case "relogin_codex_login": return { accounts: [], can_add: true };
       case "logout_codex_login": return { accounts: [], can_add: true };
       case "hooks_report": return { enabled: true, listening: true, agents: [] };
-      case "list_skills": return { skills: [], sources: [] };
       case "skills_list":
       case "skills_rescan": return { families: [], sources: [], agents: [], required: [], policy: { terminal_rows: 24, terminal_cols: 96 }, evidence_scope: "hooks-only" };
       // The Skills·MCP page's keeper: an empty store, nothing to say.
@@ -4606,6 +4624,7 @@ const controlValue = async (page, kind) => page.evaluate((name) => {
       "#agent-remote-control-choice [aria-pressed='true']",
     )?.dataset.mode,
     claude_autoswitch: () => document.getElementById("account-autoswitch")?.value,
+    codex_autoswitch: () => document.getElementById("codex-autoswitch")?.value,
     harness_mode: () => document.getElementById("harness-gate-mode")?.value,
     setup_script_launch_mode: () => document.querySelector(
       "[data-setup-launch-mode][aria-pressed='true']",
@@ -4745,6 +4764,7 @@ const chooseControl = async (page, kind, value) => {
     case "teams": return page.selectOption("#orch-teams-mode", value);
     case "claude_remote_control": return page.click(`#agent-remote-control-choice [data-mode="${value}"]`);
     case "claude_autoswitch": return page.selectOption("#account-autoswitch", value);
+    case "codex_autoswitch": return page.selectOption("#codex-autoswitch", value);
     case "harness_mode": return page.selectOption("#harness-gate-mode", value);
     case "setup_script_launch_mode": return page.click(
       `[data-setup-launch-mode="${value}"]`,
@@ -12681,6 +12701,7 @@ await test("non-default writes become canonical state before the second window b
     ["teams", "set_agent_teams_mode", "off", "orchestration"],
     ["claude_remote_control", "set_claude_remote_control", "off", "agents"],
     ["claude_autoswitch", "set_claude_autoswitch_mode", "auto", "provider-accounts"],
+    ["codex_autoswitch", "set_codex_autoswitch_mode", "auto", "provider-accounts"],
     ["setup_script_launch_mode", "set_setup_script_launch_mode", "split-horizontal", "terminal"],
     ["agent_pane_first_view", "set_agent_pane_first_view", "terminal", "terminal"],
     ["new_chat_engine", "set_new_chat_engine", "wire", "terminal"],
@@ -13421,6 +13442,7 @@ const ROLLBACKS = [
   { kind: "teams", command: "set_agent_teams_mode", pane: "orchestration", asked: "panes", canonical: "off" },
   { kind: "claude_remote_control", command: "set_claude_remote_control", pane: "agents", asked: "mine", canonical: "off" },
   { kind: "claude_autoswitch", command: "set_claude_autoswitch_mode", pane: "provider-accounts", asked: "off", canonical: "auto" },
+  { kind: "codex_autoswitch", command: "set_codex_autoswitch_mode", pane: "provider-accounts", asked: "off", canonical: "auto" },
   { kind: "harness_mode", command: "set_harness_settings", pane: "provider-accounts", asked: "off", canonical: "stop" },
   {
     kind: "setup_script_launch_mode", command: "set_setup_script_launch_mode", pane: "terminal",
@@ -13517,6 +13539,7 @@ for (const row of ROLLBACKS) {
           delete_automation_confirm: () => document.getElementById("ask-before-delete-automation")?.checked,
     artifacts_retention: () => Number(document.getElementById("artifacts-retention-days")?.value),
           claude_autoswitch: () => document.getElementById("account-autoswitch")?.value,
+          codex_autoswitch: () => document.getElementById("codex-autoswitch")?.value,
           harness_mode: () => document.getElementById("harness-gate-mode")?.value,
           default_agent: () => ({ auto: pressed("auto"), blank: pressed("blank"), codex: pressed("codex") }),
         }[kind]();

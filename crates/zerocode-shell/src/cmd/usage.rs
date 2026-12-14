@@ -642,18 +642,6 @@ pub(crate) fn antigravity_account_usage(
 }
 
 #[tauri::command]
-pub(crate) async fn antigravity_read_current_account(
-    state: State<'_, AppState>,
-) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
-    let config = state.config_root().to_path_buf();
-    let now = epoch_ms_now();
-    tauri::async_runtime::spawn_blocking(move || antigravity_accounts::read_current(&config, now))
-        .await
-        .map_err(|error| error.to_string())??;
-    Ok(current_antigravity_report(&state))
-}
-
-#[tauri::command]
 pub(crate) async fn antigravity_save_current_account(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -922,7 +910,11 @@ pub(crate) async fn relogin_codex_account(
 /// A pane that is already running was handed its account through `CODEX_HOME`
 /// at launch, and nobody can change a running child's environment from
 /// outside — so the new account is pushed to it over its channel.
-fn codex_account_switched(app: &AppHandle, state: &AppState, target_account: Option<&str>) {
+pub(crate) fn codex_account_switched(
+    app: &AppHandle,
+    state: &AppState,
+    target_account: Option<&str>,
+) {
     readiness_runtime::login_moved(Provider::OpenAi);
     announce_account_switch(state, Provider::OpenAi);
     let app_bg = app.clone();

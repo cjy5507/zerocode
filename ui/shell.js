@@ -1510,10 +1510,10 @@ function cardsFromPanes(panes) {
       ask: pane.ask ?? "",
       // The question's choices and the permission request, when the backend
       // parsed them. Spelled the wire's way because this card round-trips
-      // through `board_columns`, whose `BoardCard` carries both as fields.
+      // through `board_snapshot`, whose `BoardCard` carries both as fields.
       ask_prompt: pane.ask_prompt ?? null,
       approval: pane.approval ?? null,
-      // zo의 session_status가 말한 목표/루프 전문. `board_columns`의
+      // zo의 session_status가 말한 목표/루프 전문. `board_snapshot`의
       // BoardCard가 이 필드를 알아야 왕복 뒤에도 남는다.
       autonomy: paneAutonomyValue(pane.term, pane.autonomy ?? null),
       // Which pane started this one, in the ONE spelling a card id has: the
@@ -3754,7 +3754,7 @@ function agentCardTerm(card) {
  * 이 창은 진작부터 알고 있었다 — `hook:agent`가 이벤트마다 싣고 `paneModels`가
  * 붙들어 둔다 — 그런데 그 값을 읽는 것은 사이드바 행 하나뿐이었고, 보드의 칩은
  * 그동안 벤더 이름을 모델이라 적었다. 카드에 얹어 보낼 수는 없다: 카드는
- * `board_columns`를 지나 Rust `BoardCard`로 왕복하고, 그 구조체가 이름을
+ * `board_snapshot`을 지나 Rust `BoardCard`로 왕복하고, 그 구조체가 이름을
  * 모르는 필드는 돌아오는 길에 사라진다(`checkout`이 `places`를 타고 따로
  * 오는 이유와 같다). 그래서 카드가 아니라 **판**에 묻는다 — Rust 변경 0. */
 function agentCardModel(card) {
@@ -12942,6 +12942,8 @@ function makeAgentRow(row, gutter = false) {
 const FOCUS_FOLLOW_HOPS = 3;
 
 async function focusAgentPane(worktree, tabId, term, agent = null) {
+  const navigation = beginNavigation(term);
+  const pressed = document.activeElement;
   // The tab says where the terminal stands now; the row says where it stood
   // when its card was last drawn. The ledger can seat the worker in another
   // checkout before that card repaints (t-44057), so the click follows the
@@ -12954,8 +12956,17 @@ async function focusAgentPane(worktree, tabId, term, agent = null) {
   // a worker that keeps moving is not a place the stage can settle on.
   for (let hop = 0; hop < FOCUS_FOLLOW_HOPS; hop += 1) {
     const home = holder()?.worktree ?? worktree;
-    if (!home || home === activeWorktreePath) break;
-    if (!(await activateWorktree(home))) return;
+    if (!home || (home === activeWorktreePath && !worktreeWrite)) break;
+    const switched = await activateWorktree(home, { navigation });
+    if (navigation !== latestNavigation) return;
+    if (!switched) {
+      // A refused row still owns the arrow keys unless focus went elsewhere.
+      if (pressed === document.activeElement && pressed?.matches("button.wt-agent") &&
+          pressed.dataset.term === String(term) && !modalTop() && frontKeyboardTarget()?.kind === "term") {
+        keySink.focus({ preventScroll: true });
+      }
+      return;
+    }
   }
   const tab = holder();
   // Still elsewhere after the last hop: the terminal moved again. Each activation on the way chose
@@ -21489,12 +21500,16 @@ function reseatWorkerByAnswer(term, parent, worktree, agent, room) {
   if (room !== "split" && room !== "background") return;
   const own = tabOfTerm(term);
   if (!own || paneLeaves(own.layout).length !== 1 || own.activePane !== term) return;
+  // The worker was already available to pick while the placement was pending.
+  if (own.id === activeTabId || latestNavigation?.term === term) return;
   const host = tabs.find((tab) => tab.kind === "term" && paneLeaves(tab.layout).includes(parent)) ?? null;
   if (room === "split" && !host) return;
+  // updateStage walks every slot, including those of hidden tabs. A slot
+  // left behind here would hide the same terminal in its new split.
+  dropPaneHost(own.id);
   tabs.splice(tabs.indexOf(own), 1);
   if (room === "split") {
-    const onStage = host.id === activeTabId && host.worktree === activeWorktreePath;
-    tileTermPane(host, term, agent ? { agent: agentSaidName(agent) } : {}, "down", onStage, parent);
+    tileTermPane(host, term, agent ? { agent: agentSaidName(agent) } : {}, "down", teamMayFocus(host), parent);
     schedulePaneAlignment(host);
     noteLeafLeft(term, own, "seat-answer", `tab ${host.id} in ${host.worktree}`);
   } else {
@@ -21536,9 +21551,7 @@ listen("term:worker", (event) => {
   // Then the placement seat, off this handler: the tab above is what every
   // worker got before the seat existed and what it keeps unless a seat that
   // ACTS names another room (`reseatWorkerByAnswer`). That move is this
-  // event's, though it lands after the seat's answer: a split beside the
-  // coordinator takes the keyboard, and the person's typing there stays with
-  // the pane it began in (t-97132).
+  // event's, though it lands after the seat's answer.
   void roomForWorker({ parent, term, worktree, seat }).then((room) =>
     answeringBackendEvent("term:worker", () => reseatWorkerByAnswer(term, parent, worktree, agent, room)));
   void (async () => {
@@ -21640,11 +21653,19 @@ listen("worktree:reclaimed", (event) => {
 const TEAM_VISIBLE_PANE_LIMIT = 3;
 const workerListTeams = paneLifecycle.set("workerListTeams");
 
+// The team may still choose its default pane until the person chooses one.
+// Placing a worker beside that pane must not also give it the keyboard.
+function teamMayFocus(host) {
+  return host.id === activeTabId && host.worktree === activeWorktreePath &&
+    host.activePane !== latestNavigation?.term;
+}
+
 function parkTeamWorkers(host, parent, arriving) {
   const members = paneLeaves(host.layout).filter((term) => paneParents.get(term) === parent);
   if (!workerListTeams.has(parent) && paneLeaves(host.layout).length + 1 <= TEAM_VISIBLE_PANE_LIMIT) return false;
   workerListTeams.add(parent);
   const parked = new Set([...members, arriving]);
+  parked.delete(latestNavigation?.term);
   const remaining = paneLeaves(host.layout).filter((term) => !parked.has(term));
   host.layout = prunePanes(host.layout, new Set(remaining));
   if (!remaining.includes(host.activePane)) host.activePane = parent;
@@ -21712,37 +21733,30 @@ listen("term:split", (event) => {
     return;
   }
   if (parkTeamWorkers(host, parent, term)) return;
-  // The new pane is the tab's active one — Orca's own outcome, where the
-  // reveal focuses the leaf it just made (`focusTerminalInitiatedTab`,
-  // App-BaqTRjaA.js:4128) even though the TAB is not activated. So: the pane
-  // takes the caret, the tab does not take the stage, and the workspace does
-  // not change.
   // The bar starts as the agent's NAME when an agent was asked for, and
   // nothing otherwise — the measured rule (a split carries no title of its
   // own; the tab's name shows through, and the shell's OSC title overwrites
   // either). "cd %2" — the program plus tmux's pane id — was the reported bug.
-  host.activePane = term;
-  const onStage = host.id === activeTabId && host.worktree === activeWorktreePath;
   tileTermPane(
     host,
     term,
     agent ? { agent: agentSaidName(agent) } : {},
     helper || direction === "vertical" ? "right" : "down",
-    onStage,
+    teamMayFocus(host),
     parent,
   );
   schedulePaneAlignment(host);
 });
 
-/* The leader asked for one of its panes by name. Same rule as above: the
- * caret moves inside the tab, and the stage is not rearranged around it. */
+/* The team's tmux select-pane and last-pane arrive here. The window's own
+ * pane commands go directly to the requested pane. */
 listen("term:focus-pane", (event) => {
   const term = event.payload;
   if (typeof term !== "number") return;
   const host = tabs.find(
     (tab) => tab.kind === "term" && paneLeaves(tab.layout).includes(term),
   );
-  if (!host || host.activePane === term) return;
+  if (!host || host.activePane === term || host.activePane === latestNavigation?.term) return;
   host.activePane = term;
   renderPanes(host);
   updateStage();
@@ -22217,9 +22231,16 @@ function detachedWorktreeAgents(path) {
   for (const [term, worktree] of detachedAgents) {
     if (worktree !== path) continue;
     const agent = paneSessions.get(term)?.agent ?? paneAgents.get(term) ?? null;
-    rows.push({ term, agent });
+    const name = agent ? agentName(agent) : t("board.agent", "에이전트");
+    rows.push({ term, agent, name });
   }
   return rows;
+}
+
+function setStageButtonAction(button, action) {
+  button.type = "button";
+  button.dataset.keyboardOwner = "true";
+  button.dataset.stageAction = action;
 }
 
 function paintDetachedStagePlaceholder(rows) {
@@ -22236,12 +22257,11 @@ function paintDetachedStagePlaceholder(rows) {
   doors.className = "stage-agent-doors";
   const worktree = activeWorktreePath;
   for (const row of rows) {
-    const name = row.agent ? agentName(row.agent) : t("board.agent", "에이전트");
     const door = document.createElement("button");
-    door.type = "button";
+    setStageButtonAction(door, `agent-${row.term}`);
     door.className = "stage-door";
     door.dataset.stageAgent = String(row.term);
-    door.textContent = t("stage.openAgent", "{{agent}} 열기", { agent: name });
+    door.textContent = t("stage.openAgent", "{{agent}} 열기", { agent: row.name });
     door.addEventListener("click", () => {
       void focusAgentPane(worktree, null, row.term, row.agent);
     });
@@ -22249,6 +22269,8 @@ function paintDetachedStagePlaceholder(rows) {
   }
   placeholder.append(message, doors);
 }
+
+let stageButtonState = null;
 
 /* What the empty stage says, which is one of three things.
  *
@@ -22259,36 +22281,47 @@ function paintDetachedStagePlaceholder(rows) {
  * quietly replaces a true statement about this machine with an invitation. */
 function paintStagePlaceholder() {
   paintStageCard();
+  // A project refresh replaces the focused button. Remember the action, not
+  // its position: the list of detached agents can change under the keyboard.
+  const active = document.activeElement;
+  const action = placeholder.contains(active) ? active.dataset.stageAction : null;
+  const detached = detachedWorktreeAgents(activeWorktreePath);
+  // Space clicks on keyup. Even restoring focus to an identical replacement
+  // loses the press. Keep the focused controls while their labels and click
+  // targets (including the checkout captured by the agent buttons) match.
+  const keepButtons = (...content) => {
+    const next = JSON.stringify([activeWorktreePath, activeLocaleCode(), ...content]);
+    const keep = action && stageButtonState === next;
+    stageButtonState = next;
+    return keep;
+  };
   // 프로젝트가 하나도 없으면 이 화면이 할 말은 터미널이 아니다. Orca의
   // Landing이 리포 개수로 갈리는 그 자리이고(0개면 "프로젝트를 추가하면
   // 시작합니다", 1개 이상이면 사이드바에서 고르라는 안내), 여기서는 그
   // 갈림을 이 창이 이미 가진 빈-무대 자리에 얹었다 — 빈 화면을 하나 더 만들면
   // 둘 중 어느 것이 뜰지 아무도 모르는 상태가 생긴다. */
   if (projectsRead && !projects.length) {
+    if (keepButtons("add-project")) return;
     paintStageLanding();
-    return;
-  }
-  if (stageError !== null) {
+  } else if (stageError !== null) {
     // As text, and with the key off: this is what a server sent back, it is
     // not one of this window's sentences, and nothing translates it. No door
     // under it either — a window reporting that the last attempt failed is not
     // a window that should be offering the same attempt as its main gesture.
+    stageButtonState = null;
     delete placeholder.dataset.i18nHtml;
     placeholder.textContent = stageError;
-    return;
-  }
-  const detached = detachedWorktreeAgents(activeWorktreePath);
-  if (detached.length > 0) {
+  } else if (detached.length > 0) {
+    if (keepButtons("agents", detached)) return;
     paintDetachedStagePlaceholder(detached);
-    return;
-  }
-  if (zoAvailable) {
+  } else if (zoAvailable) {
     // Re-keyed AND redrawn. `applyLocale` has already swept the document by
     // the time this runs, so putting the attribute back on its own would
     // leave an element that is still holding the other message holding it —
     // which is exactly what a window whose language changed before
     // `boot_report` landed would have shown, permanently.
     const hint = optionalShortcutLabel("terminal.newTab");
+    if (keepButtons("open-terminal", hint)) return;
     if (hint === null) {
       // Nothing opens a terminal from the keyboard right now, so the sentence
       // that tells you which key to press is the wrong sentence — the tab
@@ -22297,33 +22330,39 @@ function paintStagePlaceholder() {
       delete placeholder.dataset.i18nHtml;
       placeholder.innerHTML = t("stage.emptyNoChord", "터미널이 열려 있지 않습니다. 탭 줄의 <kbd>＋</kbd>로 하나 엽니다 — 당신의 셸이고, 안에서 <code>zo</code>나 <code>claude</code>를 실행할 수 있습니다.");
       seatStageDoor();
-      return;
+    } else {
+      placeholder.dataset.i18nHtml = "stage.empty";
+      applyLocale(placeholder);
+      // Only the catalog owns markup. A shortcut may come from an edited
+      // settings file; even an invalid stored value must remain literal text.
+      const key = placeholder.querySelector("kbd");
+      if (key) key.textContent = hint;
+      seatStageDoor();
     }
-    placeholder.dataset.i18nHtml = "stage.empty";
-    applyLocale(placeholder);
-    // Only the catalog owns markup. A shortcut may come from an edited
-    // settings file; even an invalid stored value must remain literal text.
-    const key = placeholder.querySelector("kbd");
-    if (key) key.textContent = hint;
+  } else {
+    if (keepButtons("no-zo")) return;
+    delete placeholder.dataset.i18nHtml;
+    placeholder.innerHTML = t("stage.noZo", "<code>zo</code>를 PATH에서 찾지 못했습니다 — 레인 없이 계속 쓸 수 있고, 설치하면 여기에서 바로 세션이 열립니다.");
     seatStageDoor();
-    return;
   }
-  delete placeholder.dataset.i18nHtml;
-  placeholder.innerHTML = t("stage.noZo", "<code>zo</code>를 PATH에서 찾지 못했습니다 — 레인 없이 계속 쓸 수 있고, 설치하면 여기에서 바로 세션이 열립니다.");
-  seatStageDoor();
+  if (action && document.activeElement === document.body) {
+    placeholder.querySelector(`[data-stage-action="${CSS.escape(action)}"]`)?.focus({ preventScroll: true });
+  }
 }
 
 /* The summary of an empty worktree (t-44016): what its work is, where the work stands and what comes next.
  * It shows only while no agent works in the checkout, and each word in it is one the ledger or git holds:
  * the task and its id, the stage (`worktreeStageOf`), git's landing word, the commit the worker handed in
  * (only a commit id — a report's own id is not one) and the next step the stage implies. */
+const STAGE_NEXT_RECOVER = { key: "stage.card.next.failed", word: "다시 맡기거나 버리세요" };
 const STAGE_NEXT = Object.freeze({
   handedIn: { key: "stage.card.next.review", word: "코디네이터의 검토를 기다립니다" },
   reviewing: { key: "stage.card.next.reviewing", word: "검토가 끝나기를 기다립니다" },
   landWait: { key: "stage.card.next.land", word: "병합을 기다리는 중" },
   landed: { key: "stage.card.next.landed", word: "착지됐습니다" },
   nothing: { key: "stage.card.next.nothing", word: "착지할 것이 없는 작업입니다" },
-  failed: { key: "stage.card.next.failed", word: "다시 맡기거나 버리세요" },
+  failed: STAGE_NEXT_RECOVER,
+  stopped: STAGE_NEXT_RECOVER,
   closed: { key: "stage.card.next.closed", word: "닫힌 과업입니다" },
 });
 const STAGE_NEXT_START = { key: "stage.card.next.start", word: "에이전트를 열어 작업을 시작하세요" };
@@ -22355,7 +22394,7 @@ function paintStageCard() {
   put(".stage-card-landing", landing?.word ?? "");
   put(".stage-card-unseated", t("worktree.unseated", "에이전트 창 없음"));
   put(".stage-card-commit", COMMIT_ID.test(handedIn) ? t("stage.card.lastCommit", "마지막 커밋 {{sha}}", { sha: handedIn.slice(0, SHORT_COMMIT_LENGTH) }) : "");
-  put(".stage-card-next", t(next.key, next.word));
+  put(".stage-card-next", next ? t(next.key, next.word) : "");
   card.hidden = false;
 }
 
@@ -22384,7 +22423,7 @@ function paintStageLanding() {
   const doors = document.createElement("span");
   doors.className = "landing-doors";
   const add = document.createElement("button");
-  add.type = "button";
+  setStageButtonAction(add, "add-project");
   add.className = "btn btn--primary";
   say(add, () => t("landing.add", "프로젝트 추가"));
   // 사이드바의 ＋와 같은 문. 프로젝트를 여는 길이 둘이 되면 하나는 반드시
@@ -22420,7 +22459,7 @@ function paintStageLanding() {
  * onward. */
 function seatStageDoor() {
   const door = document.createElement("button");
-  door.type = "button";
+  setStageButtonAction(door, "open-terminal");
   door.className = "stage-door";
   door.textContent = t("stage.openTerminal", "터미널 열기");
   // The paragraph is `pointer-events: none` so it cannot swallow clicks meant
@@ -23985,7 +24024,7 @@ async function boot() {
  * 보드는 `paintBoardView`가, 카드는 `boardCardNode`가, 미리보기는
  * `openBoardPeek`이 그린다 — 메인 창이 쓰는 바로 그것들이다.
  *
- * 스냅샷 릴레이도 없다. 이 창은 `pane_agents`·`board_columns`를 직접 부르고
+ * 스냅샷 릴레이도 없다. 이 창은 `pane_agents`·`board_snapshot`을 직접 부르고
  * `hook:agent`·`term:exited`를 직접 듣는다(Tauri의 `emit`은 모든 웹뷰에
  * 닿는다). 그래서 두 창은 같은 백엔드를 각자 읽을 뿐, 한쪽이 다른 쪽에게
  * 보드를 먹여 주지 않는다 — 이것이 릴레이 계층 전체를 안 만든 이유다. */
