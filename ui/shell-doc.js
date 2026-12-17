@@ -1367,7 +1367,7 @@ function sayUnopened(path, error, opts) {
 function paintImageView(tab) {
   const view = docHost(tab.pane, "image");
   const shown = view.querySelector(".image-shown");
-  const source = `data:${tab.image.mime};base64,${tab.image.data}`;
+  const source = imageFileSource(tab.image);
   // Only when it differs. Every leaf repaints on every stage change, and
   // re-assigning the same URL makes the webview decode the picture again.
   if (shown.getAttribute("src") !== source) shown.src = source;
@@ -3880,7 +3880,7 @@ async function inlineDocImage(node, path) {
     node.replaceWith(stub);
     return;
   }
-  node.src = `data:${image.mime};base64,${image.data}`;
+  node.src = imageFileSource(image);
 }
 
 /* ---- the markdown reader (2026-12-06, window artifact p-a51d4eba58110837) ----
@@ -4189,79 +4189,7 @@ function paintInlineTokens(into, tokens) {
   }
 }
 
-/* ---- mermaid ----
- *
- * Orca's `MermaidViewer` / `MermaidBlock` spot
- * (MermaidViewer-dUZcjW_i.js, MermaidBlock-O_45bwHQ.js, 1.4.164).
- *
- * The diagram is laid out in Rust — `render_mermaid` answers with placed marks,
- * never markup — and this half turns each mark into an element. Which is why
- * there is no sanitising step here: Orca runs DOMPurify over the SVG string its
- * bundled engine produces, and there is no string on this path to purify. Every
- * label arrives through `textContent`.
- *
- * Orca reaches for the engine twice over: once for a `.mmd` file's rich view,
- * once for a ```mermaid fence inside a markdown file. Both go through
- * `paintDiagram` here. */
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-/* Marks are drawn in the order Rust listed them, and each is one element.
- *
- * The `default` is a return rather than a throw: a mark kind added to the Rust
- * side before this one learns it should cost that one shape, not the diagram. */
-function markNode(mark) {
-  if (mark.mark === "rect") {
-    const node = document.createElementNS(SVG_NS, "rect");
-    node.setAttribute("x", mark.x);
-    node.setAttribute("y", mark.y);
-    node.setAttribute("width", mark.width);
-    node.setAttribute("height", mark.height);
-    if (mark.radius > 0) node.setAttribute("rx", mark.radius);
-    node.setAttribute("class", mark.class);
-    return node;
-  }
-  if (mark.mark === "polygon" || mark.mark === "polyline") {
-    const node = document.createElementNS(SVG_NS, mark.mark);
-    node.setAttribute("points", mark.points.map((point) => point.join(",")).join(" "));
-    node.setAttribute("class", mark.class);
-    return node;
-  }
-  if (mark.mark === "text") {
-    const node = document.createElementNS(SVG_NS, "text");
-    node.setAttribute("x", mark.x);
-    node.setAttribute("y", mark.y);
-    node.setAttribute("text-anchor", mark.anchor === "start" ? "start" : "middle");
-    node.setAttribute("class", mark.class);
-    // The one way a label enters the document.
-    node.textContent = mark.text;
-    return node;
-  }
-  return null;
-}
-
-/* One drawing as an `<svg>`.
- *
- * `viewBox` with no width or height, plus the CSS rule that gives it
- * `max-width: 100%`, is Orca's own sizing contract for these
- * (`.mermaid-block svg { max-width: 100%; height: auto }`) — the diagram
- * shrinks to the column and never forces a horizontal scroll of the page.
- * `--mmd-width` hands the stylesheet the drawing's own width as a number: in
- * markdown it stops shrinking where its smallest text reaches the caption
- * size, and scrolls inside its block past that. */
-function diagramNode(drawing) {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", `0 0 ${drawing.width} ${drawing.height}`);
-  svg.setAttribute("width", drawing.width);
-  svg.setAttribute("height", drawing.height);
-  svg.setAttribute("role", "img");
-  svg.setAttribute("class", "mmd");
-  svg.style.setProperty("--mmd-width", drawing.width);
-  for (const mark of drawing.marks) {
-    const node = markNode(mark);
-    if (node) svg.appendChild(node);
-  }
-  return svg;
-}
+/* ---- mermaid ---- */
 
 /* What to say when there is no picture.
  *
@@ -8108,15 +8036,16 @@ function artifactsTab() {
   return tabs.find((held) => held.kind === ARTIFACTS_TAB.kind) ?? null;
 }
 
-/* 판의 에이전트가 바뀌었다(hook:agent·명부 재적재·워커 도착·판 닫힘): 스튜디오의
- * 「초안을 받을 에이전트」는 그 판들의 목록이라, 서 있는 아티팩트 판만 다시 그린다.
- * 문은 `flushAgentPaint`의 cards 표면 하나다 — 그 표면이 곧 「어느 에이전트가
- * 어느 판에 앉았는가」의 그림이고, 여기에 둘째 리스너를 매지 않는다. */
-function noteArtifactSeats() {
+function wiredArtifactsView() {
   const tab = artifactsTab();
-  if (!tab || !stillShowing(tab)) return;
-  const view = docHost(tab.pane, ARTIFACTS_TAB.kind);
-  if (view?._artifactsWired) paintArtifactStudio(view);
+  const view = tab && stillShowing(tab) ? docHost(tab.pane, ARTIFACTS_TAB.kind) : null;
+  return view?._artifactsWired ? view : null;
+}
+
+/* flushAgentPaint가 알려 준 에이전트 변경만 스튜디오에 반영한다. */
+function noteArtifactSeats() {
+  const view = wiredArtifactsView();
+  if (view) paintArtifactStudio(view);
 }
 
 /* 문을 여는 두 손. 사이드바(`fresh`)는 「보겠다」는 청이라 다시 읽고, 칩과
@@ -8222,13 +8151,29 @@ async function refreshArtifacts() {
   artifactAsking = true;
   // 도착의 답은 그 도착을 싣고 물은 답뿐이다 — 이미 날아가던 답이 정하지 않는다.
   const landing = artifactLanding;
+  // 선 탭이 비었을 때만(처음 읽기) 그 탭이 설 답이 오는 대로 일찍 그린다.
+  const early = !landing && artifactTabIsEmpty();
+  let painted = false;
+  const standing = () => painted && wiredArtifactsView();
+  let late = null;
   try {
     let filter = artifactQuery();
     // 작업의 줄과 흐름은 행과 함께 묻는다 — 어느 탭으로 설지는 셋의 답이 정한다.
     const tasksAsked = askArtifactTasks();
-    const flowAsked = askArtifactFlow();
+    const flowAsked = askArtifactFlow().then((flow) => {
+      const view = noteArtifactFlow(flow) ? standing() : null;
+      if (view) paintArtifactFlowAll(view);
+    });
     // 볼트의 인용은 카탈로그와 함께 읽는다 — 못 읽으면 칩과 목록이 서지 않을 뿐이다.
-    const citedAsked = invoke("artifact_citations").catch(() => null);
+    const citedAsked = invoke("artifact_citations").catch(() => null).then((cited) => {
+      artifactCitations = new Map(Object.entries(cited && typeof cited === "object" ? cited : {})
+        .filter(([, pages]) => Array.isArray(pages) && pages.length > 0));
+      const view = standing();
+      if (!view) return;
+      paintArtifactCards(view);
+      paintArtifactDrawer(view);
+    });
+    late = Promise.all([flowAsked, citedAsked]).then(() => null, (error) => String(error));
     let answer = await invoke("artifacts_list", { filter });
     // 잘렸다는 것을 처음 안 답은 전부의 답이었다 — 거르개를 실어 한 번 더 묻고,
     // 이 창은 그 뒤로 거르개가 바뀔 때마다 묻는다.
@@ -8279,18 +8224,13 @@ async function refreshArtifacts() {
       unlinkedByKind: filtered ? answer?.unlinked_by_kind ?? {} : null,
     };
     artifactPlaces = filtered && Array.isArray(answer?.by_place) ? answer.by_place : null;
-    const cited = await citedAsked;
-    artifactCitations = new Map(Object.entries(cited && typeof cited === "object" ? cited : {})
-      .filter(([, pages]) => Array.isArray(pages) && pages.length > 0));
     indexArtifactTasks();
     forgetArtifactBundles();
     noteArtifactTasks(await tasksAsked);
-    noteArtifactFlow(await flowAsked);
-    artifactError = null;
+    if (early && artifactFilter.tab === ARTIFACT_FLOW_TAB) await flowAsked;
+    artifactError = early ? null : await late;
   } catch (error) {
     artifactError = String(error);
-  } finally {
-    artifactAsking = false;
   }
   artifactBodyMatches = null;
   if (artifactSelectedId && !artifactRows.has(artifactSelectedId)
@@ -8319,7 +8259,19 @@ async function refreshArtifacts() {
       if (artifactListing.filtered) artifactAskAgain = true;
     }
   }
-  void paintArtifactsView();
+  // 아직 빈 탭은 남은 답까지 기다린다 — 빈 화면을 먼저 그리지 않는다.
+  try {
+    if (artifactError === null && artifactTabIsEmpty()) artifactError = await late;
+    void paintArtifactsView();
+    painted = true;
+    const failed = await late;
+    if (failed !== null && artifactError === null) {
+      artifactError = failed;
+      void paintArtifactsView();
+    }
+  } finally {
+    artifactAsking = false;
+  }
   if (artifactAskAgain) {
     artifactAskAgain = false;
     void refreshArtifacts();
@@ -8590,10 +8542,8 @@ function noteArtifactLandings() {
 /* 반영의 답이 움직였다(작업 폴더의 것이든 커밋의 것이든): 서 있는 판의 칩만 다시 입힌다. */
 function noteArtifactLandingMoved() {
   artifactLandingGeneration += 1;
-  const tab = artifactsTab();
-  if (!tab || !stillShowing(tab)) return;
-  const view = docHost(tab.pane, ARTIFACTS_TAB.kind);
-  if (!view?._artifactsWired) return;
+  const view = wiredArtifactsView();
+  if (!view) return;
   paintArtifactCards(view);
   paintArtifactTaskRows(view);
   paintArtifactDrawer(view);
@@ -13229,10 +13179,8 @@ function paintArtifactUnseen() {
   paintArtifactUnseenNav();
   renderTabs();
   // 서 있는 갤러리도 따라간다 — 카드의 「새」와 머리의 「모두 읽음」.
-  const tab = artifactsTab();
-  if (!tab || !stillShowing(tab)) return;
-  const view = docHost(tab.pane, ARTIFACTS_TAB.kind);
-  if (!view?._artifactsWired) return;
+  const view = wiredArtifactsView();
+  if (!view) return;
   paintArtifactUnseenClear(view);
   paintArtifactCards(view);
 }

@@ -55065,16 +55065,23 @@ const midTurn = await page.evaluate(async () => {
   const W = "/wt/e2e-mid-turn";
   const saves = [];
   const resumes = [];
+  const heldRead = window.__ANSWER__.pane_layouts;
+  let reads = 0;
+  let finishRead;
+  const unread = new Promise((resolve) => { finishRead = resolve; });
+  window.__ANSWER__.pane_layouts = (args) => {
+    if (args.worktree !== W) return heldRead?.(args) ?? [];
+    reads++;
+    return unread;
+  };
   const heldSave = window.__ANSWER__.save_pane_layouts;
   const heldResume = window.__ANSWER__.resume_session;
   window.__ANSWER__.save_pane_layouts = (args) =>
     (saves.push(JSON.parse(JSON.stringify(args))), null);
   window.__ANSWER__.resume_session = (args) =>
     (resumes.push(JSON.parse(JSON.stringify(args))), { term: 890002, standing: false });
-  // A hand-built pane on the strip, deliberately not the active tab: the
-  // record must say mid-turn because the hook said so, not because anyone
-  // was looking. It stands only for the synchronous burst of hook events
-  // below, so no paint frame ever meets it.
+  // A background pane in an unvisited workspace. Its first save must
+  // preserve any stored tabs, even before the first pane has been restored.
   const tab = {
     id: "e2e-mid-turn",
     kind: "term",
@@ -55093,6 +55100,9 @@ const midTurn = await page.evaluate(async () => {
       resumable: true,
       session: { key: "session_id", id: "s-mid-turn" },
     });
+    seen.unreadProtected = reads === 1 && saves.length === 0;
+    finishRead([]);
+    await paneSaveSettled(W);
     seen.boundaryWrote = saves.length === 1 && saves[0].worktree === W;
     const marked = saves[0]?.layouts?.[0]?.agents?.[0];
     seen.midTurnMarked =
@@ -55109,6 +55119,15 @@ const midTurn = await page.evaluate(async () => {
     tell("hook:agent", { term: T, state: "done", agent: "claude" });
     const cleared = saves[1]?.layouts?.[0]?.agents?.[0];
     seen.doneCleared = saves.length === 2 && !!cleared && !("interrupted" in cleared);
+    // Once read, both edges still write synchronously, even in one burst.
+    tell("hook:agent", { term: T, state: "working", agent: "claude" });
+    seen.immediate = saves.length === 3 && saves[2].layouts[0].agents[0].interrupted === true;
+    tell("hook:agent", { term: T, state: "working", agent: "claude" });
+    seen.repeatQuiet &&= saves.length === 3;
+    tell("hook:agent", { term: T, state: "done", agent: "claude" });
+    seen.immediate &&= saves.length === 4 && !("interrupted" in saves[3].layouts[0].agents[0]);
+    await paneSaveSettled(W);
+    seen.settled = reads === 1 && saves.length === 4;
     // The persisted fact and the board's spinner share one mid-turn
     // predicate. Exercise the whole vocabulary directly: a lane reports
     // `streaming`, while a hook reports `working`; neither quiet nor waiting
@@ -55147,6 +55166,10 @@ const midTurn = await page.evaluate(async () => {
       hookStates.delete(held);
       hookStamps.delete(held);
     }
+    worktreesWithSavedTabs.delete(W);
+    paneSaveTurns.delete(W);
+    if (heldRead) window.__ANSWER__.pane_layouts = heldRead;
+    else delete window.__ANSWER__.pane_layouts;
     if (heldSave) window.__ANSWER__.save_pane_layouts = heldSave;
     else delete window.__ANSWER__.save_pane_layouts;
     if (heldResume) window.__ANSWER__.resume_session = heldResume;
@@ -55156,7 +55179,10 @@ const midTurn = await page.evaluate(async () => {
 });
 ok(
   "a pane cut mid-turn is marked at the working edge, cleared at done, and wakes as its conversation with no mark of the tab's",
-  midTurn.boundaryWrote &&
+  midTurn.unreadProtected &&
+    midTurn.immediate &&
+    midTurn.settled &&
+    midTurn.boundaryWrote &&
     midTurn.midTurnMarked &&
     midTurn.repeatQuiet &&
     midTurn.doneCleared &&
@@ -60597,6 +60623,18 @@ suite("wire-session", async ({ browser, origin, ok }) => {
       seen.paletteHead = face.querySelector(".composer-slash-head")?.textContent ?? "";
       seen.wantPaletteHead = `${spec.name} 0.154.0 · ${t("composer.slash.sourceSession", "이 세션")}`;
       seen.paletteRows = [...face.querySelectorAll(".composer-slash-row .composer-slash-name")].map((node) => node.textContent).join(",");
+      // The PC has already launched and sent the phone's first turn.
+      await withRemoteLink(() => {});
+      const attached = { id: 83, protocol: log.protocol, model: log.model };
+      const worktree = "/tmp/zerocode-window-test/mobile-task";
+      const before = calls.length;
+      for (const listener of window.__LISTENERS__["phone-link:task-opened"] ?? []) {
+        listener({ payload: { agent: spec.id, worktree, started: attached } });
+      }
+      await window.__PAINTED__();
+      const mobileTab = wirePageOf(attached.id);
+      seen.mobile = activeTabId === tabId && mobileTab?.worktree === worktree &&
+        mobileTab.worker.cwd === worktree && !calls.slice(before).some(([kind]) => kind === "start" || kind === "send");
       // Closing the tab stops the wire.
       closeTab(tabId);
       await settle();
@@ -60608,6 +60646,7 @@ suite("wire-session", async ({ browser, origin, ok }) => {
       for (const held of [...tabs]) dropTab(held.id);
       return seen;
     });
+    ok("a phone task attaches to its own folder in the background with no second launch or send", seen.mobile);
     ok(
       "a CLI driven on its wire is a conversation tab: opened for the checkout with the CLI's name, a composer that sends down the wire and no parent door, turns arriving through the poll with the live dot and the busy line, a question standing as the card with the wire's own options (the window's words for their kinds) and the pick going back with its id, the card left alone by a quiet poll and gone when the agent moves on, idle words between turns, the live text streaming as a thought's closed line and the answer's row that grow in place under the last turn with everything that arrived and close into turns in one paint, the session's own news read at once and read again when it came mid-read, the wire's models in the chip menu and a pick sent down the wire, the palette naming the session and its commands, and the tab's close stopping the wire",
       seen.opened && seen.startArgs === seen.wantStartArgs && seen.head === seen.wantHead && seen.composer &&

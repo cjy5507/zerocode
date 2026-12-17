@@ -16,14 +16,20 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::assistant;
+use super::book::Access;
 use super::book::{self, Book, Device, Pairing, PushTarget, Redeem, Route};
 use super::instruction::{self, CuTarget, KeyVerdict, Keys, Requests, Reserve, Target, Unready};
+use super::review;
 use super::view::QuestionView;
+use super::voice;
+use super::workspace;
+use crate::cmd::terminal::LogRead;
 
 /// A request line and headers bigger than this are not a phone.
 const MAX_HEAD: usize = 16 * 1024;
 /// The largest body any allowed route takes (a push subscription).
-const MAX_BODY: usize = 8 * 1024;
+pub(super) const MAX_BODY: usize = 8 * 1024;
 /// A phone's `last seen` is written to disk at most this often.
 const SEEN_WRITE_MS: i64 = 60 * 1000;
 /// What every authorized request of a phone that waits to be allowed again
@@ -37,8 +43,23 @@ struct Asset {
     body: &'static str,
 }
 
-const INDEX: &str = include_str!("../../../../ui/phone/index.html");
+const INDEX: &str = include_str!(concat!(env!("OUT_DIR"), "/phone-index.html"));
 const ASSETS: &[Asset] = &[
+    Asset {
+        path: "/phone-task.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/phone/phone-task.js"),
+    },
+    Asset {
+        path: "/phone-work.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/phone/phone-work.js"),
+    },
+    Asset {
+        path: "/phone-assistant.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/phone/phone-assistant.js"),
+    },
     Asset {
         path: "/phone.js",
         content_type: "text/javascript; charset=utf-8",
@@ -82,6 +103,9 @@ const ASSETS: &[Asset] = &[
 const API: &[(&str, &str)] = &[
     ("GET", "/api/status"),
     ("GET", "/api/panes"),
+    ("POST", "/api/panes/history"),
+    ("POST", "/api/workspaces"),
+    ("POST", "/api/assistant"),
     ("POST", "/api/panes/answer"),
     ("GET", "/api/bots/approvals"),
     ("POST", "/api/bots/approvals/resolve"),
@@ -230,6 +254,46 @@ pub(crate) trait Window: Send + Sync {
     fn now_ms(&self) -> i64;
     fn status(&self) -> StatusView;
     fn panes(&self) -> Vec<PaneView>;
+    fn chat_panes(&self) -> Vec<PaneView> {
+        Vec::new()
+    }
+    fn project_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn task_agents(&self) -> Vec<assistant::Provider> {
+        Vec::new()
+    }
+    fn task_models(&self, _agent: &str) -> Vec<crate::slash_catalog::ModelRow> {
+        Vec::new()
+    }
+    fn start_task(
+        &self,
+        _task: workspace::Task,
+        _current: &dyn Fn() -> bool,
+    ) -> Result<String, &'static str> {
+        Err("start-unavailable")
+    }
+    fn work(&self) -> Vec<review::Work> {
+        Vec::new()
+    }
+    fn work_identity(&self, pane: &str) -> Option<String> {
+        self.work()
+            .into_iter()
+            .find(|row| row.pane.id == pane)
+            .map(|row| row.identity)
+    }
+    fn assistants(&self) -> Vec<assistant::Provider> {
+        Vec::new()
+    }
+    fn start_assistant(&self, _agent: &str) -> Option<Box<dyn assistant::Conversation>> {
+        None
+    }
+    fn voice(&self, _action: voice::Action<'_>) -> Option<serde_json::Value> {
+        None
+    }
+    fn history(&self, _pane: &str, _identity: &str, _read: LogRead) -> Option<review::Page> {
+        None
+    }
     /// A phone has just paired: the window tells the person, by the name the
     /// phone gave and the time. Anything on this machine can reach the
     /// listener from loopback and claim the owner's login, so the person is
@@ -541,7 +605,7 @@ impl Core {
                 if self.is_tls() && self.book_path.is_none() {
                     book.devices.clear();
                 } else {
-                    book.forget_instruct_grants();
+                    book.forget_runtime_grants();
                 }
             }
         }
@@ -845,6 +909,12 @@ impl Core {
                 Response::json(200, &body)
             }
             "/api/panes" => self.panes(&device, window),
+            "/api/workspaces" if !json_body(request) => Response::error(415, "json"),
+            "/api/workspaces" => self.workspaces(era, &device, window, request),
+            "/api/panes/history" if !json_body(request) => Response::error(415, "json"),
+            "/api/panes/history" => self.history(era, &device, window, request),
+            "/api/assistant" if !json_body(request) => Response::error(415, "json"),
+            "/api/assistant" => self.assistant(era, &device, window, request),
             "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
             "/api/panes/answer" => self.answer(era, &device, window, request),
             "/api/bots/approvals" => {
@@ -1256,13 +1326,163 @@ impl Core {
             .is_some_and(|book| book.can_approve_bots(device))
     }
 
-    /// The token hash this phone's grant to send work is bound to, read from
-    /// this listener's own book at every request.
-    fn instruct_grant(&self, device: &str) -> Option<String> {
-        self.book
-            .lock()
-            .ok()
-            .and_then(|book| book.instruct_grant(device))
+    fn grant(&self, device: &str, access: Access) -> Option<String> {
+        self.book.lock().ok()?.grant(device, access)
+    }
+
+    // A key offered while a phone can see conversations (including steer
+    // keys) expires on withdrawal or replacement of either grant.
+    fn send_grant(&self, device: &str) -> Option<String> {
+        let book = self.book.lock().ok()?;
+        let mut token = book.instruct_grant(device)?;
+        if let Some(access) = book.grant(device, Access::Review) {
+            token.push_str(&access);
+        }
+        Some(token)
+    }
+
+    fn assistant_slot(&self, device: &str) -> Option<Arc<assistant::Slot>> {
+        self.book.lock().ok()?.assistant(device)
+    }
+
+    // Reject an oversized body before buffering it. The exception needs an
+    // already paired app with a live assistant grant, checked again at use.
+    fn accepts_length(&self, request: &Request, length: usize) -> bool {
+        if length <= MAX_BODY {
+            return true;
+        }
+        if length > MAX_BODY + assistant::MAX_PHOTO_BASE64
+            || !self.is_app()
+            || request.method != "POST"
+            || request.path != "/api/assistant"
+            || self.refuse(request).is_some()
+            || !json_body(request)
+        {
+            return false;
+        }
+        let Some(token) = bearer(request) else {
+            return false;
+        };
+        self.book.lock().is_ok_and(|book| {
+            book.device_of_token(token)
+                .is_some_and(|i| book.assistant(&book.devices[i].id).is_some())
+        })
+    }
+
+    fn assistant(
+        &self,
+        era: u64,
+        device: &str,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Response {
+        let Some(slot) = self.assistant_slot(device) else {
+            return Response::error(403, "assistant-not-allowed");
+        };
+        let Ok(ask) = serde_json::from_slice::<assistant::Request>(&request.body) else {
+            return Response::error(400, "invalid-assistant-request");
+        };
+        if !ask.body_fits(request.body.len(), self.is_app()) {
+            return Response::error(413, "request");
+        }
+        let current = || {
+            !self.closed_since(era)
+                && self
+                    .assistant_slot(device)
+                    .is_some_and(|live| Arc::ptr_eq(&slot, &live))
+        };
+        match slot.apply(window, ask, current) {
+            Ok(data) => Response::json(200, &data),
+            Err(reason) => Response::error(409, reason),
+        }
+    }
+
+    fn workspaces(
+        &self,
+        era: u64,
+        device: &str,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Response {
+        let access = || self.book.lock().ok()?.workspaces(device);
+        let Some((grant, parents)) = access() else {
+            return Response::error(403, "start-not-allowed");
+        };
+        let Ok(ask) = serde_json::from_slice::<workspace::Request>(&request.body) else {
+            return Response::error(400, "invalid-workspace");
+        };
+        if let Some(id) = ask.write_id() {
+            if !instruction::request_id_ok(id) {
+                return Response::error(400, "request-id");
+            }
+            if window.real_device_in_use() {
+                return Response::error(409, "real-device-in-use");
+            }
+            if let Err(error) = self.reserve_request(device, id, window.now_ms()) {
+                return error;
+            }
+        }
+        let current = || {
+            !self.closed_since(era)
+                && access().is_some_and(|(live, paths)| live == grant && paths == parents)
+        };
+        let result = workspace::Scope {
+            keys: &self.keys,
+            device,
+            grant: &grant,
+            parents: &parents,
+            window,
+        }
+        .apply(ask, &current);
+        if !current() {
+            return Response::error(403, "start-not-allowed");
+        }
+        match result {
+            Ok(value) => Response::json(200, &value),
+            Err(reason) => Response::error(409, reason),
+        }
+    }
+
+    fn history(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ask {
+            pane: String,
+            seat: String,
+            before: Option<u64>,
+            after: Option<u64>,
+        }
+        let Some(grant) = self.grant(device, Access::Review) else {
+            return Response::error(403, "review-not-allowed");
+        };
+        let Ok(ask) = serde_json::from_slice::<Ask>(&request.body) else {
+            return Response::error(400, "invalid-history");
+        };
+        let Ok(read) = LogRead::asked(ask.after, ask.before) else {
+            return Response::error(400, "invalid-cursor");
+        };
+        if ask.after.or(ask.before).is_some_and(|n| n > (1 << 53) - 1) {
+            return Response::error(400, "invalid-cursor");
+        }
+        let Some(id) = window
+            .work_identity(&ask.pane)
+            .filter(|id| self.keys.seat_tag(device, &grant, id).as_ref() == Some(&ask.seat))
+        else {
+            return Response::error(409, "pane-changed");
+        };
+        let page = window.history(&ask.pane, &id, read);
+        // A transcript read can block while the person closes a tab, moves
+        // to another account or revokes the phone. Discard that answer.
+        if self.closed_since(era) || self.grant(device, Access::Review).as_deref() != Some(&grant) {
+            return Response::error(403, "review-not-allowed");
+        }
+        if window.work_identity(&ask.pane).as_ref() != Some(&id) {
+            return Response::error(409, "pane-changed");
+        }
+        match page {
+            Some(page) => Response::json(200, &json!({"seat":ask.seat,"page":page})),
+            None => Response::error(409, "history-unavailable"),
+        }
     }
 
     /// The panes, and for a phone allowed to send work the key of each pane
@@ -1273,25 +1493,61 @@ impl Core {
         struct Row {
             #[serde(flatten)]
             pane: PaneView,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            review: Option<review::Info>,
             #[serde(rename = "instructKey", skip_serializing_if = "Option::is_none")]
             instruct_key: Option<String>,
             #[serde(rename = "instructSeat", skip_serializing_if = "Option::is_none")]
             instruct_seat: Option<String>,
         }
         let can_answer = self.device_can_answer(device);
-        let grant = self.instruct_grant(device);
-        let mut rows: Vec<Row> = window
-            .panes()
-            .into_iter()
-            .map(|pane| Row {
-                pane,
-                instruct_key: None,
-                instruct_seat: None,
-            })
-            .collect();
-        let mut targets = Vec::new();
-        if let Some(token) = grant.as_deref() {
-            let now = window.now_ms();
+        let grant = self.send_grant(device);
+        let review = self.grant(device, Access::Review);
+        let start = self.grant(device, Access::Start);
+        let assistant = self
+            .assistant_slot(device)
+            .map(|slot| slot.describe(window));
+        let now = window.now_ms();
+        let mut rows: Vec<Row> = if let Some(access) = &review {
+            window
+                .work()
+                .into_iter()
+                .map(|work| {
+                    let mut info = work.info;
+                    let seat = self.keys.seat_tag(device, access, &work.identity);
+                    // Drafts pin both grants, including when the agent is
+                    // busy and there is no live delivery key to issue.
+                    let token = grant.as_deref().filter(|_| !info.read_only);
+                    let instruct_seat =
+                        token.and_then(|token| self.keys.seat_tag(device, token, &work.identity));
+                    let instruct_key = token
+                        .zip(work.send)
+                        .and_then(|(token, send)| self.keys.mint(device, token, &send.now, now));
+                    Row {
+                        pane: work.pane,
+                        review: seat.map(|seat| {
+                            info.seat = seat;
+                            info
+                        }),
+                        instruct_key,
+                        instruct_seat,
+                    }
+                })
+                .collect()
+        } else {
+            window
+                .panes()
+                .into_iter()
+                .chain(start.as_ref().into_iter().flat_map(|_| window.chat_panes()))
+                .map(|pane| Row {
+                    pane,
+                    review: None,
+                    instruct_key: None,
+                    instruct_seat: None,
+                })
+                .collect()
+        };
+        if let Some(token) = grant.as_deref().filter(|_| review.is_none()) {
             for found in window.instructable() {
                 let key = self.keys.mint(device, token, &found.seat, now);
                 let seat = self.keys.seat_tag(device, token, &found.identity);
@@ -1302,12 +1558,23 @@ impl Core {
                     }
                     None => rows.push(Row {
                         pane: found.view,
+                        review: None,
                         instruct_key: key,
                         instruct_seat: seat,
                     }),
                 }
             }
-            targets = window.cu_targets();
+        }
+        let targets = if grant.is_some() {
+            window.cu_targets()
+        } else {
+            Vec::new()
+        };
+        if review.is_some() && self.grant(device, Access::Review) != review {
+            return Response::error(403, "review-not-allowed");
+        }
+        if start.is_some() && self.grant(device, Access::Start) != start {
+            return Response::error(403, "start-not-allowed");
         }
         if !can_answer {
             for row in &mut rows {
@@ -1320,10 +1587,27 @@ impl Core {
                 "now": window.now_ms(),
                 "canAnswer": can_answer,
                 "canInstruct": grant.is_some(),
+                "canStart": start.is_some(),
+                "workVersion": 2,
+                "canReview": review.is_some(),
+                "assistant": assistant,
                 "cuTargets": targets,
                 "panes": rows,
             }),
         )
+    }
+
+    fn reserve_request(&self, device: &str, id: &str, now: i64) -> Result<(), Response> {
+        match self
+            .requests
+            .lock()
+            .map(|mut held| held.reserve(device, id, now))
+        {
+            Ok(Reserve::Taken) => Ok(()),
+            Ok(Reserve::Duplicate) => Err(Response::error(409, "duplicate-request")),
+            Ok(Reserve::Full) => Err(Response::error(429, "too-many-requests")),
+            Err(_) => Err(Response::error(500, "requests")),
+        }
     }
 
     /// Work for an agent, from a phone the person allowed: checked in full
@@ -1339,8 +1623,10 @@ impl Core {
             target: String,
             text: String,
             request_id: String,
+            #[serde(default)]
+            follow_up: bool,
         }
-        let Some(token) = self.instruct_grant(device) else {
+        let Some(token) = self.send_grant(device) else {
             return Response::error(403, "instruct-not-allowed");
         };
         let Ok(ask) = serde_json::from_slice::<InstructRequest>(&request.body) else {
@@ -1364,6 +1650,13 @@ impl Core {
         let Some(target) = Target::parse(&ask.target) else {
             return Response::error(400, "target");
         };
+        let review = self.grant(device, Access::Review);
+        if (ask.follow_up || ask.pane.starts_with("wire-")) && review.is_none() {
+            return Response::error(403, "review-not-allowed");
+        }
+        if ask.follow_up && target != Target::Pc {
+            return Response::error(400, "target");
+        }
         if window.real_device_in_use() {
             return Response::error(409, "real-device-in-use");
         }
@@ -1387,25 +1680,22 @@ impl Core {
         {
             return Response::error(403, "target-not-allowed");
         }
-        let reserved = self
-            .requests
-            .lock()
-            .map(|mut requests| requests.reserve(device, &ask.request_id, now));
-        match reserved {
-            Ok(Reserve::Taken) => {}
-            Ok(Reserve::Duplicate) => return Response::error(409, "duplicate-request"),
-            Ok(Reserve::Full) => return Response::error(429, "too-many-requests"),
-            Err(_) => return Response::error(500, "requests"),
+        if let Err(error) = self.reserve_request(device, &ask.request_id, now) {
+            return error;
         }
         // Read again last: a grant taken back while the pane was judged sends
         // nothing.
         let outcome = if !self.closed_since(era)
-            && self.instruct_grant(device).as_deref() == Some(token.as_str())
+            && self.send_grant(device).as_deref() == Some(token.as_str())
         {
             Some(window.instruct(
                 &ask.pane,
                 &seat,
-                instruction::prompt_for(&target, &ask.text),
+                if ask.follow_up {
+                    format!("[ZeroCode phone follow-up] Continue this conversation. Existing permissions and PC confirmations still apply. Request: {}", ask.text.trim())
+                } else {
+                    instruction::prompt_for(&target, &ask.text)
+                },
             ))
         } else {
             None
@@ -1434,7 +1724,7 @@ impl Core {
     /// Stop Computer Use on this PC: the phone's own button, for a phone
     /// allowed to send work, and the whole answer is that it stopped.
     fn stop(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
-        if self.instruct_grant(device).is_none() {
+        if self.grant(device, Access::Instruct).is_none() {
             return Response::error(403, "instruct-not-allowed");
         }
         let object = serde_json::from_slice::<serde_json::Value>(&request.body)
@@ -1716,7 +2006,7 @@ async fn serve<S>(
             .map(|value| value.parse::<usize>().map_err(|_| 400_u16))
             .transpose()?
             .unwrap_or(0);
-        if length > MAX_BODY || request.header("transfer-encoding").is_some() {
+        if !core.accepts_length(&request, length) || request.header("transfer-encoding").is_some() {
             return Err(413_u16);
         }
         let mut body = buffer[head_end..].to_vec();
@@ -2365,6 +2655,9 @@ mod tests {
             "/",
             "/pair",
             "/phone.js",
+            "/phone-work.js",
+            "/phone-task.js",
+            "/phone-assistant.js",
             "/sw.js",
             "/tokens.css",
             "/manifest.webmanifest",
@@ -3198,6 +3491,8 @@ mod tests {
     /// A window with agents a phone may give work to.
     struct WorkWindow {
         now: std::sync::atomic::AtomicI64,
+        roots: Mutex<Vec<PathBuf>>,
+        started: Mutex<Vec<workspace::Task>>,
         panes: Vec<PaneView>,
         /// Each pane a phone may name as it stands now: its view, and its
         /// seat or why it takes no work. What stands after a seat's `@` is
@@ -3215,6 +3510,34 @@ mod tests {
     }
 
     impl Window for WorkWindow {
+        fn project_roots(&self) -> Vec<PathBuf> {
+            self.roots.lock().unwrap().clone()
+        }
+        fn task_agents(&self) -> Vec<assistant::Provider> {
+            vec![assistant::Provider {
+                id: "fixture",
+                name: "Fixture",
+            }]
+        }
+        fn task_models(&self, _: &str) -> Vec<crate::slash_catalog::ModelRow> {
+            vec![crate::slash_catalog::ModelRow {
+                id: "test-model".into(),
+                display_name: "Test".into(),
+                provider: "fixture".into(),
+                family: None,
+            }]
+        }
+        fn start_task(
+            &self,
+            task: workspace::Task,
+            current: &dyn Fn() -> bool,
+        ) -> Result<String, &'static str> {
+            if !current() {
+                return Err("root-changed");
+            }
+            self.started.lock().unwrap().push(task);
+            Ok("term-7".into())
+        }
         fn now_ms(&self) -> i64 {
             self.now.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -3226,6 +3549,76 @@ mod tests {
         }
         fn panes(&self) -> Vec<PaneView> {
             self.panes.clone()
+        }
+        fn work(&self) -> Vec<review::Work> {
+            self.instructable()
+                .into_iter()
+                .map(|found| review::Work {
+                    identity: found.identity.clone(),
+                    info: review::Info::default(),
+                    pane: found.view,
+                    send: Some(instruction::Seat {
+                        now: found.seat,
+                        identity: found.identity,
+                    }),
+                })
+                .collect()
+        }
+        fn history(&self, _: &str, _: &str, _: LogRead) -> Option<review::Page> {
+            if let Some(gate) = self.gate.lock().unwrap().take() {
+                gate.wait();
+                gate.wait();
+            }
+            Some(review::Page::default())
+        }
+        fn assistants(&self) -> Vec<assistant::Provider> {
+            vec![
+                assistant::Provider {
+                    id: "first",
+                    name: "First",
+                },
+                assistant::Provider {
+                    id: "second",
+                    name: "Second",
+                },
+            ]
+        }
+        fn voice(&self, action: voice::Action<'_>) -> Option<serde_json::Value> {
+            let id = "local-inquiry";
+            match action {
+                voice::Action::Dial {
+                    provider: "test",
+                    task,
+                    ..
+                } => (task != "timeout").then(|| json!({"initiated":true, "callId":id})),
+                voice::Action::Status(call) if call == id => {
+                    let gate = self.gate.lock().unwrap().take();
+                    if let Some(gate) = gate {
+                        gate.wait();
+                        gate.wait();
+                    }
+                    Some(json!({"found":true,"call":{"callId":id,"state":"active"}}))
+                }
+                voice::Action::End(call) if call == id => Some(json!({"success":true})),
+                _ => None,
+            }
+        }
+        fn start_assistant(&self, agent: &str) -> Option<Box<dyn assistant::Conversation>> {
+            struct Echo(String, Mutex<String>);
+            impl assistant::Conversation for Echo {
+                fn send(
+                    &mut self,
+                    text: &str,
+                    _: Option<assistant::Photo>,
+                ) -> Result<(), &'static str> {
+                    self.1.lock().unwrap().push_str(text);
+                    Ok(())
+                }
+                fn read(&mut self, _: u64) -> Option<serde_json::Value> {
+                    Some(json!({"source":self.0,"reply":*self.1.lock().unwrap()}))
+                }
+            }
+            Some(Box::new(Echo(agent.into(), Mutex::default())))
         }
         fn instructable(&self) -> Vec<Instructable> {
             self.seats
@@ -3294,6 +3687,8 @@ mod tests {
 
     fn work_window() -> WorkWindow {
         WorkWindow {
+            roots: Mutex::default(),
+            started: Mutex::default(),
             now: std::sync::atomic::AtomicI64::new(1_000),
             panes: vec![
                 pane_view("term-3", "attention"),
@@ -3439,11 +3834,21 @@ mod tests {
         bearer: &str,
         body: &serde_json::Value,
     ) -> (u16, serde_json::Value) {
+        post(core, window, bearer, "/api/cu/instruct", body)
+    }
+
+    fn post(
+        core: &Core,
+        window: &WorkWindow,
+        bearer: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
         let answer = core.handle(
             window,
             &from_tailnet(
                 "POST",
-                "/api/cu/instruct",
+                path,
                 &[("authorization", bearer)],
                 &body.to_string(),
             ),
@@ -3460,6 +3865,341 @@ mod tests {
 
     fn fresh() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    #[test]
+    fn phone_marks_are_bundled_in_the_desktop_page() {
+        assert!(!INDEX.contains("<!-- phone-marks -->"));
+        assert!(INDEX.contains("Copyright (c) 2023 LobeHub"));
+        for id in ["codex", "claude", "gemini", "zo", "antigravity"] {
+            assert!(INDEX.contains(&format!(
+                r#"name="mark-{id}" content="data:image/svg+xml;base64,"#
+            )));
+        }
+    }
+
+    #[test]
+    fn a_new_phone_task_creates_a_real_subfolder_and_starts_exactly_once_in_it() {
+        let core = core();
+        let win = work_window();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("existing")).unwrap();
+        std::fs::create_dir(project.join(".git")).unwrap();
+        std::fs::write(project.join("file"), b"private").unwrap();
+        win.roots.lock().unwrap().push(project.clone());
+        let (token, id) = work_phone(&core, true);
+        let ask = |body| post(&core, &win, &token, "/api/workspaces", &body);
+        let catalog = || ask(json!({"action":"catalog"}));
+        assert_eq!(catalog().0, 403);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Start, true)
+        );
+        let listing = catalog().1;
+        assert_eq!(listing["agents"][0]["id"], "fixture");
+        assert!(!listing.to_string().contains(root.to_str().unwrap()));
+        let key = &listing["roots"][0]["id"];
+        let folder = json!({"root":key,"path":[]});
+        let browse = |folder: &serde_json::Value| ask(json!({"action":"browse","folder":folder}));
+        assert_eq!(browse(&folder).1["names"], json!(["existing"]));
+        let make =
+            |name: &str| json!({"action":"create","folder":folder,"name":name,"requestId":fresh()});
+        let create = make("앱 작업");
+        assert_eq!(ask(create.clone()).0, 200);
+        let actual = project.join("앱 작업");
+        assert!(actual.is_dir());
+        assert_eq!(ask(create).1["error"], "duplicate-request");
+        assert_eq!(ask(make("앱 작업")).1["error"], "folder-exists");
+        for bad in [
+            "..",
+            "../outside",
+            "/absolute",
+            "a/b",
+            "a\\b",
+            "C:drive",
+            ".env",
+            "bad\nname",
+        ] {
+            assert_eq!(ask(make(bad)).1["error"], "folder-name", "{bad:?}");
+            assert_ne!(browse(&json!({"root":key,"path":[bad]})).0, 200);
+        }
+        assert_ne!(browse(&json!({"root":root,"path":[]})).0, 200);
+        let start = |agent: &str, model: &str, text: &str| {
+            json!({
+                "action":"start", "folder":{"root":key,"path":["앱 작업"]},
+                "agent":agent,"model":model,"text":text,"requestId":fresh()
+            })
+        };
+        assert_eq!(
+            ask(start("absent", "test-model", "go")).1["error"],
+            "agent-unavailable"
+        );
+        assert_eq!(
+            ask(start("fixture", "--bad", "go")).1["error"],
+            "model-unavailable"
+        );
+        assert_ne!(ask(start("fixture", "test-model", "/command")).0, 200);
+        assert!(win.started.lock().unwrap().is_empty());
+        let choice = start("fixture", "test-model", "검토해 줘");
+        win.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(choice.clone()).1["error"], "real-device-in-use");
+        win.in_use.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(choice.clone()).1, json!({"pane":"term-7"}));
+        assert_eq!(ask(choice).1["error"], "duplicate-request");
+        let tasks = win.started.lock().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].cwd, actual.canonicalize().unwrap());
+        assert_eq!(tasks[0].model.as_deref(), Some("test-model"));
+        assert_eq!(tasks[0].text, "검토해 줘");
+        win.roots.lock().unwrap().clear();
+        assert_eq!(ask(make("late")).1["error"], "root-changed");
+        assert!(!project.join("late").exists());
+    }
+
+    #[test]
+    fn an_extra_parent_is_local_to_one_live_device_grant_and_never_follows_a_link() {
+        let core = core();
+        let win = work_window();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let allowed = root.join("parent");
+        std::fs::create_dir(&allowed).unwrap();
+        let (token, id) = work_phone(&core, false);
+        let ask = |body| post(&core, &win, &token, "/api/workspaces", &body);
+        let catalog = || ask(json!({"action":"catalog"})).1;
+        let grant = {
+            let mut book = core.book.lock().unwrap();
+            assert!(!book.set_access(&id, Access::Start, true));
+            assert!(book.set_can_instruct(&id, true));
+            assert!(book.set_access(&id, Access::Start, true));
+            let grant = book.grant(&id, Access::Start).unwrap();
+            assert!(book.change_parent(&id, &grant, Some(allowed.clone())));
+            let saved = serde_json::to_string(&*book).unwrap();
+            assert!(!saved.contains("parent"));
+            assert!(
+                serde_json::from_str::<Book>(&saved)
+                    .unwrap()
+                    .workspaces(&id)
+                    .is_none()
+            );
+            grant
+        };
+        let listing = catalog();
+        let key = &listing["roots"][0]["id"];
+        assert_eq!(listing["roots"][0]["parent"], true);
+        let create = |path: Vec<&str>| {
+            json!({"action":"create","requestId":fresh(),
+            "folder":{"root":key, "path":path}, "name":"never"})
+        };
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, allowed.join("link")).unwrap();
+            assert_eq!(ask(create(vec!["link"])).1["error"], "folder-unavailable");
+            assert!(!root.join("never").exists());
+        }
+        win.now.fetch_add(
+            2 * instruction::KEY_WINDOW_MS,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert_eq!(ask(create(vec![])).1["error"], "root-changed");
+        assert!(core.book.lock().unwrap().change_parent(&id, &grant, None));
+        assert_eq!(catalog()["roots"], json!([]));
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, false));
+        assert!(
+            !core
+                .book
+                .lock()
+                .unwrap()
+                .change_parent(&id, &grant, Some(allowed.clone()))
+        );
+        assert_eq!(ask(create(vec![])).0, 403);
+        assert!(!allowed.join("never").exists());
+    }
+
+    #[test]
+    fn history_requires_its_own_grant_and_the_same_conversation_in_the_same_pane() {
+        let core = core();
+        let window = work_window();
+        let (token, id) = work_phone(&core, true);
+        let history = |body| post(&core, &window, &token, "/api/panes/history", &body).0;
+        assert_eq!(history(json!({})), 403);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, true)
+        );
+        let list = panes_for(&core, &window, &token);
+        let seat = &list["panes"][0]["review"]["seat"];
+        let pane = &list["panes"][0]["id"];
+        assert!(!seat.as_str().unwrap().contains("seat-4"));
+        let ask = json!({"pane":pane,"seat":seat});
+        assert_eq!(history(ask.clone()), 200);
+        assert_eq!(
+            history(json!({"pane":pane,"seat":seat,"before":1,"after":1})),
+            400
+        );
+        assert_eq!(
+            history(json!({"pane":pane,"seat":seat,"path":"other"})),
+            400
+        );
+        assert_eq!(history(json!({"pane":"term-5","seat":seat})), 409);
+        window.seats.lock().unwrap()[1].1 = Ok("changed".into());
+        assert_eq!(history(ask.clone()), 409);
+        window.seats.lock().unwrap()[1].1 = Ok("seat-4".into());
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, false)
+        );
+        assert_eq!(history(ask.clone()), 403);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, true)
+        );
+        assert_eq!(history(ask), 409);
+    }
+
+    #[test]
+    fn a_revoke_during_the_read_withholds_the_entire_page() {
+        let core = core();
+        let win = work_window();
+        let (token, id) = work_phone(&core, false);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, true)
+        );
+        let list = panes_for(&core, &win, &token);
+        let ask = json!({"pane":"term-4","seat":list["panes"][0]["review"]["seat"]});
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        *win.gate.lock().unwrap() = Some(gate.clone());
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| post(&core, &win, &token, "/api/panes/history", &ask));
+            gate.wait();
+            core.book.lock().unwrap().revoke(&id);
+            gate.wait();
+            let (status, body) = pending.join().unwrap();
+            assert_eq!(status, 403);
+            assert!(body.get("page").is_none());
+        });
+    }
+
+    #[test]
+    fn the_assistant_is_one_grant_one_provider_and_one_use_per_send_key() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        let ask = |body| post(&core, &win, &bearer, "/api/assistant", &body);
+        assert_eq!(ask(json!({})).0, 403);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Assistant, true)
+        );
+        let list = panes_for(&core, &win, &bearer);
+        assert_eq!(list["canReview"], false);
+        assert_eq!(list["canInstruct"], false);
+        let key = &list["assistant"]["key"];
+        let select = |key: &serde_json::Value, agent| {
+            ask(json!({"action":"select","agent":agent,"key":key}))
+        };
+        assert_eq!(select(key, "not-in-catalog").0, 409);
+        let (status, first) = select(key, "first");
+        assert_eq!(status, 200);
+        assert_eq!(select(key, "second").0, 409);
+        let send = json!({"action":"send","key":first["key"],"text":"hello"});
+        win.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(send.clone()).0, 409);
+        win.in_use.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            ask(json!({"action":"send","key":first["key"],"text":"!command"})).0,
+            409
+        );
+        let (status, accepted) = ask(send.clone());
+        assert_eq!(status, 200);
+        assert_eq!(ask(send).0, 409);
+        let read = json!({"action":"read","key":accepted["key"]});
+        assert_eq!(
+            ask(read.clone()).1["page"],
+            json!({"source":"first","reply":"hello"})
+        );
+        let (status, second) = select(&accepted["key"], "second");
+        assert_eq!(status, 200);
+        assert_eq!(ask(read).0, 409);
+        assert!(ask(json!({"action":"read","key":second["key"]})).1["page"].is_null());
+        core.book
+            .lock()
+            .unwrap()
+            .set_access(&id, Access::Assistant, false);
+        assert_eq!(ask(json!({"action":"read","key":second["key"]})).0, 403);
+    }
+
+    #[test]
+    fn one_call_spends_the_grant_even_on_timeout_and_hang_up_can_pass_a_slow_read() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        let ask = |body| post(&core, &win, &bearer, "/api/assistant", &body);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Assistant, true)
+        );
+        let slot = core.assistant_slot(&id).unwrap();
+        let key = || slot.describe(&win)["key"].clone();
+        let dial = |key, task| json!({"action":"call","key":key,"language":"ko","task":task,"number":"+12025550101"});
+        let allow = || slot.set_call_provider(Some("test".into()));
+        assert!(!allow());
+        assert_eq!(
+            ask(json!({"action":"select","key":key(),"agent":"first"})).0,
+            200
+        );
+        let pending = dial(key(), "information");
+        assert_eq!(ask(pending.clone()).0, 409);
+        assert!(allow());
+        assert_eq!(ask(pending).0, 409);
+        let lost = dial(key(), "timeout");
+        assert_eq!(refused(ask(lost.clone())), (409, voice::UNCERTAIN.into()));
+        assert_eq!(ask(lost).0, 409);
+        assert_eq!(ask(dial(key(), "information")).0, 409);
+        assert!(allow());
+        let call = dial(key(), "information");
+        let (status, active) = ask(call.clone());
+        assert_eq!(status, 200);
+        assert_eq!(active["page"]["inCall"], true);
+        assert!(active["page"].get("callId").is_none());
+        assert_eq!(ask(call).0, 409);
+        assert!(!allow());
+        assert_eq!(
+            ask(json!({"action":"select","key":key(),"agent":"second"})).0,
+            409
+        );
+        assert_eq!(
+            ask(json!({"action":"hangUp","key":key(),"callId":"other"})).0,
+            400
+        );
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        *win.gate.lock().unwrap() = Some(gate.clone());
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| ask(json!({"action":"callStatus","key":key()})));
+            gate.wait();
+            let end = ask(json!({"action":"hangUp","key":active["key"]}));
+            gate.wait();
+            assert_eq!(end.0, 200);
+            assert_eq!(pending.join().unwrap().1["page"]["inCall"], false);
+        });
+        assert_eq!(ask(dial(key(), "information")).0, 409);
     }
 
     #[test]

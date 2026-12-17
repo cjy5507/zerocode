@@ -1810,21 +1810,30 @@ el("remote-server-refresh").addEventListener("click", () => void refreshRemoteSe
 el("remote-server-add").addEventListener("click", () => openRemoteServerDialog());
 el("remote-server-cancel").addEventListener("click", closeRemoteServerDialog);
 
-/* ---- Remote link (phone) --------------------------------------------------
- *
- * Drawn by shell-remote-link.js. Its code runs at once when the file is here,
- * and once it loads when not — the first time the pane opens or a phone event
- * arrives, which is heard whether or not the pane ever was. */
+/* Load shell-remote-link.js on the first settings visit or phone event. */
 function withRemoteLink(run) {
   if (typeof remoteLinkRead === "function") return run();
   return ensureRemoteLink().then(run).catch(() => {});
 }
 
+let remoteLinkOpening;
 function refreshRemoteLink() {
-  return withRemoteLink(() => remoteLinkRead());
+  remoteLinkOpening = withRemoteLink(() => remoteLinkRead());
+  return remoteLinkOpening;
 }
 
+el("nav-mobile").addEventListener("click", async () => {
+  const hand = handNow();
+  setSettingsOpen(true, "remote-link");
+  const opening = remoteLinkOpening;
+  await opening;
+  if (opening === remoteLinkOpening && typeof remoteLinkShortcut === "function") {
+    await remoteLinkShortcut(flowHand(hand));
+  }
+});
+
 listen("phone-link:paired", (event) => void withRemoteLink(() => remoteLinkPaired(event.payload)));
+listen("phone-link:task-opened", ({ payload }) => void withRemoteLink(() => remoteLinkTaskOpened(payload)));
 listen("phone-link:pair-request", (event) => void withRemoteLink(() => remoteLinkAsked(event.payload)));
 listen("phone-link:pair-closed", (event) => void withRemoteLink(() => remoteLinkClosed(event.payload)));
 
