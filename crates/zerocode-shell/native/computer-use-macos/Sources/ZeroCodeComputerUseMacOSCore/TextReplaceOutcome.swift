@@ -1,3 +1,5 @@
+import Foundation
+
 /// What an Accessibility text replacement actually did, judged from the two
 /// facts the caller has: whether the `AXValue` set call succeeded, and what the
 /// field holds afterwards.
@@ -43,6 +45,14 @@ public enum TextReplaceOutcome: Equatable {
         return readback == expected ? .verified : .valueMismatch(readback: readback)
     }
 
+    public static func judge(setSucceeded: Bool, expected: String, settled: SettledReadback) -> TextReplaceOutcome {
+        guard setSucceeded else { return .unavailable }
+        if settled.aborted {
+            return .valueMismatch(readback: "")
+        }
+        return judge(setSucceeded: true, expected: expected, readback: settled.value)
+    }
+
     /// Keys typed into a field, read back after the settle — the shared Rust
     /// core's `text_field::judge_typed`, run against the same case table
     /// (`computer_use_protocol/cases/typed_landing.tsv`). A field that held
@@ -53,6 +63,13 @@ public enum TextReplaceOutcome: Equatable {
         if after == expected { return .verified }
         if after == before { return before.isEmpty ? .readbackUnsupported : .unchanged }
         return .valueMismatch(readback: after)
+    }
+
+    public static func judgeTyped(before: String, expected: String, settled: SettledReadback) -> TextReplaceOutcome {
+        if settled.aborted {
+            return .valueMismatch(readback: "")
+        }
+        return judgeTyped(before: before, expected: expected, after: settled.value)
     }
 
     /// Whether the caller may still fall back to typing the text: only when
@@ -72,4 +89,270 @@ public enum TextReplaceOutcome: Equatable {
         case .unchanged: return "value_unchanged"
         }
     }
+
+    public struct SettledPoll<Value> {
+        public let value: Value?
+        public let focusLost: Bool
+        public let windowChanged: Bool
+        public let cancelled: Bool
+
+        public var aborted: Bool {
+            focusLost || windowChanged || cancelled
+        }
+
+        public init(value: Value?, focusLost: Bool, windowChanged: Bool, cancelled: Bool) {
+            self.value = value
+            self.focusLost = focusLost
+            self.windowChanged = windowChanged
+            self.cancelled = cancelled
+        }
+    }
+
+    public struct SettledReadback: Equatable {
+        public let value: String?
+        public let focusLost: Bool
+        public let windowChanged: Bool
+        public let cancelled: Bool
+
+        public var aborted: Bool {
+            focusLost || windowChanged || cancelled
+        }
+
+        public init(value: String?, focusLost: Bool, windowChanged: Bool, cancelled: Bool) {
+            self.value = value
+            self.focusLost = focusLost
+            self.windowChanged = windowChanged
+            self.cancelled = cancelled
+        }
+    }
+
+    /// Bounded, monotonic, cancellation-aware polling shared by value readback
+    /// paths. Time spent inside `read` and checks counts toward `settleMs` and
+    /// `deadlineMs`. Whenever focus moves, the window changes, or the request
+    /// is cancelled, `value` is cleared to `nil` so verification cannot pass
+    /// even if the final read happened to match. A read that finishes out of
+    /// budget never marks verified.
+    public static func settlePoll<Value>(
+        settleMs: Int,
+        pollMs: Int,
+        deadlineMs: Int? = nil,
+        read: () -> Value?,
+        matches: (Value?) -> Bool,
+        isSameFocus: () -> Bool = { true },
+        isWindowValid: () -> Bool = { true },
+        isCancelled: () -> Bool = { false },
+        nowMs: () -> Int = { Int(HostUptimeClock().nowNs() / 1_000_000) },
+        sleepMs: (Int) -> Void = { ms in
+            if ms > 0 {
+                SemaphoreSleeper().sleep(untilNs: HostUptimeClock().nowNs() &+ UInt64(ms) * 1_000_000)
+            }
+        }
+    ) -> SettledPoll<Value> {
+        func abortIfNeeded() -> SettledPoll<Value>? {
+            if isCancelled() {
+                return SettledPoll(value: nil, focusLost: false, windowChanged: false, cancelled: true)
+            }
+            if !isWindowValid() {
+                return SettledPoll(value: nil, focusLost: false, windowChanged: true, cancelled: false)
+            }
+            if !isSameFocus() {
+                return SettledPoll(value: nil, focusLost: true, windowChanged: false, cancelled: false)
+            }
+            return nil
+        }
+
+        let startMs = nowMs()
+        let budgetEndMs = settleMs > 0 ? startMs + settleMs : nil
+        func outOfBudget(at now: Int = nowMs()) -> Bool {
+            if let deadlineMs, now >= deadlineMs {
+                return true
+            }
+            if let budgetEndMs, now > budgetEndMs {
+                return true
+            }
+            return false
+        }
+
+        if let aborted = abortIfNeeded() {
+            return aborted
+        }
+        if let deadlineMs, nowMs() >= deadlineMs {
+            return SettledPoll(value: nil, focusLost: false, windowChanged: false, cancelled: false)
+        }
+        var current = read()
+        if let aborted = abortIfNeeded() {
+            return aborted
+        }
+        if outOfBudget() {
+            return SettledPoll(
+                value: matches(current) ? nil : current,
+                focusLost: false,
+                windowChanged: false,
+                cancelled: false
+            )
+        }
+        if matches(current) || settleMs <= 0 || pollMs <= 0 {
+            return SettledPoll(value: current, focusLost: false, windowChanged: false, cancelled: false)
+        }
+        var sleptMs = 0
+        while !matches(current) {
+            let now = nowMs()
+            let elapsedMs = max(0, now - startMs)
+            let spentMs = max(sleptMs, elapsedMs)
+            var remainingMs = settleMs - spentMs
+            if let deadlineMs {
+                remainingMs = min(remainingMs, deadlineMs - now)
+            }
+            guard remainingMs > 0 else { break }
+            if let aborted = abortIfNeeded() {
+                return aborted
+            }
+            let step = min(pollMs, remainingMs)
+            sleepMs(step)
+            sleptMs += step
+            if let aborted = abortIfNeeded() {
+                return aborted
+            }
+            if let deadlineMs, nowMs() >= deadlineMs {
+                return SettledPoll(value: nil, focusLost: false, windowChanged: false, cancelled: false)
+            }
+            current = read()
+            if let aborted = abortIfNeeded() {
+                return aborted
+            }
+            if outOfBudget() {
+                return SettledPoll(
+                    value: matches(current) ? nil : current,
+                    focusLost: false,
+                    windowChanged: false,
+                    cancelled: false
+                )
+            }
+        }
+        return SettledPoll(value: current, focusLost: false, windowChanged: false, cancelled: false)
+    }
+
+    /// Poll `readback` for up to `settleMs` on the very same AX element and
+    /// pinned window, halting if focus moves (even to another field with the
+    /// same text), the window changes, or the request is cancelled/stopped.
+    public static func settleReadback(
+        expected: String,
+        settleMs: Int,
+        pollMs: Int,
+        deadlineMs: Int? = nil,
+        readback: () -> String?,
+        isSameFocus: () -> Bool = { true },
+        isWindowValid: () -> Bool = { true },
+        isCancelled: () -> Bool = { false },
+        nowMs: () -> Int = { Int(HostUptimeClock().nowNs() / 1_000_000) },
+        sleepMs: (Int) -> Void = { ms in
+            if ms > 0 {
+                SemaphoreSleeper().sleep(untilNs: HostUptimeClock().nowNs() &+ UInt64(ms) * 1_000_000)
+            }
+        }
+    ) -> SettledReadback {
+        let settled = settlePoll(
+            settleMs: settleMs,
+            pollMs: pollMs,
+            deadlineMs: deadlineMs,
+            read: readback,
+            matches: { $0 == expected },
+            isSameFocus: isSameFocus,
+            isWindowValid: isWindowValid,
+            isCancelled: isCancelled,
+            nowMs: nowMs,
+            sleepMs: sleepMs
+        )
+        return SettledReadback(
+            value: settled.value,
+            focusLost: settled.focusLost,
+            windowChanged: settled.windowChanged,
+            cancelled: settled.cancelled
+        )
+    }
+
+    public enum PostWriteReceiptFailure: String, Equatable, Sendable {
+        case windowChanged = "window_changed"
+        case secretField = "secret_field"
+        case focusChanged = "focus_changed"
+        case readbackUnsupported = "readback_unsupported"
+    }
+
+    public enum AppliedReceiptDecision<Proof> {
+        case preserved
+        case verified(proof: Proof?)
+        case invalidated(PostWriteReceiptFailure)
+
+        public var isVerified: Bool {
+            if case .verified = self { return true }
+            return false
+        }
+
+        public var failure: PostWriteReceiptFailure? {
+            if case let .invalidated(reason) = self { return reason }
+            return nil
+        }
+
+        public var proof: Proof? {
+            if case let .verified(proof) = self { return proof }
+            return nil
+        }
+    }
+
+    /// Finalizes an `AXReplaceSelection` `.applied` receipt after readback and
+    /// any guarded proof preparation. Initial or later secret heuristics fail
+    /// closed (even on an earlier mismatch), stop/deadline checks run again after
+    /// the last potentially blocking AX check (with or without proof), safe
+    /// mismatches are preserved without proof, and invalidations carry no
+    /// text previews.
+    public static func finalizeAppliedReceipt<Proof>(
+        initiallyVerified: Bool,
+        expected _: String = "",
+        hidden: Bool = false,
+        requestProof: Bool,
+        isWindowValid: () -> Bool,
+        isSameFocus: () -> Bool,
+        isSecret: () -> Bool = { false },
+        isWithinDeadline: () -> Bool = { true },
+        isCancelled: () -> Bool,
+        prepareProof: () -> Proof?
+    ) -> AppliedReceiptDecision<Proof> {
+        if hidden {
+            return .invalidated(.secretField)
+        }
+        guard initiallyVerified else {
+            return isSecret() ? .invalidated(.secretField) : .preserved
+        }
+        func checkFailure() -> PostWriteReceiptFailure? {
+            if isCancelled() || !isWithinDeadline() {
+                return .readbackUnsupported
+            }
+            if !isWindowValid() {
+                return .windowChanged
+            }
+            if isSecret() {
+                return .secretField
+            }
+            if !isSameFocus() {
+                return .focusChanged
+            }
+            if isCancelled() || !isWithinDeadline() {
+                return .readbackUnsupported
+            }
+            return nil
+        }
+        if let failure = checkFailure() {
+            return .invalidated(failure)
+        }
+        guard requestProof else {
+            return .verified(proof: nil)
+        }
+        let prepared = prepareProof()
+        if let failure = checkFailure() {
+            return .invalidated(failure)
+        }
+        return .verified(proof: prepared)
+    }
 }
+
+extension TextReplaceOutcome.AppliedReceiptDecision: Equatable where Proof: Equatable {}

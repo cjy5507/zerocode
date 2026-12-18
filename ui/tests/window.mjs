@@ -35,6 +35,7 @@ import { testLedgerPoll } from "./ledger-poll.mjs";
 import { testUsageGoogleLogin, testUsageRefresh, testUsageWords } from "./usage-refresh.mjs";
 import { testTerminalDoor } from "./terminal-door.mjs";
 import { testTerminalRunLinks } from "./terminal-run-links.mjs";
+import { testTermPullWire } from "./term-pull-wire.mjs";
 import { testInbox } from "./inbox.mjs";
 import { testPaletteRecent } from "./palette-recent.mjs";
 import { testPaletteFolder } from "./palette-folder.mjs";
@@ -1201,6 +1202,86 @@ suite("terminal-pacing", async ({ browser, origin, ok }) => {
     await page.close();
   }
 }, { onlyByName: true });
+
+/* A screen that throws while it is painted costs that one pull, never every
+ * pull after it (t-193322). The throw used to leave the pull marked in the
+ * air: every later notice was folded into a pull that never came, and a
+ * declaration waiting on that pull's answer waited for the window's life — a
+ * terminal frozen until a restart. The throw is a failed pull now: its
+ * waiters are answered, the next display frame asks for every screen whole,
+ * and the notices after it are pulled and painted. A suite of its own, so a
+ * red run cannot leave the shared page's pulls frozen behind it. */
+suite("term-pull-throw", async ({ browser, origin, ok }) => {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(async () => {
+      const settle = (ms) => new Promise((done) => setTimeout(done, ms));
+      const within = (promise, ms) => Promise.race([promise.then(() => true), settle(ms).then(() => false)]);
+      const screen = (text) => ({
+        rows: [{ index: 0, cells: [...text].map((ch) => ({ ch })) }],
+        scrolled_lines: 0, cursor: [0, 0], title: null, alt_screen: false, size: [3, 24],
+        full: true, cursor_visible: true, mouse_tracking: "off", mouse_sgr: false,
+        focus_reporting: false, bell: false, view_offset: 0, scrollback_len: 0,
+      });
+      const term = await openTermTab({ placement: "tab" });
+      await syncWatchedTerms();
+      await settle(100);
+      const view = termViews.get(term);
+      const applyFrames = view.applyFrames;
+      let throws = 1;
+      view.applyFrames = (frames) => {
+        if (throws > 0) {
+          throws -= 1;
+          throw new Error("a paint that throws once");
+        }
+        return applyFrames(frames);
+      };
+      const seen = {};
+      // The throwing pull carries a declaration's waiter.
+      const printed = window.__TERM_FEED__(term, screen("thrown away"));
+      seen.waiterAnswered = await within(awaitTermPull(), 1000);
+      await within(printed, 1000);
+      await settle(100);
+      seen.thrown = throws === 0;
+      seen.flying = termPull.flying;
+      // Ten notices after it, each pulled and painted.
+      seen.notices = 0;
+      for (let at = 0; at < 10; at += 1) {
+        if (!(await within(window.__TERM_FEED__(term, screen(`line ${at}`)), 1000))) break;
+        seen.notices += 1;
+      }
+      seen.painted = view.pre.textContent.includes("line 9");
+      view.applyFrames = applyFrames;
+      return seen;
+    });
+    ok(
+      "a pull whose paint throws still lands: the pull is no longer in the air and a declaration waiting on it is answered",
+      seen.thrown && seen.waiterAnswered && seen.flying === false,
+      JSON.stringify(seen),
+    );
+    ok(
+      "and the ten notices after it are each pulled and painted — the terminal does not freeze",
+      seen.notices === 10 && seen.painted,
+      JSON.stringify(seen),
+    );
+    ok("a paint that throws raised no renderer error", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
+});
+
+/* The pull's compact wire from the window's side (term-pull-wire.mjs, t-193402): the bytes the
+ * engine pins for one answer holding every shape a frame can take decode into that answer's
+ * JSON, a pull answered in them paints, and an answer that cannot be read is refused. */
+suite("term-pull-wire", async ({ browser, origin, ok }) => {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await testTermPullWire(page, ok);
+    ok("term-pull-wire raised no renderer error", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
+});
 
 suite("window", async ({ browser, origin, ok, lastWords }) => {
 /* The shared flow: one page, the scenarios in file order, each standing on
@@ -30720,9 +30801,9 @@ const deleteWorktreeConfirm = await page.evaluate(async () => {
     await settle();
   };
 
-  // Turn the question off through the real General control.
+  // Turn the question off through the real control, on the Permissions tab.
   setSettingsOpen(true);
-  showSettingsPane("general");
+  showSettingsPane("permissions");
   el("ask-before-delete-worktree").click();
   await settle();
   seen.skipStored = skipDeleteWorktreeConfirm;
@@ -57560,7 +57641,7 @@ const computerHand = await page.evaluate(async () => {
   await popupGone();
   seen.closedByBackend = el("ask-scrim").hidden;
   setSettingsOpen(true);
-  showSettingsPane("computer-use");
+  showSettingsPane("permissions");
   await settle();
   await settle();
   seen.policyOn = el("computer-confirm-payment").checked === true && el("computer-confirm-delete").checked === true;

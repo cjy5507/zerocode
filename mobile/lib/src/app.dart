@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'controller.dart';
+import 'direct_assistant.dart';
+import 'direct_connect.dart';
 import 'phone_page.dart';
 import 'scanner.dart';
 import 'system.dart';
@@ -35,6 +37,17 @@ class ZeroIdeApp extends StatelessWidget {
   final Locale? locale;
   final ThemeMode themeMode;
 
+  Widget _chat(BuildContext context, int session, VoidCallback onReload) {
+    return page(context, (run) {
+      final bridge = controller.attachPage(session, run);
+      final direct = controller.direct;
+      if (direct != null) {
+        bridge.openAccounts = () => DirectConnections.show(context, direct);
+      }
+      return bridge;
+    }, onReload);
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -52,7 +65,9 @@ class ZeroIdeApp extends StatelessWidget {
           Loading() => const _Waiting(),
           Start(:final notice) => StartScreen(
             notice: notice,
+            direct: controller.direct,
             onScan: controller.scan,
+            onStandalone: controller.direct == null ? null : controller.openStandalone,
             onRetryLoad: controller.retryLoad,
             onErase: controller.eraseSaved,
           ),
@@ -72,7 +87,15 @@ class ZeroIdeApp extends StatelessWidget {
             route: route,
             incompatible: incompatible,
             onForget: controller.forget,
-            page: (context, onReload) => page(context, (run) => controller.attachPage(session, run), onReload),
+            direct: controller.direct,
+            onShow: controller.showPage,
+            page: (context, onReload) => _chat(context, session, onReload),
+          ),
+          Standalone(:final session) => StandaloneScreen(
+            key: ValueKey(session),
+            direct: controller.direct!,
+            onClose: controller.closeStandalone,
+            page: (context, onReload) => _chat(context, session, onReload),
           ),
           Reapproval(:final checking, :final check) => ReapprovalScreen(
             checking: checking,
@@ -98,9 +121,10 @@ class _Waiting extends StatelessWidget {
 /// A column of a screen's own words, as wide as a phone and scrolling when
 /// the screen is short.
 class _Sheet extends StatelessWidget {
-  const _Sheet({required this.children});
+  const _Sheet({required this.children, this.intro});
 
   final List<Widget> children;
+  final Widget? intro;
 
   @override
   Widget build(BuildContext context) => SafeArea(
@@ -108,9 +132,22 @@ class _Sheet extends StatelessWidget {
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 520),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+        child: CustomScrollView(
+          slivers: [
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (intro case final intro?) ...[const Spacer(), intro, const Spacer()],
+                    ...children,
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     ),
@@ -205,10 +242,22 @@ Future<bool> confirmForget(BuildContext context) async {
 String problemWords(Words words, PairProblem problem) => words('pair.${problem.name}');
 
 class StartScreen extends StatelessWidget {
-  const StartScreen({super.key, this.notice, required this.onScan, required this.onRetryLoad, required this.onErase});
+  const StartScreen({
+    super.key,
+    this.notice,
+    this.direct,
+    required this.onScan,
+    this.onStandalone,
+    required this.onRetryLoad,
+    required this.onErase,
+  });
 
   final Notice? notice;
+  final DirectAssistantService? direct;
   final VoidCallback onScan;
+
+  /// The phone's own assistant, with no PC; null when this build has none.
+  final VoidCallback? onStandalone;
   final Future<void> Function() onRetryLoad;
   final Future<void> Function() onErase;
 
@@ -216,6 +265,67 @@ class StartScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final words = Words.of(context);
     final palette = Palette.of(context);
+    final phone = direct;
+    final open = onStandalone;
+    if (phone != null && open != null && notice == null) {
+      // Put both paths on the first screen. A saved account is a direct
+      // way back into chat, and the camera only opens on the QR action.
+      return Scaffold(
+        body: _Sheet(
+          intro: Column(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
+                ),
+              ),
+              const SizedBox(height: 16),
+              _Heading(words('app.title')),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                child: Text(
+                  words('start.intro'),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: palette.mist, fontSize: 15, height: 1.45),
+                ),
+              ),
+            ],
+          ),
+          children: [
+            Semantics(
+              header: true,
+              child: Text(words('drawer.assistant'), style: Theme.of(context).textTheme.titleSmall),
+            ),
+            const SizedBox(height: 8),
+            Material(
+              color: palette.deck,
+              borderRadius: const BorderRadius.all(Radius.circular(16)),
+              clipBehavior: Clip.antiAlias,
+              child: DirectConnections(
+                direct: phone,
+                openChat: (provider) {
+                  if (context.mounted && phone.select(provider.id).status == 200) open();
+                },
+              ),
+            ),
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              onPressed: onScan,
+              icon: const Icon(Icons.qr_code_scanner),
+              label: Text(words('start.scan')),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              words('start.help'),
+              textAlign: TextAlign.center,
+              style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+            ),
+          ],
+        ),
+      );
+    }
     return Scaffold(
       appBar: AppBar(title: Text(words('app.title'))),
       body: _Sheet(
@@ -251,6 +361,15 @@ class StartScreen extends StatelessWidget {
             icon: const Icon(Icons.qr_code_scanner),
             label: Text(words('start.scan')),
           ),
+          if (open != null) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              key: const Key('start-direct'),
+              onPressed: open,
+              icon: const Icon(Icons.chat_bubble_outline),
+              label: Text(words('start.direct')),
+            ),
+          ],
         ],
       ),
     );
@@ -382,12 +501,18 @@ class PairedScreen extends StatefulWidget {
     required this.route,
     this.incompatible = false,
     required this.onForget,
+    this.direct,
+    this.onShow,
     required this.page,
   });
 
   final PcRoute route;
   final bool incompatible;
   final Future<void> Function() onForget;
+
+  /// The phone's own AI connections, in the side drawer; none without.
+  final DirectAssistantService? direct;
+  final ValueChanged<String>? onShow;
   final Widget Function(BuildContext context, VoidCallback onReload) page;
 
   @override
@@ -422,25 +547,89 @@ class _PairedScreenState extends State<PairedScreen> {
                     : unreachableWords(context, 'offline.help'),
                 problem: true,
               ),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(onPressed: _confirmForget, child: Text(words('forget.action'))),
-              ),
+              if (widget.direct == null)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(onPressed: _confirmForget, child: Text(words('forget.action'))),
+                ),
             ],
           ),
         ),
     ];
+    final palette = Palette.of(context);
+    final direct = widget.direct;
+    final typing = keyboardUp(context);
     return Scaffold(
-      appBar: AppBar(
-        centerTitle: false,
-        toolbarHeight: kMinInteractiveDimension,
-        title: RouteBadge(route: widget.route),
-        actions: [
-          IconButton(onPressed: _confirmForget, tooltip: words('forget.action'), icon: const Icon(Icons.link_off)),
-        ],
-      ),
+      drawer: direct == null
+          ? null
+          : AppDrawer(
+              direct: direct,
+              onShow: widget.onShow ?? (_) {},
+              pc: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  RouteBadge(route: widget.route),
+                  TextButton.icon(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      _confirmForget();
+                    },
+                    icon: const Icon(Icons.link_off),
+                    label: Text(words('forget.action')),
+                  ),
+                ],
+              ),
+            ),
+      drawerEdgeDragWidth: 40,
+      // A thin strip in the page's own colour, with no rule under it: the
+      // page below carries on from it. It steps aside while the keyboard is
+      // up, so the conversation keeps that room.
+      appBar: typing
+          ? null
+          : AppBar(
+              centerTitle: false,
+              toolbarHeight: kMinInteractiveDimension,
+              backgroundColor: palette.abyss,
+              shape: const Border(),
+              automaticallyImplyLeading: false,
+              // The badge opens the drawer: no button of its own takes the bar.
+              title: direct == null
+                  ? RouteBadge(route: widget.route)
+                  : Builder(
+                      builder: (context) => Semantics(
+                        button: true,
+                        hint: words('drawer.open'),
+                        child: InkWell(
+                          customBorder: const StadiumBorder(),
+                          onTap: () => Scaffold.of(context).openDrawer(),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.menu),
+                              const SizedBox(width: 8),
+                              Flexible(child: RouteBadge(route: widget.route)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+              actions: [
+                if (direct == null)
+                  IconButton(
+                    onPressed: _confirmForget,
+                    tooltip: words('forget.action'),
+                    icon: const Icon(Icons.link_off),
+                  )
+                else
+                  IconButton(
+                    onPressed: () => DirectConnections.show(context, direct),
+                    tooltip: words('drawer.ai'),
+                    icon: const Icon(Icons.manage_accounts_outlined),
+                  ),
+              ],
+            ),
       body: SafeArea(
-        top: false,
+        top: typing,
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -463,6 +652,72 @@ class _PairedScreenState extends State<PairedScreen> {
       ),
     );
   }
+}
+
+/// The standalone conversation has one header, inside the page. Back
+/// returns to the provider list and the QR button without signing out.
+class StandaloneScreen extends StatelessWidget {
+  const StandaloneScreen({super.key, required this.direct, required this.onClose, required this.page});
+
+  final DirectAssistantService direct;
+  final VoidCallback onClose;
+  final Widget Function(BuildContext context, VoidCallback onReload) page;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onClose();
+      },
+      child: ListenableBuilder(
+        listenable: direct,
+        builder: (context, _) => direct.available
+            ? Scaffold(
+                body: SafeArea(child: _Reloading(page: page)),
+              )
+            : Scaffold(
+                appBar: AppBar(
+                  title: Text(words('direct.heading')),
+                  leading: IconButton(
+                    onPressed: onClose,
+                    tooltip: words('standalone.close'),
+                    icon: const Icon(Icons.arrow_back),
+                  ),
+                ),
+                body: _Sheet(
+                  children: [
+                    Text(words('direct.help'), style: TextStyle(color: Palette.of(context).mist, height: 1.5)),
+                    const SizedBox(height: 12),
+                    DirectConnections(direct: direct, openChat: (provider) => direct.select(provider.id)),
+                  ],
+                ),
+              ),
+      ),
+    );
+  }
+}
+
+/// The keyboard is up on a phone: the screens give its bar's room to the page.
+bool keyboardUp(BuildContext context) => MediaQuery.viewInsetsOf(context).bottom > 80;
+
+/// A page that a reload builds anew.
+class _Reloading extends StatefulWidget {
+  const _Reloading({required this.page});
+
+  final Widget Function(BuildContext context, VoidCallback onReload) page;
+
+  @override
+  State<_Reloading> createState() => _ReloadingState();
+}
+
+class _ReloadingState extends State<_Reloading> {
+  int _page = 0;
+
+  @override
+  Widget build(BuildContext context) =>
+      KeyedSubtree(key: ValueKey(_page), child: widget.page(context, () => setState(() => _page++)));
 }
 
 /// A PC that holds this phone until the person there approves it again:
@@ -566,7 +821,7 @@ class RouteBadge extends StatelessWidget {
       container: true,
       child: Container(
         key: const Key('route-badge'),
-        margin: const EdgeInsets.symmetric(vertical: 12),
+        margin: const EdgeInsets.symmetric(vertical: 6),
         padding: const EdgeInsets.symmetric(horizontal: 8),
         decoration: BoxDecoration(
           borderRadius: const BorderRadius.all(Radius.circular(999)),
@@ -577,7 +832,13 @@ class RouteBadge extends StatelessWidget {
           children: [
             ExcludeSemantics(child: mark),
             const SizedBox(width: 4),
-            Text(words('route.${route.name}'), style: TextStyle(color: tone, fontSize: 12)),
+            Flexible(
+              child: Text(
+                words('route.${route.name}'),
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: tone, fontSize: 12),
+              ),
+            ),
           ],
         ),
       ),

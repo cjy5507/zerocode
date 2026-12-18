@@ -3409,7 +3409,7 @@ mod tests {
         let body = block_after(source, "function runsOf(");
 
         assert!(
-            body.contains("if (c.ch === CONTINUATION) continue;"),
+            body.contains("if (ch === CONTINUATION) continue;"),
             "the paint path draws the marked column again:\n{body}"
         );
         // Otherwise a renamed constant would leave the check comparing to
@@ -3421,8 +3421,12 @@ mod tests {
         // The other half of the same contract: a zero-width mark rides in the
         // cell it modifies instead of taking a column, so a renderer that
         // reads only `ch` silently drops every accent and every emoji join.
+        // The row is read as the wire packed it (t-193402): the riders are a
+        // list walked beside the glyphs, and the glyph is the two together.
         assert!(
-            body.contains("c.zw ? c.ch + c.zw : c.ch"),
+            body.contains(
+                "const glyph = cellGlyph(ch, zwAt < zw.length && zw[zwAt][0] === i ? zw[zwAt][1] : undefined);"
+            ) && block_after(source, "function cellGlyph(ch, zw) {").contains("ch + (zw ?? \"\")"),
             "the paint path drops what rides along with a cell:\n{body}"
         );
     }
@@ -3464,7 +3468,7 @@ mod tests {
         // narrow glyph and a wide one alike, and the run breaks where the
         // width or the fit does — or one span mixes glyphs that need a dress
         // with glyphs that must not have it.
-        let body = nested_block(source, "  function runsOf(cells, marks, selected = null) {");
+        let body = nested_block(source, "  function runsOf(line, marks, selected = null) {");
         assert!(
             body.contains("const pitch = glyphPitch(glyph, wide);")
                 && body.contains("if (pitch) classes += `${pitch} `;")
@@ -3520,10 +3524,10 @@ mod tests {
         // a box a word, and each box is a layer of its own to paint. The
         // dress gives the blank back to one cell, measured as the face shapes
         // it between two of its glyphs — not assumed from the mono face.
-        let runs = nested_block(source, "  function runsOf(cells, marks, selected = null) {");
+        let runs = nested_block(source, "  function runsOf(line, marks, selected = null) {");
         assert!(
             runs.contains(
-                "const nextWide = cells[i + 2] !== undefined && cells[i + 2].ch === CONTINUATION;"
+                "const nextWide = chars[i + 2] === CONTINUATION;"
             ) && runs.contains(
                 "if (glyph === \" \" && nextWide && run !== null && run.wide && run.pitch !== \"\""
             ),
@@ -4731,13 +4735,18 @@ mod tests {
 
         // Rule 5: the pull. Bytes, the whole of what this window is owed, and a
         // name for a declared shell that is not there.
+        // The bytes are the compact wire (`zerocode_pty::wire`, t-193402),
+        // and JSON when a number does not fit it — the window reads both.
         let pulling = block_after(backend, "fn term_pull(");
         let answering = block_after(backend, "fn pulled_bytes(");
+        let compact = block_after(backend, "fn pulled_frames(");
         assert!(
             pulling.contains("webview.label()")
-                && pulling.contains("tauri::ipc::Response::new(pulled_bytes(")
-                && answering.contains("serde_json::to_vec(&answer)"),
-            "the pull does not answer this window's own share as bytes:\n{pulling}\n{answering}"
+                && pulling.contains("tauri::ipc::Response::new(pulled_frames(")
+                && answering.contains("serde_json::to_vec(&answer)")
+                && compact.contains("zerocode_pty::wire::encode(&answer)")
+                && compact.contains("serde_json::to_vec(&answer)"),
+            "the pull does not answer this window's own share as bytes:\n{pulling}\n{compact}"
         );
         let paying = block_after(engine, "pub fn pull(");
         assert!(
@@ -4864,7 +4873,10 @@ mod tests {
         let pulling = block_after(window, "async function pullTermFrames() {");
         assert!(
             pulling.contains(r#"await invoke("term_pull", { resync: termPull.resync })"#)
-                && pulling.contains("JSON.parse(TERM_PULL_DECODER.decode(bytes))")
+                && pulling.contains("answer = decodePulledFrames(bytes);")
+                && block_after(window, "function decodePulledFrames(bytes) {").contains(
+                    "if (data[0] === 0x7b) return JSON.parse(TERM_PULL_DECODER.decode(data));"
+                )
                 && pulling.contains("termPull.frame = requestAnimationFrame(")
                 && pulling.contains("termPull.resync = true;"),
             "the pull does not read bytes, does not follow the display frame \
@@ -16622,11 +16634,11 @@ mod tests {
         // for a row being painted.
         let painting = nested_block(window, "  function paintRow(index) {");
         assert!(
-            painting.contains("marksOf(index, cells)"),
+            painting.contains("marksOf(index, line)"),
             "the link scan left the painted-row road, so it now costs rows \
              nobody drew:\n{painting}"
         );
-        let marking = nested_block(window, "  function marksOf(index, cells) {");
+        let marking = nested_block(window, "  function marksOf(index, row) {");
         assert!(
             !marking.contains("altScreen") && !marking.contains("programHasMouse()"),
             "the link scan judges the screen again, so a URL inside an agent \
@@ -16767,9 +16779,9 @@ mod tests {
             ("paintRow", "  function paintRow(index) {"),
             (
                 "runsOf",
-                "  function runsOf(cells, marks, selected = null) {",
+                "  function runsOf(line, marks, selected = null) {",
             ),
-            ("marksOf", "  function marksOf(index, cells) {"),
+            ("marksOf", "  function marksOf(index, row) {"),
             ("glyphPitch", "  function glyphPitch(glyph, wide) {"),
             ("narrowPitch", "  function narrowPitch(glyph) {"),
             ("widePitch", "  function widePitch(glyph) {"),
@@ -22419,10 +22431,13 @@ mod tests {
         // follows its agent into the scratch checkout it works in — and
         // last a task's other checkouts folded under its row (t-45336, "네비바에
         // … 너무 많아"), with the same exception, and the row the window stands
-        // in, inside its clause too.
+        // in, inside its clause too; and a worker's checkout whose panes all
+        // stand under its coordinator's row (t-193299, 「중복 워크트리 워커랑
+        // 밑에 같이 나오는걸 하나로」), with the same two exceptions turned
+        // round: the row the window stands in, and a checkout with no agent.
         let filtering = block_after(
             window,
-            "function shownWorktrees(project, { includeLandingFold = false } = {}) {",
+            "function shownWorktrees(project, { includeLandingFold = false, includeCrewFold = false } = {}) {",
         );
         let chained = [
             "  return project.worktrees.filter((worktree) =>",
@@ -22434,7 +22449,8 @@ mod tests {
             "      && !(keepDefaultBranchAwake && worktree.is_main))",
             "    && !(worktree.external_hidden && worktreeAgentRows(worktree.path).length === 0)",
             "    && !(taskFoldedPaths.has(worktree.path) && !worktree.active && worktreeAgentRows(worktree.path).length === 0)",
-            "    && !(sidebarGroupBy === \"repo\" && !includeLandingFold && landingFoldedPaths.has(worktree.path)));",
+            "    && !(sidebarGroupBy === \"repo\" && !includeLandingFold && landingFoldedPaths.has(worktree.path))",
+            "    && !(!includeCrewFold && crewHeldPaths.has(worktree.path) && !worktree.active && worktreeAgentRows(worktree.path).length > 0));",
         ]
         .join("\n");
         assert!(
@@ -24286,6 +24302,39 @@ mod tests {
             !taking.contains("glyph_drawn"),
             "taking a frame clears the readiness record, so a pull on another \
              thread can take a prompt's signal before its wait sees it:\n{taking}"
+        );
+    }
+
+    /// The round drains every shell before it takes `deliveries` (t-193402).
+    ///
+    /// A drain runs as long as a busy shell keeps its reads full, and a prompt
+    /// sent meanwhile waits on `deliveries` for as long as the pump holds it.
+    /// So the drain is a walk of its own, under each terminal's lock and no
+    /// other, and the walk that turns deliveries comes after it — taking the
+    /// terminal lock again, inside `deliveries`, as the lock order says.
+    #[test]
+    fn the_round_drains_its_shells_before_it_takes_deliveries() {
+        let backend = shipped_backend();
+        let looping = block_after(backend, "fn pump_loop(app: &AppHandle) {");
+        let drain = looping
+            .find("let mut pumped = pty.pump();")
+            .expect("the pump no longer drains its shells");
+        let deliveries = looping
+            .find("let mut deliveries = state.deliveries();")
+            .expect("the pump no longer turns deliveries");
+        assert!(
+            drain < deliveries && looping.matches("state.deliveries()").count() == 1,
+            "the pump drains its shells while it holds `deliveries`, so a prompt \
+             sent meanwhile waits out the whole drain:\n{looping}"
+        );
+        let turning = &looping[deliveries..];
+        assert!(
+            !turning.contains("pty.pump()")
+                && turning.find("let mut pty = lock_pty(held);")
+                    < turning.find("let drawn = grid.take_glyph_drawn(listening_for);")
+                && turning.contains("pane_holds.holds(*id)"),
+            "the deliveries walk pumps, or turns a delivery without the \
+             terminal's lock or the account move's hold:\n{turning}"
         );
     }
 
@@ -31567,7 +31616,7 @@ mod tests {
         // 읽힐 뿐 다시 시작되지 않고, 그 판정은 백엔드가 그 길 이름으로 한다.
         let reopening = block_after(window, "async function reopenConversationIn(path, known) {");
         let settled = reopening
-            .find("storedWakesSettled(path)")
+            .find("storedWakesSettled(path, known)")
             .expect("the door asks before the restore it started has landed");
         let asked = reopening
             .find("resumeSession(known, path, \"inspect\")")

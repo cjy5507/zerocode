@@ -3839,7 +3839,8 @@ svg.wt-agent-dot {
  * agent list, while the title/status row and the separately expandable
  * sessions remain fully usable. The root attribute is the single live
  * consumer of the persisted setting, so switching modes never rebuilds or
- * drops a workspace node. */
+ * drops a workspace node — but for a worker's card folded under its
+ * coordinator, which comes back (t-193299). */
 :root[data-worktree-card-layout="compact"] .wt-row {
   padding-block: 8px;
 }
@@ -16400,9 +16401,12 @@ body.is-dragging-pane {
   font-feature-settings: "liga" 1, "calt" 1;
 }
 
+/* A row's runs are laid out and styled inside it (t-193402). Not `paint`:
+ * that would clip ink a glyph or an underline draws past the row box. */
 .term-row {
   height: calc(var(--term-font-size) * var(--term-leading));
   white-space: pre;
+  contain: layout style;
 }
 
 /* Collapsed body rows leave layout and text selection together. */
@@ -26173,8 +26177,7 @@ button.integration-context-action:hover {
   margin: var(--space-4);
 }
 
-.settings-jev-features > .settings-jev-standings,
-.settings-jev-features > .settings-jev-dashboard {
+.settings-jev-features > .settings-jev-standings {
   max-width: none;
 }
 
@@ -26907,7 +26910,16 @@ progress:indeterminate::-webkit-progress-bar {
  * the way there is a link in it rather than a second button above the card's
  * own. */
 .settings-jev-dashboard {
-  margin: var(--space-3) var(--space-4) 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-block-start: var(--space-3);
+}
+
+.settings-jev-dashboard .settings-row-desc {
+  flex: 1 1 16em;
+  min-width: 0;
 }
 
 .settings-jev-link {
@@ -27041,6 +27053,50 @@ progress:indeterminate::-webkit-progress-bar {
 .agent-permission-choice .segment-btn:disabled {
   opacity: 0.5;
   cursor: wait;
+}
+
+/* The Permissions tab's level (t-193518): three answers that carry their
+ * reason in words, so a cell grows to its words at a narrow width instead of
+ * clipping them, and the row stays still while the one write is in flight. */
+.permission-preset-choice {
+  margin: 0 var(--space-4);
+}
+
+.permission-preset-choice .segment-btn {
+  height: auto;
+  min-height: var(--segment-height);
+  padding: var(--space-1) var(--space-2);
+  word-break: keep-all;
+}
+
+.permission-preset-choice .segment-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+/* 세부 조정: the cards the level writes, folded under one line. */
+.permission-details {
+  margin-top: var(--space-4);
+}
+
+.permission-details > summary {
+  color: var(--ink-mist);
+  font: var(--type-label-14);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.permission-details > summary:hover {
+  color: var(--ink-chalk);
+}
+
+/* A pane whose permissions moved: one line and the way there. */
+.permission-moved {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
 }
 
 .agent-pill {
@@ -34709,6 +34765,13 @@ input[type="search"]::-webkit-search-cancel-button {
 .computer-use-permission-mark .icon {
   width: 16px;
   height: 16px;
+}
+
+/* The helper's card stands beside the window's own grants: it says whose. */
+.computer-use-summary-name {
+  margin: 0 0 var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
 }
 
 .computer-use-summary-title-row,
@@ -55700,7 +55763,7 @@ h4.knowledge-inspector-head::after {
   margin: var(--space-1) 0;
 }
 
-.jev-eyebrow, .jev-about, .jev-freshness, .jev-bound,
+.jev-about, .jev-freshness, .jev-bound,
 .jev-decision-when, .jev-decision-marks, .jev-recent-empty {
   color: var(--ink-mist);
   font-size: var(--jev-meta-size);
@@ -55922,11 +55985,28 @@ h4.knowledge-inspector-head::after {
   margin: 0;
 }
 
-/* A person's own decisions (t-62170 stage 3, DESIGN 3): 「새 결정」 on the
+/* A person's own decisions (t-62170 stage 3, DESIGN 3): 「새 판단」 on the
    switch line takes no height of its own, so a person with none sees no new
    line; the part between the charts and the table lists each decision with
    its mode as radios; the editor stands near the centre with room to write,
    and fits the available width and height on a phone. */
+.jev-view[data-jev-blank] :is(.jev-summary, .jev-charts-fold, .jev-scope, .jev-scope-note),
+.jev-connection-checks:empty {
+  display: none;
+}
+
+.jev-link-picker {
+  appearance: auto;
+  min-width: 0;
+  max-width: 100%;
+  field-sizing: content;
+  text-overflow: ellipsis;
+}
+
+.jev-switch .settings-jev-switch {
+  flex-wrap: wrap;
+}
+
 .jev-switch .jev-custom-guide {
   flex: none;
   align-self: center;
@@ -56339,6 +56419,97 @@ h4.knowledge-inspector-head::after {
   overflow: auto;
 }
 
+#jev-custom-form {
+  container: jev-editor / inline-size;
+  gap: var(--space-3);
+  scroll-padding-block: var(--space-4);
+}
+
+.jev-custom-context {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.jev-custom-model,
+.jev-custom-invocation {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.jev-custom-invocation {
+  font-family: var(--font-mono);
+  user-select: text;
+}
+
+.jev-custom-fold:not([open]) > .jev-custom-options-body {
+  display: none;
+}
+
+.jev-custom-start {
+  margin: 0;
+  font: var(--type-copy-13);
+  color: var(--ink-mist);
+}
+
+.jev-custom-naming {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.jev-custom-naming input {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+
+.jev-custom-pair,
+.jev-custom-options-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+@container jev-editor (width >= 28em) {
+  .jev-custom-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.jev-custom-fold {
+  min-width: 0;
+  border-block: var(--jev-line) solid var(--edge-rule);
+}
+
+.jev-custom-fold > summary {
+  cursor: pointer;
+  padding-block: var(--space-3);
+  font: var(--type-label-13);
+}
+
+.jev-custom-limits {
+  display: block;
+  margin-block-start: var(--space-1);
+  overflow-wrap: anywhere;
+  font: var(--type-copy-13);
+  color: var(--ink-mist);
+}
+
+.jev-custom-options-body {
+  padding-block-end: var(--space-3);
+}
+
+.jev-custom-figure dd .jev-custom-about-line {
+  display: block;
+  font-weight: var(--jev-weight-plain);
+}
+
+.jev-custom-refusal .settings-jev-link {
+  color: inherit;
+  text-align: start;
+}
+
 .jev-custom-field {
   display: grid;
   gap: var(--space-2);
@@ -56351,6 +56522,27 @@ h4.knowledge-inspector-head::after {
 .jev-custom-field legend {
   padding: 0;
   font-weight: var(--jev-weight-strong);
+}
+
+.jev-custom-field:is([data-jev-custom-field="kind"], [data-jev-custom-field="at"]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+}
+
+.jev-custom-field:is([data-jev-custom-field="kind"], [data-jev-custom-field="at"]) .jev-custom-choice {
+  padding-block: var(--space-1);
+  align-items: center;
+}
+
+.jev-custom-field[data-jev-custom-field="at"] + .jev-custom-act {
+  margin-block-start: calc(-1 * var(--space-2));
+}
+
+.jev-custom-field :is(input, textarea):focus-visible,
+.jev-custom-form summary:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .jev-builtin-questions, .jev-builtin-legacy[open] {
@@ -57802,14 +57994,6 @@ button.jev-token:hover {
 .jev-none-about {
   margin: 0;
   color: var(--ink-mist);
-  font-size: var(--jev-body-size);
-}
-
-.jev-none-conditions {
-  display: grid;
-  gap: var(--space-1);
-  margin: var(--space-1) 0 0;
-  padding-inline-start: var(--space-5);
   font-size: var(--jev-body-size);
 }
 

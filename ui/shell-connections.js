@@ -179,7 +179,7 @@ const MODEL_FAILURE_KINDS = Object.freeze({
 
 /* Where each preset's key is made (v2 대응표 5), by preset id. */
 const MODEL_KEY_HELP = Object.freeze({
-  "gemini-decisions": () => t("settings.models.keyHelp.geminiDecisions", "Google AI Studio(aistudio.google.com/apikey)에서 API 키를 만들고 복사합니다. 판단 전용(gemini-decision-1)으로 사용합니다."),
+  "gemini-decisions": () => t("settings.models.keyHelp.geminiDecisions", "Google AI Studio(aistudio.google.com/apikey)에서 API 키를 만들고 복사합니다. 판단 전용(gemini-decision-2)으로 사용합니다."),
   openrouter: () => t("settings.models.keyHelp.openrouter", "openrouter.ai에 로그인해 Keys 페이지에서 「Create Key」로 만들고 복사합니다."),
   agentrouter: () => t("settings.models.keyHelp.agentrouter", "agentrouter.org에 로그인해 API 키 페이지에서 새 키를 만들고 복사합니다."),
   ollama: () => t("settings.models.keyHelp.ollama", "Ollama는 이 컴퓨터에서 돌아 키가 필요 없습니다. Ollama를 켜 두고 「연결 확인」을 누르세요."),
@@ -1485,7 +1485,7 @@ const modelConnectionsController = {
         if (reason) copy.append(modelNode("span", "model-line-note", reason));
       }
       if (provider?.protocol === "openai_json") {
-        const limit = modelNode("span", "model-line-note", t("settings.models.generalLimit", "확률을 글로 적게 하는 방식은 보정된 확률이 아니어서, 어떤 기능도 자동 적용하지 않고 기록만 합니다."));
+        const limit = modelNode("span", "model-line-note", t("settings.models.generalLimit", "모델이 글로 적은 확률은 자동 적용 기준으로 쓰지 않습니다. 직접 켠 사용자 판단은 따로 확인하세요."));
         limit.dataset.judgmentLimit = "current";
         copy.append(limit);
       }
@@ -1544,7 +1544,7 @@ const modelConnectionsController = {
     if (!row || key === this.currentJudgmentKey()) return [];
     const lines = [];
     if (this.judgmentGeneral(row)) {
-      const limit = modelNode("p", "settings-hint model-judgment-limit", t("settings.models.generalLimit", "확률을 글로 적게 하는 방식은 보정된 확률이 아니어서, 어떤 기능도 자동 적용하지 않고 기록만 합니다."));
+      const limit = modelNode("p", "settings-hint model-judgment-limit", t("settings.models.generalLimit", "모델이 글로 적은 확률은 자동 적용 기준으로 쓰지 않습니다. 직접 켠 사용자 판단은 따로 확인하세요."));
       limit.dataset.judgmentLimit = "";
       lines.push(limit);
     }
@@ -2413,7 +2413,6 @@ requestAnimationFrame(() => window.setTimeout(() => {
   if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(wake, { timeout: QUIET_CHECK_AFTER_PAINT_MS });
   else wake();
 }, QUIET_CHECK_AFTER_PAINT_MS));
-el("connections-decisions")?.addEventListener("click", () => openJevView());
 for (const button of document.querySelectorAll("[data-connection-nav]")) button.addEventListener("click", () => modelConnectionsController.show(button.dataset.connectionNav));
 el("connections-add")?.addEventListener("click", () => modelConnectionsController.add());
 el("model-key-add")?.addEventListener("click", () => modelConnectionsController.addKey());

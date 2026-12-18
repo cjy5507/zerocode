@@ -66,6 +66,8 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "set_emulator_real_phone",
     "set_computer_share_required",
     "set_computer_live_reflex",
+    // The Permissions tab's one switch over the settings above (t-193518).
+    "apply_permission_preset",
     // zo's desk guard turned on or off in the person's zo settings: off, zo
     // stops refusing a shell command that moves the person's screen.
     "set_desk_guard",
@@ -120,8 +122,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "phone_link_new_code",
     "phone_link_revoke",
     "phone_link_test_push",
-    "phone_link_set_device_can_answer",
-    "phone_link_set_device_can_instruct",
+    "phone_link_reapprove",
     "phone_link_set_device_access",
     "phone_link_choose_parent",
     "phone_link_enable_tls",

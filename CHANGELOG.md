@@ -1,5 +1,116 @@
 # Changelog
 
+## [1.1.221] — 2026-12-18
+
+- Computer Use: 일치하는 화면 대기가 확인된 뒤에는 반복 대기를 건너뛰고, 일괄 실행에서 입력값이 일치하지 않으면 `Enter` 전송을 막습니다.
+- Jev: 개인 등록을 거친 결정만 실행하도록 분리하고, 설정을 처음 열 때도 저장된 결정을 바로 표시합니다.
+- 모바일: 기기별 접근 권한을 철회 가능한 단일 권한으로 통합해 재승인 시 읽기 전용으로 유지하고, 폰 비서 로그인과 음성 기능을 바로 엽니다.
+
+## [1.1.220] — 2026-12-17
+
+_since v1.1.219 (3 commits)_
+
+### feat
+- feat(computer-use): wire Skydive-speed foreground --drive across core, macOS/Windows helpers, walk, and Computer tool
+- feat(computer-use): unify smooth Drive pointer curve, remove dead template & polling overhead, and skip redundant read IPC
+
+### fix
+- fix(zo-ide): settle agent manifests in memory on transient ENOSPC write failure and flush on recovery
+
+## [1.1.219] — 2026-12-17
+
+_since v1.1.218 (16 commits)_
+
+### feat
+- feat(phone): 16 KiB assistant messages; pick the PC assistant's model, effort and name; start over or stop a reply
+- feat(mobile): the phone's own assistant takes 16 KiB, and a PC conversation gets the same name and new chat
+- feat(phone): the Mobile tab: a named assistant, kept conversations, access by section, and sheets that move like iOS
+- feat(mobile): one ToolSpec table for the phone's own assistant, with cards, notes, threads and native reach
+- feat(mobile): pick the phone assistant's model and effort; ease replies in
+- feat(mobile): sign in to ChatGPT and Google the way ZeroCode does
+
+### fix
+- fix(mobile): the v1.1.219 review's findings, and a PC's own answers read as they come
+- fix(phone): the PC assistant keeps a phone's name, shows a model, renames, and takes a 16 KiB escaped message
+- fix(mobile): one name for the text's wire size, and the kept list trimmed as storage is
+- fix(phone): a double tap on send, delete, run or a switch acts once, even when the first one's answer is already in
+- fix(mobile): offer only models that take an effort; open the picker at once
+- fix(mobile): keep the PC's Google grant and ask Code Assist for a served model
+- fix(phone): fix mobile composer pill clipping, diff scroll, warm palette, and scroll button
+
+### test
+- test(phone): the Mobile tab as a three-axis matrix — taps, streaming, slow and late answers
+
+### other
+- Merge commit 'fd4d7a4a7e5bb6cc895280d8c5beb0a970ba43de' into HEAD
+- Merge commit '913d7ea2a59b0bcad759325c516ae834eca701f9' into HEAD
+
+## [1.1.218] — 2026-12-17
+
+_since v1.1.217 (48 commits)_
+
+### feat
+- feat(mobile): the bar steps aside while the keyboard is up; the drawer names how each AI signs in; OpenAI signs in by a device code the person turns on; the review's fixes (t-193626)
+- feat(settings): the phone link and each phone's grants stand on the Permissions tab (t-193518)
+- feat(settings): the Computer Use helper's two grants stand on the Permissions tab (t-193518)
+- feat(mobile): a new task from the side drawer — a pill at its foot opens the PC list with a task begun (t-193555)
+- feat(mobile): the native sign-in sheet — ASWebAuthenticationSession on iPhone, a Custom Tab and a redirect activity on Android (t-193555)
+- feat(phone): the page speaks to the phone's own assistant — a call card to run or cancel, the phone tool at work, reads held on the phone, a PC-less page (t-193555)
+- feat(mobile): the phone assistant beside the PC's — hybrid board, a PC-less start, a side drawer with the AI sign-ins and the PC (t-193555)
+- feat(mobile): the bridge lets the phone answer an allowed request itself, past the PC write gate and route badge (t-193555)
+- feat(mobile): the phone streams its own assistant — HTTPS SSE for OpenRouter, OpenAI, Gemini and Anthropic, and a three-tier tool loop on the page's phone actions (t-193555)
+- feat(mobile): the phone's own AI sign-ins — PKCE, OpenRouter loopback, Google, a refresh gate, a separate keychain record (t-193555)
+- feat(settings): the agents', workers' and closing questions join the fold (t-193518)
+- feat(settings): the Computer Use guards move into the Permissions tab's fold (t-193518)
+- feat(phone): a warm reading view — one-row task header, faded top edge, markdown replies patched in place, folded tool runs, a way down, clean titles (t-193512)
+- feat(settings): a Permissions tab with one level over the switches it writes (t-193518)
+- feat(settings): one person-only permission level over the switches it writes (t-193518)
+- feat(zo): the Jev tool takes workspace files as attachments for a provider that reads media
+- feat(judgment): Gemini Decision 2 default and price, blocked-input refusal, and fail-closed media attachments
+- feat(phone): live voice in the assistant, replies read aloud as they arrive, steadier work view (t-193209)
+
+### fix
+- fix(phone): a press that takes the focus and never clicks still unfolds the page once it lets go (t-193626)
+- fix(settings): the SSH pane's pointer lands on the phone card (t-193518)
+- fix(phone): a tap that takes the focus from the composer unfolds the page only once it has landed (t-193626)
+- fix(phone): with the keyboard up the page keeps one header row and one slim composer; no way down over an empty greeting; the resting voice mark is ink and stone (t-193626)
+- fix(mobile): the phone page asset is its placeholder again; the build writes the bundle (t-193626)
+- fix(settings): the helper card says whose grants it holds, and search finds them on the tab (t-193518)
+- fix(phone): a log left above its end stays there as the screen shrinks; the remaining chrome accents go monochrome (t-193555)
+- fix(mobile): the Android sign-in answers the waiting call directly, whatever task the browser comes back in (t-193555)
+- fix(phone): the page holds still on an iPhone — no sideways slide, one 16px rail, room for the keyboard, monochrome actions (t-193555)
+- fix(settings): another window on the Permissions tab reads the level whole (t-193518)
+- fix(term): keep a leading U+FEFF in a compact pull's strings (t-193402)
+- fix(api): read the SDK's retry headers and build one body per retry ladder (t-193401)
+- fix(sidebar): stand a worker once under its coordinator, and fold landed and closed checkouts until reclaimed
+- fix(jev): a kept review case says what each attachment was and never holds its bytes
+- fix(ui): paint a restored tab set once, wake only the picked conversation, survive a throwing terminal paint (t-193322)
+- fix(phone): a phone action waits for the stop before it, typing a number ends live voice, a removed photo brings live voice back, an emoji is never cut in half (t-193316)
+- fix(phone): live voice sits in the send slot, ends when the PC is out of reach; readable sessions answer their own conversation (t-193209)
+- fix(sidebar): say 회수 중 only for panes the window closes, and open a finished worktree's work
+
+### perf
+- perf(pty): answer term_pull in a compact wire, drain shells before taking deliveries (t-193402)
+- perf(term): paint packed rows in place, skip link scans without a slash, cache palette paints (t-193402)
+- perf(mobile): read the timeline three histories at a time, decode agent marks on first use, keep no cached copy of the page (t-193258)
+
+### test
+- test(gemini): the shell's and zo doctor's Gemini fixtures name gemini-decision-2; Decision 1's price cites its page section
+
+### chore
+- chore(release): reconcile combined boot payload budget for v1.1.218
+- chore(settings): name gemini-decision-2 in the Gemini Decisions key help and its tests
+
+### build
+- build(ui): the boot total grows by what the Permissions tab adds (t-193518)
+
+### other
+- Merge commit 'eb189f3744ea4277c016dafa0de92721738eadd7' into HEAD
+- Merge commit 'f6c35c62961c711843fbb22b4e30122c3640ed4c' into HEAD
+- Merge commit 'b73f0adc8b4558c9135b6f441093da3ef5728d18' into HEAD
+- Merge commit '7860cf4466d97243e43497c3f636444316987959' into HEAD
+- Merge commit '11fe275b2422dcc36e7694a4bde65a50164584a6' into HEAD
+
 ## [1.1.217] — 2026-12-16
 
 - 모바일에서 프로젝트별로 작업을 묶고 제목 옆에 최근 활동 시각을 표시합니다. 에이전트 로고를 배경 없이 보여 주며, 작업 중인 표시만 회전합니다. 동작 줄이기 설정을 따릅니다.

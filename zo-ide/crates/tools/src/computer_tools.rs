@@ -191,6 +191,8 @@ const STEP_FIELDS: &[&str] = &[
     "scroll_pages",
     "background",
     "foreground",
+    "drive",
+    "speed",
     "browser_chrome",
     "duration",
     "region",
@@ -337,6 +339,9 @@ fn work_browser_first(input: &Value, ctx: &ToolContext) -> Option<Result<ToolExe
         return None;
     }
     let input = read_input(input).ok()?;
+    if input.drive == Some(true) && validate_drive(&input).is_ok() {
+        return None;
+    }
     let well_formed = match input.action.trim() {
         BATCH_ACTION => input.steps.as_ref().is_some_and(|steps| check_batch_len(steps.len()).is_ok()),
         WALK_ACTION => input.steps.is_none(),
@@ -569,6 +574,12 @@ pub(crate) struct ComputerInput {
     /// can be sampled immediately, while ordinary UI actions wait by default.
     #[serde(default, deserialize_with = "loose::boolean")]
     pub settle: Option<bool>,
+    /// Drive the shared foreground desktop with smooth visible cursor glides
+    /// and no snap-back.
+    #[serde(default, deserialize_with = "loose::boolean")]
+    pub drive: Option<bool>,
+    /// Glide speed profile (`human` or `fast`) for foreground `drive` motion.
+    pub speed: Option<String>,
 }
 
 /// The properties of one action — the one builder, used for the tool's input
@@ -584,6 +595,8 @@ fn action_properties(actions: &[&str], kinds: &[&str], fields: Option<&[&str]>, 
             "description": "Drag start [x, y], in last screenshot pixels" },
         "text": { "type": "string" },
         "foreground": { "type": "boolean" },
+        "drive": { "type": "boolean" },
+        "speed": { "type": "string", "enum": ["human", "fast"] },
         "scroll_direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
         "scroll_amount": { "type": "integer", "minimum": 1 },
         "scroll_pages": { "type": "number", "exclusiveMinimum": 0, "description": "App viewport pages; default 1. Desktop uses scroll_amount." },
@@ -691,7 +704,8 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             One-time code: handoff {ask_code: true, into: input command words, e.g. \
             [\"set-value\",\"--app\",\"A\",\"--element-index\",\"3\"]}: the window types it, you never receive it, \
             and a look after may show it. stopped means stop/report. Payment/transfer/delete \
-            requires the person's confirmation; set confirming: payment|transfer|delete.",
+            requires the person's confirmation; set confirming: payment|transfer|delete. \
+            drive: true (speed: \"human\"|\"fast\") glides the pointer without snap-back; watch {until: \"quiet\"} settles fast.",
         input_schema: {
             let mut properties =
                 action_properties(&action_names(|_| true), &window_kinds(|_| true), None, looks_carry_marks());
@@ -915,10 +929,32 @@ fn validate_foreground(input: &ComputerInput) -> Result<(), ToolError> {
     Ok(())
 }
 
+fn validate_drive(input: &ComputerInput) -> Result<(), ToolError> {
+    let action = input.action.trim();
+    if let Some(speed) = input.speed.as_deref() {
+        if !["human", "fast"].contains(&speed.trim()) {
+            return Err(ToolError::InvalidInput("`speed` must be `human` or `fast`".into()));
+        }
+    }
+    if input.drive != Some(true) {
+        return Ok(());
+    }
+    if input.background == Some(true) {
+        return Err(ToolError::InvalidInput(
+            "`drive` and `background: true` cannot go together; drop the one the person did not ask for".into(),
+        ));
+    }
+    if !acts(action) && !matches!(action, BATCH_ACTION | WALK_ACTION) {
+        return Err(ToolError::InvalidInput(format!("`drive` belongs to an act, `batch`, or `walk`; `{action}` moves no hand")));
+    }
+    Ok(())
+}
+
 fn validate_scope(input: &ComputerInput) -> Result<(), ToolError> {
     let action = input.action.trim();
     let timer = timed_wait(action);
     validate_foreground(input)?;
+    validate_drive(input)?;
     if input.window.is_some() && action != "wait_for" {
         return Err(ToolError::InvalidInput("`window` is only a wait_for title condition; use app and window_id to select an action's window".into()));
     }
@@ -1133,6 +1169,35 @@ pub(crate) fn argv_for(input: &ComputerInput) -> Result<Vec<String>, ToolError> 
     if on_the_desktop {
         argv.push(foreground_flag());
     }
+    let verb = argv.first().cloned().unwrap_or_default();
+    let driven = input.drive == Some(true);
+    if driven {
+        if matches!(
+            verb.as_str(),
+            "click"
+                | "drag"
+                | "scroll"
+                | "type-text"
+                | "paste-text"
+                | "press-key"
+                | "hotkey"
+                | "set-value"
+                | "mouse-move"
+                | "mouse-click"
+                | "mouse-drag"
+                | "walk"
+        ) {
+            argv.push("--drive".into());
+        }
+        if let Some(speed) = input.speed.as_deref().map(str::trim).filter(|speed| !speed.is_empty()) {
+            if matches!(
+                verb.as_str(),
+                "click" | "drag" | "set-value" | "mouse-move" | "mouse-click" | "mouse-drag" | "walk"
+            ) {
+                push(&mut argv, &["--speed", speed]);
+            }
+        }
+    }
     if presses(action) {
         if let Some(kind) = input.confirming.as_deref() {
             push(&mut argv, &["--confirming", kind]);
@@ -1145,7 +1210,7 @@ pub(crate) fn argv_for(input: &ComputerInput) -> Result<Vec<String>, ToolError> 
     // Not every act has a desktop road; the core's parser knows which do, and
     // says so before a look is paid for. A click by mark has one, and the parser
     // cannot read it before its look is named.
-    if on_the_desktop && input.mark.is_none() {
+    if (on_the_desktop || driven) && input.mark.is_none() {
         zerocode_core::computer_use::parse_command(&argv).map_err(ToolError::InvalidInput)?;
     }
     Ok(argv)
@@ -2137,7 +2202,10 @@ fn first_look(inputs: &[&ComputerInput], ctx: &ToolContext, road: &ComputerRoad)
 fn acted_in(acts: &[&ComputerInput], ctx: &ToolContext) -> Option<ComputerTarget> {
     acts.iter()
         .rev()
-        .filter(|act| act.action.trim() != QUIT_ACTION && !timed_wait(act.action.trim()))
+        .filter(|act| {
+            let action = act.action.trim();
+            action != QUIT_ACTION && crate::computer_tools::acts(action)
+        })
         .find_map(|act| target_of(act))
         .or_else(|| ctx.computer_observed_target())
 }
@@ -2250,7 +2318,7 @@ fn batch_argv(steps: &[ComputerInput], frame: ShotFrame, look: Option<PointLook>
             }
             if step.mark.is_some() || step.element_index.is_some() {
                 return Err(ToolError::InvalidInput(format!(
-                    "step {}: a click by `mark` or `element_index` goes one at a time — the look or tree it names can change between steps",
+                    "step {}: a click by `mark` or `element_index` goes one at a time — the look or tree it names can change between steps; inside a batch, target by `label` plus `role` (or run the `mark` click as its own call)",
                     at + 1
                 )));
             }
@@ -2316,6 +2384,141 @@ fn batch_defaults_need_both(app: Option<&str>, window_id: Option<u64>, ctx: &Too
 }
 
 /// One batch: checked whole by the core before any look is paid, one trip
+fn apply_batch_step_defaults(
+    input: &ComputerInput,
+    default_target: Option<&ComputerTarget>,
+    steps: &mut [ComputerInput],
+) -> Result<(), ToolError> {
+    for (at, step) in steps.iter_mut().enumerate() {
+        step.browser_chrome = step.browser_chrome.or(input.browser_chrome);
+        let unscoped_wait = (input.drive == Some(true) || input.foreground == Some(true))
+            && matches!(step.action.trim(), "watch" | "sound_wait");
+        if let Some(target) = default_target {
+            if !unscoped_wait {
+                if step.app.as_deref().is_some_and(|app| app != target.app.as_str())
+                    || step.window_id.is_some_and(|window_id| Some(window_id) != target.window_id)
+                {
+                    return Err(ToolError::InvalidInput(format!("step {}: app/window_id conflicts with the batch defaults; use separate batches or scope every step without batch defaults", at + 1)));
+                }
+                step.app.get_or_insert_with(|| target.app.clone());
+                step.window_id = target.window_id;
+            }
+        }
+        if input.background == Some(true) {
+            if step.foreground == Some(true) || step.drive == Some(true) {
+                return Err(ToolError::InvalidInput("a background batch cannot contain a foreground step".into()));
+            }
+            if !background_neutral_action(step.action.trim()) {
+                step.background = Some(true);
+            }
+        }
+        if input.drive == Some(true) {
+            if step.background == Some(true) {
+                return Err(ToolError::InvalidInput("a drive batch cannot contain a background step".into()));
+            }
+            if step.drive.is_none() && acts(step.action.trim()) {
+                step.drive = Some(true);
+            }
+            if step.drive == Some(true) && step.speed.is_none() && acts(step.action.trim()) {
+                step.speed.clone_from(&input.speed);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn result_app_name(result: &Value) -> Option<&str> {
+    let app = result.get("app")?;
+    app.as_str()
+        .or_else(|| app.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn batch_already_settled(
+    steps: &[ComputerInput],
+    cli_verbs: &[String],
+    reports: &[Value],
+    ran: usize,
+    refused: Option<&Value>,
+    after_target: Option<&ComputerTarget>,
+) -> bool {
+    if refused.is_some()
+        || ran != steps.len()
+        || steps.is_empty()
+        || reports.len() != steps.len()
+        || cli_verbs.len() != steps.len()
+    {
+        return false;
+    }
+    for (idx, (expected_verb, report)) in cli_verbs.iter().zip(reports.iter()).enumerate() {
+        let expected_n = u64::try_from(idx + 1).ok();
+        if report.get("n").and_then(Value::as_u64) != expected_n
+            || report.get("ok") != Some(&Value::Bool(true))
+            || report.get("verb").and_then(Value::as_str) != Some(expected_verb.as_str())
+        {
+            return false;
+        }
+    }
+    if let Some(act_idx) = steps.iter().rposition(|step| step.action.trim() != QUIT_ACTION && acts(step.action.trim())) {
+        if let Some(target_wid) = after_target.and_then(|target| target.window_id).filter(|&id| id > 0) {
+            let act_result = reports[act_idx].get("result").unwrap_or(&Value::Null);
+            if checked_window(act_result, Some(target_wid)).is_err() {
+                return false;
+            }
+        }
+    }
+    let Some(last_step) = steps.last() else {
+        return false;
+    };
+    let Some(result) = reports.last().and_then(|r| r.get("result")) else {
+        return false;
+    };
+    if result.get("satisfied") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    match last_step.action.trim() {
+        "watch" => {
+            last_step.until.as_deref().map(str::trim) == Some("quiet")
+                && result.get("until").and_then(Value::as_str) == Some("quiet")
+        }
+        "wait_for" => {
+            if last_step.absent == Some(true)
+                || last_step.window.is_some()
+                || result.get("absent") != Some(&Value::Bool(false))
+            {
+                return false;
+            }
+            let Some(matches) = result.get("matches").and_then(Value::as_array) else {
+                return false;
+            };
+            if matches.is_empty() {
+                return false;
+            }
+            let Some(step_app) = last_step.app.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
+                return false;
+            };
+            if result_app_name(result).is_some_and(|res_app| !res_app.eq_ignore_ascii_case(step_app)) {
+                return false;
+            }
+            let Some(target) = after_target else {
+                return false;
+            };
+            let Some(target_wid) = target.window_id.filter(|&id| id > 0) else {
+                return false;
+            };
+            if !step_app.eq_ignore_ascii_case(target.app.trim()) {
+                return false;
+            }
+            if last_step.window_id.is_some_and(|step_wid| step_wid != target_wid) {
+                return false;
+            }
+            result.pointer("/window/id").and_then(Value::as_u64) == Some(target_wid)
+        }
+        _ => false,
+    }
+}
+
 /// down the shim, one look after — and each step answered under the model's
 /// own action name, in its picture's pixels.
 fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &ComputerRoad, stop: Option<&runtime::HookAbortSignal>) -> Result<String, ToolError> {
@@ -2325,6 +2528,7 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         .ok_or_else(|| ToolError::InvalidInput("`batch` needs `steps`: the actions to run in order".into()))?;
     check_batch_len(steps.len())?;
     validate_foreground(&input)?;
+    validate_drive(&input)?;
     if input.window.is_some() {
         return Err(ToolError::InvalidInput("`window` is a wait_for title condition, not a batch default; select an observed app/window_id pair".into()));
     }
@@ -2335,36 +2539,30 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         }
         (app, window_id) => return Err(ToolError::InvalidInput(batch_defaults_need_both(app, window_id, ctx))),
     };
-    let settle = input.settle.unwrap_or(SETTLE_AFTER_ACT);
-    for (at, step) in steps.iter_mut().enumerate() {
-        step.browser_chrome = step.browser_chrome.or(input.browser_chrome);
-        if let Some(target) = &default_target {
-            if step.app.as_deref().is_some_and(|app| app != target.app.as_str())
-                || step.window_id.is_some_and(|window_id| Some(window_id) != target.window_id)
-            {
-                return Err(ToolError::InvalidInput(format!("step {}: app/window_id conflicts with the batch defaults; use separate batches or scope every step without batch defaults", at + 1)));
-            }
-            step.app.get_or_insert_with(|| target.app.clone());
-            step.window_id = target.window_id;
-        }
-        if input.background == Some(true) {
-            if step.foreground == Some(true) {
-                return Err(ToolError::InvalidInput("a background batch cannot contain a foreground step".into()));
-            }
-            if !background_neutral_action(step.action.trim()) {
-                step.background = Some(true);
-            }
-        }
-    }
+    let explicit_settle = input.settle;
+    apply_batch_step_defaults(&input, default_target.as_ref(), &mut steps)?;
     // Points in an app ride on the last look at their window (CU speed 163, A1).
     let look = point_look(&steps, ctx)?;
-    zerocode_core::computer_use::parse_command(&batch_argv(&steps, ShotFrame::UNIT, look)?).map_err(ToolError::InvalidInput)?;
+    let drive = input.drive == Some(true);
+    let all_acts_driven = drive && !steps.iter().any(|step| step.drive == Some(false));
+    let with_drive = |mut argv: Vec<String>| {
+        if all_acts_driven {
+            let json = argv.iter().rposition(|word| word == "--json").unwrap_or(argv.len());
+            argv.insert(json, "--drive".to_string());
+        }
+        argv
+    };
+    let parsed_batch = zerocode_core::computer_use::parse_command(&with_drive(batch_argv(&steps, ShotFrame::UNIT, look)?)).map_err(ToolError::InvalidInput)?;
+    let cli_verbs: Vec<String> = zerocode_core::computer_use::batch_steps(&parsed_batch)
+        .into_iter()
+        .filter_map(|argv| argv.into_iter().next())
+        .collect();
     let first_look = first_look(&steps.iter().collect::<Vec<_>>(), ctx, road)?;
     let frame = ctx.computer_frame().unwrap_or(ShotFrame::UNIT);
     // A batch the person's pointer or keys held up before its first step is
     // the same batch once they pause; one that ran a step is not sent again.
     let asks_again = if steps.iter().all(may_ask_again) { AskAgain::AsSent } else { AskAgain::No };
-    let (answer, stood_by) = call_once_the_person_pauses(road, &batch_argv(&steps, frame, look)?, ctx, stop, asks_again, PERSON_BUSY_PAUSE)?;
+    let (answer, stood_by) = call_once_the_person_pauses(road, &with_drive(batch_argv(&steps, frame, look)?), ctx, stop, asks_again, PERSON_BUSY_PAUSE)?;
     let mut reports = answer
         .pointer("/result/steps")
         .and_then(Value::as_array)
@@ -2374,6 +2572,20 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
     if let Some(refused) = refusal(&answer).filter(|_| ran == 0) {
         return Err(refused.into());
     }
+    let refused = refusal(&answer).map(|refused| {
+        let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
+        let action = at
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|at| steps.get(at))
+            .map(|step| step.action.trim().to_string());
+        json!({ "step": at, "action": action, "code": refused.code, "message": refused.message })
+    });
+    let ran_steps: Vec<&ComputerInput> = steps.iter().take(ran).collect();
+    let acted = ran_steps.iter().any(|step| acts(step.action.trim()));
+    let after_target = acted_in(&ran_steps, ctx);
+    let already_settled = batch_already_settled(&steps, &cli_verbs, &reports, ran, refused.as_ref(), after_target.as_ref());
     for report in &mut reports {
         let n = report["n"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         if let Some(step) = n.checked_sub(1).and_then(|at| steps.get(at)) {
@@ -2392,20 +2604,9 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
             *message = json!(refusal_words(&code, message.as_str().unwrap_or_default()));
         }
     }
+    let settle = explicit_settle.unwrap_or(SETTLE_AFTER_ACT && !already_settled);
     let reports = shown(Value::Array(reports), ctx.computer_frame());
-    let refused = refusal(&answer).map(|refused| {
-        let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
-        let action = at
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|at| steps.get(at))
-            .map(|step| step.action.trim().to_string());
-        json!({ "step": at, "action": action, "code": refused.code, "message": refused.message })
-    });
-    let ran_steps: Vec<&ComputerInput> = steps.iter().take(ran).collect();
-    let acted = ran_steps.iter().any(|step| acts(step.action.trim()));
-    let looked_after = (LOOK_AFTER_ACT && acted).then(|| look_after(road, ctx, settle, acted_in(&ran_steps, ctx).as_ref()));
+    let looked_after = (LOOK_AFTER_ACT && acted).then(|| look_after(road, ctx, settle, after_target.as_ref()));
     to_pretty_json(with_stood_by(json!({
         "ok": refused.is_none(),
         "action": BATCH_ACTION,
@@ -6885,7 +7086,16 @@ printf '%s
                     object.insert("foreground".into(), json!(true));
                     variant
                 }).collect();
+                // `drive` and `speed` also refuse `background: true`, so they are tried in place of it.
+                let driven: Vec<Value> = variants.iter().cloned().map(|mut variant| {
+                    let object = variant.as_object_mut().unwrap();
+                    object.remove("background");
+                    object.insert("drive".into(), json!(true));
+                    object.insert("speed".into(), json!("fast"));
+                    variant
+                }).collect();
                 variants.extend(on_the_desktop);
+                variants.extend(driven);
                 for whole in variants {
                     for field in whole.as_object().unwrap().keys().filter(|field| *field != "action") {
                         let mut without = whole.clone();
@@ -7001,6 +7211,505 @@ printf '%s
         assert!(matches!(error, ToolError::InvalidInput(_)), "{error}");
         assert!(error.to_string().contains("cannot go together"), "{error}");
         assert!(calls(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drive_batch_with_chrome_defaults_and_unscoped_watch_builds_valid_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let reports = json!([
+            {"n": 1, "ok": true, "result": {"action": {"targetWindowId": 3254}}},
+            {"n": 2, "ok": true, "result": {"window": {"id": 3254}}},
+            {"n": 3, "ok": true, "result": {"window": {"id": 3254}}},
+            {"n": 4, "ok": true, "result": {}},
+        ]);
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({"ok": true, "result": {"ran": 4, "steps": reports}}).to_string(),
+        )
+        .unwrap();
+        let response = run_computer(
+            &json!({
+                "action": "batch",
+                "app": "Google Chrome",
+                "window_id": 3254,
+                "drive": true,
+                "speed": "fast",
+                "steps": [
+                    {"action": "left_click", "label": "검색"},
+                    {"action": "type", "text": "여성 반지갑"},
+                    {"action": "key", "text": "Return"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        )
+        .unwrap();
+        let answer: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(answer["ok"], true, "{response}");
+        assert_eq!(answer["ran"], 4);
+        let commands: Vec<Vec<String>> =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("batch-commands")).unwrap()).unwrap();
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands[0][0], "click");
+        assert!(commands[0].iter().any(|word| word == "--drive"), "{:?}", commands[0]);
+        assert!(commands[0].windows(2).any(|pair| pair == ["--speed", "fast"]), "{:?}", commands[0]);
+        assert_eq!(commands[1][0], "type-text");
+        assert!(commands[1].iter().any(|word| word == "--drive"), "{:?}", commands[1]);
+        assert_eq!(commands[2][0], "press-key");
+        assert!(commands[2].iter().any(|word| word == "--drive"), "{:?}", commands[2]);
+        assert_eq!(commands[3], ["watch", "--until", "quiet", "--timeout-ms", "1500", "--json"]);
+        for command in &commands {
+            zerocode_core::computer_use::parse_command(command)
+                .unwrap_or_else(|error| panic!("invalid batch step {command:?}: {error}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drive_and_background_refuse_each_other_and_invalid_speed_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let conflict = run_computer(
+            &json!({"action": "left_click", "app": "Fixture", "label": "Search", "drive": true, "background": true}),
+            &ctx,
+            &road,
+        )
+        .expect_err("drive and background conflict");
+        assert!(conflict.to_string().contains("cannot go together"), "{conflict}");
+
+        let batch_conflict = run_computer(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "drive": true,
+                "steps": [{"action": "key", "text": "Return", "background": true}]
+            }),
+            &ctx,
+            &road,
+        )
+        .expect_err("drive batch rejects background step");
+        assert!(batch_conflict.to_string().contains("background"), "{batch_conflict}");
+
+        let bad_speed = run_computer(
+            &json!({"action": "left_click", "app": "Fixture", "label": "Search", "drive": true, "speed": "turbo"}),
+            &ctx,
+            &road,
+        )
+        .expect_err("invalid speed rejected");
+        assert!(bad_speed.to_string().contains("`speed` must be `human` or `fast`"), "{bad_speed}");
+        assert!(calls(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    fn write_batch_receipt(dir: &Path, ok: bool, ran: usize, of: usize, steps: &Value) {
+        std::fs::write(
+            dir.join("batch"),
+            json!({
+                "ok": ok,
+                "result": {
+                    "ran": ran,
+                    "of": of,
+                    "steps": steps
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_two_step_batch_receipt(
+        dir: &Path,
+        step_two_verb: &str,
+        step_two_ok: bool,
+        step_two_result: &Value,
+    ) {
+        write_batch_receipt(
+            dir,
+            step_two_ok,
+            if step_two_ok { 2 } else { 1 },
+            2,
+            &json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": step_two_verb, "ok": step_two_ok, "result": step_two_result}
+            ]),
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_batch_json(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> Value {
+        serde_json::from_str(&run_computer(input, ctx, road).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn assert_post_batch_observe(
+        dir: &Path,
+        out: &Value,
+        expected_settle: bool,
+        expected_app: Option<&str>,
+        expected_window_id: Option<&str>,
+    ) -> Vec<String> {
+        let recorded = calls(dir);
+        let latest_batch = recorded
+            .iter()
+            .rposition(|verb| verb == "batch")
+            .unwrap_or_else(|| panic!("expected a batch call in {recorded:?}"));
+        assert!(
+            recorded[latest_batch + 1..] == ["observe"],
+            "expected exactly one post-batch observe after latest batch in {recorded:?}"
+        );
+        let observe_occurrence = recorded.iter().filter(|verb| verb.as_str() == "observe").count();
+        let obs_words = shim_words(dir, "observe", observe_occurrence);
+        let has_settle = obs_words.iter().any(|w| w == "--settle");
+        assert_eq!(
+            has_settle,
+            expected_settle,
+            "unexpected post-batch --settle (expected {expected_settle}): {obs_words:?}"
+        );
+        assert!(
+            out["looked_after"].is_object(),
+            "expected looked_after observation object in batch output: {out}"
+        );
+        if expected_settle {
+            assert!(
+                out["looked_after"].get("waited_for_settle").is_none(),
+                "settled post-batch observe must not set waited_for_settle: {out}"
+            );
+        } else {
+            assert_eq!(
+                out["looked_after"]["waited_for_settle"],
+                false,
+                "unsettled post-batch observe must set waited_for_settle=false: {out}"
+            );
+        }
+        if let Some(app) = expected_app {
+            assert!(names(&obs_words, "--app", app), "expected --app {app} in {obs_words:?}");
+        }
+        if let Some(window_id) = expected_window_id {
+            assert!(names(&obs_words, "--window-id", window_id), "expected --window-id {window_id} in {obs_words:?}");
+        }
+        obs_words
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_look_after_skips_redundant_settle_after_satisfied_watch_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        write_two_step_batch_receipt(
+            dir.path(),
+            "watch",
+            true,
+            &json!({"satisfied": true, "until": "quiet"}),
+        );
+
+        let out = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "drive": true,
+                "steps": [
+                    {"action": "left_click", "label": "Go"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out, false, Some("Fixture"), Some("41"));
+
+        // Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
+        let out_override = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "drive": true,
+                "settle": true,
+                "steps": [
+                    {"action": "left_click", "label": "Go"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out_override, true, Some("Fixture"), Some("41"));
+
+        // Scoped left_click on Fixture:41 + global watch quiet skips --settle while still observing Fixture:41.
+        let out_global = run_batch_json(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out_global, false, Some("Fixture"), Some("41"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_look_after_skips_settle_on_matching_wait_for_and_settles_on_other_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        // Matching scoped wait_for satisfied -> look_after observes without --settle.
+        write_two_step_batch_receipt(
+            dir.path(),
+            "wait-for",
+            true,
+            &json!({"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}),
+        );
+        let out_wf = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "steps": [
+                    {"action": "left_click", "label": "Go"},
+                    {"action": "wait_for", "text": "Done", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out_wf, false, Some("Fixture"), Some("41"));
+
+        // watch until change, sound_wait, wait timer, wrong raw verb for watch quiet, and failed watch must still settle.
+        for (idx, (step, raw_verb, result)) in [
+            (json!({"action": "watch", "until": "change", "timeout_ms": 1500}), "watch", json!({"satisfied": true, "until": "change"})),
+            (json!({"action": "sound_wait", "text": "chime", "timeout_ms": 1500}), "sound-wait", json!({"matched": true})),
+            (json!({"action": "wait", "duration": 0.2}), "wait", json!({"waitedMs": 200})),
+            (json!({"action": "watch", "until": "quiet", "timeout_ms": 1500}), "wait", json!({"satisfied": true, "until": "quiet"})),
+            (json!({"action": "watch", "until": "quiet", "timeout_ms": 1500}), "watch", json!({"satisfied": false, "until": "quiet"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_two_step_batch_receipt(dir.path(), raw_verb, idx < 4, &result);
+            let out = run_batch_json(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "drive": true,
+                    "steps": [{"action": "left_click", "label": "Go"}, step]
+                }),
+                &ctx,
+                &road,
+            );
+            assert_post_batch_observe(dir.path(), &out, true, Some("Fixture"), Some("41"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_settle_uses_actual_last_act_target_and_rejects_incomplete_or_mismatched_wait_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        // 1) left_click on Fixture:41 followed by wait_for on OtherApp:99 -> looked_after must target Fixture:41 and keep --settle.
+        write_two_step_batch_receipt(
+            dir.path(),
+            "wait-for",
+            true,
+            &json!({"satisfied": true, "absent": false, "app": "OtherApp", "window": {"id": 99}, "matches": [{"index": 2}]}),
+        );
+        let out = run_batch_json(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                    {"action": "wait_for", "app": "OtherApp", "window_id": 99, "text": "Toast", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        let obs_words = assert_post_batch_observe(dir.path(), &out, true, Some("Fixture"), Some("41"));
+        assert!(!names(&obs_words, "--app", "OtherApp"), "post-batch observe must not target OtherApp: {obs_words:?}");
+        assert!(!names(&obs_words, "--window-id", "99"), "post-batch observe must not target window 99: {obs_words:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_settle_rejects_incomplete_ordered_or_mismatched_wait_for_and_keeps_explicit_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        let scoped_batch = json!({
+            "action": "batch",
+            "app": "Fixture",
+            "window_id": 41,
+            "steps": [{"action": "left_click", "label": "Go"}, {"action": "wait_for", "text": "Done", "timeout_ms": 1500}]
+        });
+        let unscoped_wait_for_batch = json!({
+            "action": "batch",
+            "steps": [
+                {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                {"action": "wait_for", "app": "Fixture", "text": "Done", "timeout_ms": 1500}
+            ]
+        });
+
+        for (batch_input, bad_result) in [
+            (&scoped_batch, json!({"satisfied": true, "absent": false, "window": {"id": 41}})),
+            (&scoped_batch, json!({"satisfied": true, "absent": false, "window": {"id": 41}, "matches": []})),
+            (&unscoped_wait_for_batch, json!({"satisfied": true, "absent": false, "matches": [{"index": 5}]})),
+            (&scoped_batch, json!({"satisfied": true, "absent": false, "app": "WrongApp", "window": {"id": 41}, "matches": [{"index": 5}]})),
+            (&scoped_batch, json!({"satisfied": true, "window": {"id": 41}, "matches": [{"index": 5}]})),
+        ] {
+            write_two_step_batch_receipt(dir.path(), "wait-for", true, &bad_result);
+            let out = run_batch_json(batch_input, &ctx, &road);
+            assert_post_batch_observe(dir.path(), &out, true, Some("Fixture"), Some("41"));
+        }
+
+        // Out-of-order step receipts (n=2 before n=1) must also keep --settle.
+        write_batch_receipt(
+            dir.path(),
+            true,
+            2,
+            2,
+            &json!([
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}},
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}
+            ]),
+        );
+        let out_unordered = run_batch_json(&scoped_batch, &ctx, &road);
+        assert_post_batch_observe(dir.path(), &out_unordered, true, Some("Fixture"), Some("41"));
+
+        write_batch_receipt(
+            dir.path(),
+            true,
+            1,
+            1,
+            &json!([{"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}]),
+        );
+        let explicit_false = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "settle": false,
+                "steps": [{"action": "left_click", "label": "Go"}]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &explicit_false, false, Some("Fixture"), Some("41"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_drive_does_not_add_implicit_foreground_or_override_per_step_drive_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        run_computer(
+            &json!({
+                "action": "batch",
+                "drive": true,
+                "speed": "fast",
+                "steps": [
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Search", "drive": false, "speed": "fast"},
+                    {"action": "type", "app": "Fixture", "window_id": 41, "text": "hello"},
+                    {"action": "key", "app": "Fixture", "window_id": 41, "text": "Return"},
+                    {"action": "key", "text": "Return"},
+                    {"action": "activate", "app": "Fixture"},
+                    {"action": "wait", "duration": 0.1}
+                ]
+            }),
+            &ctx,
+            &road,
+        )
+        .unwrap();
+        let commands: Vec<Vec<String>> =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("batch-commands")).unwrap()).unwrap();
+        assert!(!commands[0].iter().any(|w| w == "--drive" || w == "--speed"), "per-step drive:false preserved: {:?}", commands[0]);
+        assert!(commands[1].iter().any(|w| w == "--drive"), "scoped type gets --drive: {:?}", commands[1]);
+        assert!(commands[2].iter().any(|w| w == "--drive"), "scoped press-key gets --drive: {:?}", commands[2]);
+        assert!(!commands[3].iter().any(|w| w == "--foreground"), "unscoped key gets no implicit foreground: {:?}", commands[3]);
+        assert!(!commands[4].iter().any(|w| w == "--foreground"), "activate gets no implicit foreground: {:?}", commands[4]);
+        assert!(!commands[5].iter().any(|w| w == "--drive" || w == "--foreground"), "wait gets neither: {:?}", commands[5]);
+        let batch_argv = std::fs::read_to_string(dir.path().join("argv-batch.1")).unwrap();
+        assert!(!batch_argv.lines().any(|w| w == "--drive"), "outer batch must not override per-step drive:false: {batch_argv}");
+
+        // CLI vs IDE plan parity through actual parsed commands:
+        let ide_batch = json!({
+            "action": "batch",
+            "app": "Fixture",
+            "window_id": 41,
+            "drive": true,
+            "steps": [
+                {"action": "left_click", "label": "Search"},
+                {"action": "key", "text": "Return"},
+                {"action": "wait", "duration": 0.1},
+                {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+            ]
+        });
+        run_computer(&ide_batch, &ctx, &road).unwrap();
+        let ide_raw = std::fs::read_to_string(dir.path().join("batch-commands")).unwrap();
+        let ide_parsed = zerocode_core::computer_use::parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            ide_raw,
+            "--json".into(),
+        ])
+        .unwrap();
+        let cli_parsed = zerocode_core::computer_use::parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            json!([
+                ["click", "--app", "Fixture", "--window-id", "41", "--label", "Search", "--mouse-button", "left", "--click-count", "1"],
+                ["press-key", "--app", "Fixture", "--window-id", "41", "--key", "Return"],
+                ["wait", "--ms", "100"],
+                ["watch", "--until", "quiet", "--timeout-ms", "1500"]
+            ])
+            .to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            zerocode_core::computer_use::batch_steps(&ide_parsed)
+                .into_iter()
+                .map(|argv| zerocode_core::computer_use::parse_command(&argv).unwrap().params)
+                .collect::<Vec<_>>(),
+            zerocode_core::computer_use::batch_steps(&cli_parsed)
+                .into_iter()
+                .map(|argv| zerocode_core::computer_use::parse_command(&argv).unwrap().params)
+                .collect::<Vec<_>>(),
+        );
+
+        for bad_step in [
+            json!({"action": "left_click", "mark": 2}),
+            json!({"action": "left_click", "element_index": 5}),
+        ] {
+            let err = run_computer(
+                &json!({"action": "batch", "app": "Fixture", "window_id": 41, "steps": [bad_step]}),
+                &ctx,
+                &road,
+            )
+            .expect_err("mark/element_index in batch must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("label") && msg.contains("role"), "refusal should suggest label plus role: {msg}");
+        }
     }
 
     /// An act the core takes no `--foreground` on is told here, by the core's
@@ -7585,10 +8294,12 @@ printf '%s
     /// borrowing; t-90094) ~206, and a phone's borrowing said only for its mirroring
     /// window, three sentences shortened to pay for it (t-78118) ~+3, and the
     /// person's own browser pausing input while they use it (t-106321) ~+10,
-    /// and a batch's points from the last look (CU speed 163, t-113495) ~+3.
+    /// a batch's points from the last look (CU speed 163, t-113495) ~+3, and
+    /// foreground pointer driving (`drive` and `speed` in the tool and a step,
+    /// one clause; t-193638) ~+76.
     #[test]
     fn the_computer_schema_is_measured() {
-        const CEILING_TOKENS: usize = 2_280;
+        const CEILING_TOKENS: usize = 2_360;
         let spec = tool_specs().pop().expect("one spec");
         let definition = json!({ "name": spec.name, "description": spec.description, "input_schema": spec.input_schema });
         let compact = serde_json::to_string(&definition).unwrap().chars().count();

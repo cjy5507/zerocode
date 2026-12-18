@@ -95,10 +95,40 @@ public struct ElementQuery {
         return true
     }
 
-    /// "button", "Button" and "AXButton" name the same role.
+    private static let knownAXRoles: [String] = Array(
+        MarkPin.textEntryRoles
+            .union(SnapshotRenderHeuristics.compactControlRoles)
+            .union(RowSelection.itemRoles)
+            .union(MenuBarCommand.menuOpenerRoles)
+            .union(["AXLink", "AXOutlineRow"])
+    )
+
+    /// Known AX and presentation role names (`"button"`, `"AXButton"`;
+    /// `"text field"`, `"AXTextField"`; `"search field"`, `"AXSearchField"`)
+    /// normalize together using existing role sets without broadening unknown roles.
     func normalizedRole(_ role: String) -> String {
-        let lowered = role.lowercased()
-        return lowered.hasPrefix("ax") ? String(lowered.dropFirst(2)) : lowered
+        let collapsed = role
+            .split(whereSeparator: \.isWhitespace)
+            .map { $0.lowercased() }
+            .joined(separator: " ")
+        let dehyphenated = collapsed.replacingOccurrences(of: "-", with: " ")
+        for axRole in Self.knownAXRoles {
+            let axLower = axRole.lowercased()
+            let bareLower = axLower.hasPrefix("ax") ? String(axLower.dropFirst(2)) : axLower
+            let rendered = SnapshotRenderHeuristics.roleText(SnapshotRenderNode(role: axRole)).lowercased()
+            let spaced = SnapshotRenderHeuristics.splitCamelCase(
+                axRole.hasPrefix("AX") ? String(axRole.dropFirst(2)) : axRole
+            ).lowercased()
+            if collapsed == axLower
+                || collapsed == bareLower
+                || (!rendered.isEmpty && (collapsed == rendered || dehyphenated == rendered))
+                || collapsed == spaced
+                || dehyphenated == spaced
+            {
+                return axLower
+            }
+        }
+        return collapsed
     }
 
     /// The query as it was asked, for an answer that names it.

@@ -11,7 +11,8 @@
   const { language, phoneT } = self.PHONE_I18N;
   const TOKEN_KEY = "zerocode.phone.token";
   const POLL_MS = 5000;
-  /* The longest instruction the PC takes, in UTF-8 bytes. */
+  /* The longest instruction the PC takes, in UTF-8 bytes; an assistant
+   * binding may name its own (`maxTextBytes`). */
   const INSTRUCT_BYTES = 1000;
   /* What an instruction may not hold: C0 and C1 controls (a line break among
    * them), the line and paragraph separators and the bidi overrides. */
@@ -64,6 +65,8 @@
   const paused = new Map();
   /* The stop for the PC's Computer Use, one request at a time. */
   let stop = { sending: false, note: "", at: 0 };
+  // The stop note the person put away; a later stop shows again.
+  let stopSeen = -1;
   /* One pairing request at a time, and what the PC's refusals of it say. */
   let pairing = false;
   const PAIR_REFUSALS = new Map([
@@ -138,10 +141,10 @@
   const appWaiting = new Map();
   let appAsked = 0;
 
-  function appApi(method, path, body) {
+  function appApi(method, path, body, preview) {
     return new Promise((resolve) => {
       const id = ++appAsked;
-      appWaiting.set(id, { resolve, timer: setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS) });
+      appWaiting.set(id, { resolve, preview, timer: setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS) });
       try {
         bridge.postMessage(JSON.stringify({ id, method, path, body: body ?? null }));
       } catch {
@@ -153,6 +156,12 @@
   function appSettle(id, status, value) {
     const waiting = appWaiting.get(id);
     if (!waiting) return;
+    // The installed app may preview words while a local listen is pending.
+    // Keep its original timeout and deliver only the final answer to await.
+    if (status === 102 && waiting.preview) {
+      if (typeof value?.partial === "string") waiting.preview(value.partial);
+      return;
+    }
     appWaiting.delete(id);
     clearTimeout(waiting.timer);
     waiting.resolve({ status, value });
@@ -658,10 +667,10 @@
   }
 
   /* What keeps a sentence from going: the PC takes one short line of words. */
-  function orderFault(text) {
+  function orderFault(text, limit = INSTRUCT_BYTES) {
     if (CONTROL.test(text)) return "control";
     if (/^[/!]/.test(text)) return "slash";
-    if (new TextEncoder().encode(text).length > INSTRUCT_BYTES) return "long";
+    if (new TextEncoder().encode(text).length > limit) return "long";
     return "";
   }
 
@@ -875,7 +884,7 @@
     const fault = orderFault(text);
     const problem = form.querySelector(".phone-order-problem");
     problem.textContent = fault
-      ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length })
+      ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit: INSTRUCT_BYTES })
       : text && !draft.target && draft.note !== "gone" ? t("instruct.pick") : "";
     problem.hidden = !problem.textContent;
     problem.dataset.tone = fault ? "error" : "";
@@ -976,8 +985,25 @@
     const words = stop.sending ? t("cu.stopping") : t(work.active() ? "work.stop" : "cu.stop");
     if (button.textContent !== words) button.textContent = words;
     button.setAttribute("aria-disabled", String(stop.sending));
-    say("phone-cu-state", stop.note ? t(`cu.${stop.note}`, { time: clock(stop.at) }) : "");
+    const noted = stop.note && stop.at !== stopSeen;
+    say("phone-cu-state", noted ? t(`cu.${stop.note}`, { time: clock(stop.at) }) : "");
     el("phone-cu-state").dataset.tone = stop.note && stop.note !== "stopped" ? "error" : "";
+    // In the assistant's view the note is one line that can be put away.
+    let away = el("phone-cu-dismiss");
+    if (!away) {
+      away = document.createElement("button");
+      away.type = "button";
+      away.id = "phone-cu-dismiss";
+      away.className = "phone-cu-dismiss";
+      away.textContent = "×";
+      away.addEventListener("click", () => {
+        stopSeen = stop.at;
+        paintStop(!el("phone-cu").hidden);
+      });
+      el("phone-cu-state").after(away);
+    }
+    away.setAttribute("aria-label", t("cu.dismiss"));
+    away.hidden = !noted;
     say("phone-instruct-note", revoked ? t("instruct.revoked") : "");
   }
 
@@ -1183,7 +1209,8 @@
       if (status !== 200 || !value) throw new Error(String(status));
       listShown = mine;
       lastPanes = value;
-      say("phone-list-error", "");
+      // The phone answered for a PC out of reach: its own assistant still works.
+      say("phone-list-error", value.pcOffline ? t("list.offline") : "");
       paintList(value, true);
     } catch {
       if (late()) return;
@@ -1230,9 +1257,9 @@
 
   const work = self.phoneWork({
     root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
-    questionCard, sendOrder, orderFault, cuTargets, requestId, refresh, supportsWork,
+    questionCard, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
-    device: bridge ? (action, body) => appApi("DEVICE", action, body) : null,
+    device: bridge ? (action, body, preview) => appApi("DEVICE", action, body, preview) : null,
     invalidate: (pane, revoked) => {
       // An in-flight list must not restore a withdrawn grant. Discard the
       // visible preview even if the subsequent refresh goes offline.

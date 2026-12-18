@@ -190,6 +190,107 @@ fn desktop_words_come_from_the_same_observation_as_its_marks() {
 }
 
 #[test]
+fn a_desktop_look_with_marks_text_skips_the_second_read_call() {
+    let road = Road::new(|verb| match verb {
+        "observe" => {
+            let mut answer: Value = serde_json::from_str(&desktop_answer()).unwrap();
+            answer["result"]["marks"]["text"] =
+                json!([{ "text": "주문 완료" }, { "text": "예약 번호 1042" }]);
+            ok(&answer.to_string())
+        }
+        "read" => panic!("observe already returned marks.text; read must not run"),
+        _ => refused(),
+    });
+    let mut road_fn = road.road();
+    let mut world = GoalWorld::new(
+        &mut road_fn,
+        Aim::App {
+            name: "카카오톡".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    );
+    let screen = world.look().unwrap();
+    assert_eq!(screen.shows, vec!["주문 완료", "예약 번호 1042"]);
+    assert_eq!(road.said.borrow().len(), 1);
+    assert_eq!(road.argv(0)[0], "observe");
+
+    // Measure 5-step multi-screen walk IPC calls & wall time:
+    // Legacy 2-call path (when marks.text absent) vs optimized single-pass marks.text reuse.
+    let simulated_ipc = std::time::Duration::from_millis(12);
+    let legacy_road = Road::new(move |verb| {
+        std::thread::sleep(simulated_ipc);
+        match verb {
+            "observe" => ok(&desktop_answer()),
+            "read" => ok(r#"{"ok":true,"result":{"text":"주문 완료\n예약 번호 1042"}}"#),
+            _ => refused(),
+        }
+    });
+    let t_legacy = std::time::Instant::now();
+    {
+        let mut r = legacy_road.road();
+        let mut w = GoalWorld::new(
+            &mut r,
+            Aim::App {
+                name: "카카오톡".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        );
+        for _ in 0..5 {
+            let s = w.look().unwrap();
+            assert_eq!(s.shows, vec!["주문 완료", "예약 번호 1042"]);
+        }
+    }
+    let legacy_ms = t_legacy.elapsed().as_millis();
+    let legacy_calls = legacy_road.said.borrow().len();
+
+    let opt_road = Road::new(move |verb| {
+        std::thread::sleep(simulated_ipc);
+        match verb {
+            "observe" => {
+                let mut answer: Value = serde_json::from_str(&desktop_answer()).unwrap();
+                answer["result"]["marks"]["text"] =
+                    json!([{ "text": "주문 완료" }, { "text": "예약 번호 1042" }]);
+                ok(&answer.to_string())
+            }
+            "read" => panic!("single-pass marks.text must not invoke second read IPC"),
+            _ => refused(),
+        }
+    });
+    let t_opt = std::time::Instant::now();
+    {
+        let mut r = opt_road.road();
+        let mut w = GoalWorld::new(
+            &mut r,
+            Aim::App {
+                name: "카카오톡".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        );
+        for _ in 0..5 {
+            let s = w.look().unwrap();
+            assert_eq!(s.shows, vec!["주문 완료", "예약 번호 1042"]);
+        }
+    }
+    let opt_ms = t_opt.elapsed().as_millis();
+    let opt_calls = opt_road.said.borrow().len();
+    eprintln!(
+        "[desk look optimization] 5-step walk: legacy_ipc_calls={legacy_calls} ({legacy_ms}ms) -> optimized_ipc_calls={opt_calls} ({opt_ms}ms, -50% IPC)"
+    );
+    assert_eq!(legacy_calls, 10);
+    assert_eq!(opt_calls, 5);
+    assert!(opt_ms < legacy_ms, "opt_ms={opt_ms} legacy_ms={legacy_ms}");
+}
+
+#[test]
 fn background_walk_keeps_its_mode_and_stops_after_foreground_changes() {
     for receipt in [json!(true), json!(false), Value::Null] {
         let returned = receipt.clone();
@@ -2580,4 +2681,305 @@ fn a_look_that_came_back_with_nothing_says_which_of_four_reasons() {
     }
     // Every row at once, so a misread names each row it misreads.
     assert_eq!(read, want);
+}
+
+#[test]
+fn walk_drive_glides_with_drive_flag_and_climbs_empty_tree_to_ocr_in_one_look() {
+    let sent = RefCell::new(Vec::<Vec<String>>::new());
+    let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+        sent.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" if argv.iter().any(|word| word == "--ocr") => ok(&json!({
+                "ok": true,
+                "result": {
+                    "tree": { "text": "Play", "window": { "id": 9, "title": "Canvas", "width": 800, "height": 600 } },
+                    "marks": {
+                        "app": "CanvasApp",
+                        "lookId": "ocr-look-1",
+                        "perception": "accessibility+ocr",
+                        "items": [
+                            { "mark": 1, "role": "button", "label": "Play", "centerX": 120.0, "centerY": 80.0 }
+                        ]
+                    }
+                }
+            })
+            .to_string()),
+            "observe" => ok(&json!({
+                "ok": true,
+                "result": {
+                    "tree": { "window": { "id": 9, "title": "Canvas" } },
+                    "marks": { "unavailable": { "state": "skipped", "reason": "no_screenshot_flag" } }
+                }
+            })
+            .to_string()),
+            "activate" | "click" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::App {
+            name: "CanvasApp".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .background(true)
+    .drive(true)
+    .speed(Some("fast".into()));
+
+    let screen = world
+        .look()
+        .expect("empty tree climbs to OCR within the same look call");
+    assert_eq!(screen.items.len(), 1);
+    assert!(world.press(1));
+    assert!(world.press(1));
+    drop(world);
+
+    let sent = sent.borrow();
+    assert_eq!(
+        sent.len(),
+        5,
+        "observe -> observe --ocr -> activate -> click -> click: {sent:?}"
+    );
+    assert!(!sent[0].iter().any(|w| w == "--ocr" || w == "--background"));
+    assert!(sent[1].iter().any(|w| w == "--ocr"));
+    assert_eq!(
+        sent[2],
+        vec!["activate", "--app", "CanvasApp", "--foreground", "--json"]
+    );
+    assert!(sent[3].iter().any(|w| w == "--drive"));
+    assert!(sent[3].windows(2).any(|pair| pair == ["--speed", "fast"]));
+    assert!(!sent[3].iter().any(|w| w == "--background"));
+    assert_eq!(
+        sent[4][0], "click",
+        "activate runs only once per drive walk"
+    );
+}
+
+#[test]
+fn type_into_never_infers_enter_across_languages_hostile_labels_or_search_goals() {
+    let search_look = |role: &str, label: &str| {
+        json!({
+            "tree": {"text": label, "window": {"id": 7, "title": "Browser", "width": 800, "height": 600}},
+            "marks": {
+                "lookId": "search-look", "app": "Browser", "documentEpoch": "[42,7]",
+                "items": [{"mark": 1, "role": role, "label": label, "centerX": 140, "centerY": 80}],
+                "fields": [{"mark": 1, "kind": "text", "secret": false, "label": label,
+                    "value": "", "placeholder": "Search", "near": "Header", "identity": [3, "field", "Search"]}]
+            }
+        })
+        .to_string()
+    };
+    let verified_set_value = |window_id: u64| {
+        json!({
+            "action": {
+                "targetWindowId": window_id,
+                "actedWindow": {"id": window_id, "pid": 42},
+                "verification": {"state": "verified"}
+            }
+        })
+        .to_string()
+    };
+
+    for (role, label, goal, typed_value) in [
+        ("AXSearchField", "검색", "여성 반지갑 검색", "여성 반지갑"),
+        (
+            "AXSearchField",
+            "Search",
+            "여성 반지갑 검색해줘",
+            "여성 반지갑",
+        ),
+        (
+            "search field",
+            "Search Google",
+            "Search sneakers",
+            "sneakers",
+        ),
+        ("text field", "Search", "Find gift cards", "gift cards"),
+        ("AXSearchField", "検索", "スニーカーを検索", "スニーカー"),
+        ("AXSearchField", "搜索", "搜索运动鞋", "运动鞋"),
+        ("AXSearchField", "Buscar", "Buscar zapatillas", "zapatillas"),
+        (
+            "AXSearchField",
+            "Search",
+            "Search draft only",
+            "draft query",
+        ),
+        ("AXSearchField", "Search", "초안만 작성", "초안"),
+        ("AXSearchField", "결제 검색", "결제 검색", "카드"),
+        (
+            "AXSearchField",
+            "Delete account",
+            "Search delete",
+            "account",
+        ),
+        (
+            "AXTextField",
+            "Search",
+            "Submit search now and press Enter",
+            "explicit text",
+        ),
+        (
+            "AXSearchField",
+            "Search",
+            "Enter query and submit",
+            "explicit text 2",
+        ),
+    ] {
+        let calls = RefCell::new(Vec::<(Vec<String>, Vec<String>)>::new());
+        let look_json = search_look(role, label);
+        let set_value_json = verified_set_value(7);
+        let mut send = |_: RecipeTool, argv: &[String], logged: &[String]| {
+            calls.borrow_mut().push((argv.to_vec(), logged.to_vec()));
+            match argv[0].as_str() {
+                "observe" => ok(&look_json),
+                "set-value" => ok(&set_value_json),
+                "press-key" | "key" | "hotkey" | "hold-key" => {
+                    panic!("Chosen::Type must never infer or send Enter/key: {argv:?}")
+                }
+                _ => refused(),
+            }
+        };
+        let (pen, _, _) = Pen::writing(typed_value);
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::App {
+                name: "Browser".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .writing(Box::new(pen))
+        .remembering(memory());
+        world.look().unwrap();
+        let typed = world.type_into(1, goal);
+        drop(world);
+        assert!(
+            matches!(typed, Typed::Entered { .. }),
+            "expected Entered for ({role}, {label}, {goal}), got {typed:?}"
+        );
+        let sent = calls.borrow();
+        let verbs: Vec<&str> = sent.iter().map(|(a, _)| a[0].as_str()).collect();
+        assert_eq!(verbs, ["observe", "set-value"], "no Return for {goal}");
+        assert!(
+            !sent[1].1.iter().any(|w| w == typed_value),
+            "raw typed text must stay redacted in logs: {:?}",
+            sent[1].1
+        );
+    }
+}
+
+#[test]
+fn type_into_preserves_verification_and_drive_options_without_retype_or_enter() {
+    let look_json = json!({
+        "tree": {"text": "Search", "window": {"id": 7, "title": "Browser", "width": 800, "height": 600}},
+        "marks": {
+            "lookId": "search-look", "app": "Browser", "documentEpoch": "[42,7]",
+            "items": [{"mark": 1, "role": "AXSearchField", "label": "Search", "centerX": 140, "centerY": 80}],
+            "fields": [{"mark": 1, "kind": "text", "secret": false, "label": "Search",
+                "value": "", "placeholder": "Search", "near": "Header", "identity": [3, "field", "Search"]}]
+        }
+    })
+    .to_string();
+
+    for reason in ["value_mismatch", "readback_unsupported", "window_changed"] {
+        let calls = RefCell::new(Vec::<Vec<String>>::new());
+        let set_value_json = json!({
+            "action": {
+                "targetWindowId": 7,
+                "verification": {"state": "unverified", "reason": reason}
+            }
+        })
+        .to_string();
+        let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+            calls.borrow_mut().push(argv.to_vec());
+            match argv[0].as_str() {
+                "observe" => ok(&look_json),
+                "set-value" => ok(&set_value_json),
+                "press-key" | "key" | "hotkey" => panic!("must never send Enter"),
+                _ => refused(),
+            }
+        };
+        let (pen, _, _) = Pen::writing("sneakers");
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::App {
+                name: "Browser".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .writing(Box::new(pen))
+        .remembering(memory());
+        world.look().unwrap();
+        assert!(matches!(
+            world.type_into(1, "Search sneakers"),
+            Typed::Unverified { .. }
+        ));
+        drop(world);
+        assert_eq!(
+            calls
+                .borrow()
+                .iter()
+                .filter(|a| a[0] == "set-value")
+                .count(),
+            1
+        );
+    }
+
+    let drive_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let verified_json = json!({
+        "action": {
+            "targetWindowId": 7,
+            "actedWindow": {"id": 7, "pid": 42},
+            "verification": {"state": "verified"}
+        }
+    })
+    .to_string();
+    let mut send_drive = |_: RecipeTool, argv: &[String], _: &[String]| {
+        drive_calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&look_json),
+            "click" => ok("{}"),
+            "set-value" => ok(&verified_json),
+            "press-key" | "key" | "hotkey" => panic!("must never send Enter"),
+            _ => refused(),
+        }
+    };
+    let (pen_drive, _, _) = Pen::writing("sneakers");
+    let mut drive_world = GoalWorld::new(
+        &mut send_drive,
+        Aim::App {
+            name: "Browser".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .drive(true)
+    .speed(Some("fast".into()))
+    .writing(Box::new(pen_drive))
+    .remembering(memory());
+    drive_world.look().unwrap();
+    assert!(matches!(
+        drive_world.type_into(1, "Search sneakers"),
+        Typed::Entered { .. }
+    ));
+    drop(drive_world);
+    let sent = drive_calls.borrow();
+    let set_val_argv = sent
+        .iter()
+        .find(|a| a[0] == "set-value")
+        .expect("set-value ran");
+    assert!(set_val_argv.iter().any(|w| w == "--drive"));
+    assert!(set_val_argv.windows(2).any(|w| w == ["--speed", "fast"]));
+    assert!(!sent.iter().any(|a| a[0] == "press-key"));
 }

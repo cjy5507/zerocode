@@ -12,7 +12,7 @@
 // that did not change; a row changing while another is typed in; and a tapped
 // notice, in a window already open and in a new one. The service worker's half
 // of that tap runs in a page with stand-ins for its clients.
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -387,25 +387,49 @@ function appChannel() {
   Object.defineProperty(Crypto.prototype, "randomUUID", { value: undefined, configurable: true });
 }
 
+/* The native side runs one phone action at a time, as DeviceActions does: a
+ * second one that arrives while another is in flight is refused with 409 and
+ * kept in `__refused`. A cancel, finish or haptic is never refused; the check
+ * answers those itself, after the action in flight, in the native order. */
+function oneAtATime() {
+  const post = window.ZeroIDEApp.postMessage;
+  const free = (one) => one.method !== "DEVICE" || ["cancel", "finish", "haptic"].includes(one.path);
+  window.__refused = [];
+  window.ZeroIDEApp.postMessage = (text) => {
+    post(text);
+    const message = window.__sent.at(-1);
+    if (free(message) || !window.__sent.some((one) => one !== message && !one.answered && !free(one))) return;
+    message.answered = true;
+    window.__refused.push(message.path);
+    queueMicrotask(() => window.zeroideReply(message.id, 409, null));
+  };
+}
+
 /* The bundle as the app carries it: the page's files side by side, the
- * page's root-absolute addresses made relative so a file:// page finds them. */
+ * page's root-absolute addresses made relative so a file:// page finds them.
+ * A released page already holds everything inline and stays byte-for-byte. */
 async function appBundle() {
   const dir = await mkdtemp(join(tmpdir(), "phone-app-"));
+  if (process.env.PHONE_INDEX) {
+    await writeFile(join(dir, "index.html"), await readFile(process.env.PHONE_INDEX));
+    return dir;
+  }
   for (const [path, [file]] of Object.entries(FILES)) {
     if (path === "/") continue;
     await cp(join(UI, file), join(dir, path.slice(1)));
   }
-  const page = await readFile(process.env.PHONE_INDEX || join(UI, "phone/index.html"), "utf8");
+  const page = await readFile(join(UI, "phone/index.html"), "utf8");
   await writeFile(join(dir, "index.html"), page.replace(/(href|src)="\//g, '$1="./'));
   return dir;
 }
 
 /* The same page as one string, as `loadHtmlString` opens it at about:blank:
- * styles and scripts inline, the channel first. */
+ * styles and scripts inline when read from source, or the released page as-is. */
 async function appString() {
+  if (process.env.PHONE_INDEX) return readFile(process.env.PHONE_INDEX, "utf8");
   const read = (file) => readFile(join(UI, file), "utf8");
   const [page, tokens, styles] = await Promise.all([
-    readFile(process.env.PHONE_INDEX || join(UI, "phone/index.html"), "utf8"), read("tokens.css"), read("phone/phone.css"),
+    read("phone/index.html"), read("tokens.css"), read("phone/phone.css"),
   ]);
   const scripts = /<script src="([^"]+)" defer><\/script>/g;
   const code = await Promise.all([...page.matchAll(scripts)].map(([, path]) => read(FILES[path][0])));
@@ -414,19 +438,25 @@ async function appString() {
     .replace(/<link rel="stylesheet" href="\/phone.css" \/>/, () => `<style>${styles}</style>`)
     .replace(/<link rel="(manifest|icon)"[^>]*>/g, "")
     .replace(scripts, "")
-    .replace("</body>", () => `<script>(${appChannel})();</script><script>${code.join("</script><script>")}</script></body>`);
+    .replace("</body>", () => `<script>${code.join("</script><script>")}</script></body>`);
 }
 
 async function appPhone(browser, {
-  bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true,
+  bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true, locale = "ko-KR", busy = false,
+  clock = true,
 } = {}) {
-  const context = await browser.newContext({ viewport, locale: "ko-KR", ...(colorScheme ? { colorScheme } : {}) });
+  const context = await browser.newContext({ viewport, locale, ...(colorScheme ? { colorScheme } : {}) });
   const page = await context.newPage();
   const faults = [];
   page.on("pageerror", (error) => faults.push(String(error)));
-  if (channel && !string) await page.addInitScript(appChannel);
-  await page.clock.install({ time: new Date(NOW - 1000) });
-  await page.clock.pauseAt(new Date(NOW));
+  const install = string ? (fn) => page.evaluate(fn) : (fn) => page.addInitScript(fn);
+  if (channel) await install(appChannel);
+  if (busy) await install(oneAtATime);
+  // A page on the real clock measures time; every other one moves its own.
+  if (clock) {
+    await page.clock.install({ time: new Date(NOW - 1000) });
+    await page.clock.pauseAt(new Date(NOW));
+  }
   if (string) await page.setContent(string);
   else await page.goto(pathToFileURL(join(bundle, "index.html")).href);
   // Answers the oldest message on `path` not yet answered, once one is there.
@@ -437,7 +467,7 @@ async function appPhone(browser, {
       one.answered = true;
       window.zeroideReply(one.id, code, body);
     }, [path, status, value]);
-    await page.clock.runFor(1);
+    if (clock) await page.clock.runFor(1);
   };
   const sent = () => page.evaluate(() => window.__sent.map(({ answered: _, ...message }) => message));
   const touched = () => page.evaluate(() => window.__touched);
@@ -1357,7 +1387,7 @@ export async function testPhonePage(browser, ok) {
         const seen = await orderView(page, "term-12");
         await input.press("Enter");
         const bytes = new TextEncoder().encode(words.trim()).length;
-        tried.push({ fault, problem: seen.problem, ok: seen.problem === await said(page, `instruct.${fault}`, { n: bytes }) && seen.blocked === "true" });
+        tried.push({ fault, problem: seen.problem, ok: seen.problem === await said(page, `instruct.${fault}`, { n: bytes, limit: 1000 }) && seen.blocked === "true" });
       }
       ok("control characters, a line break, a / or ! command and more than 1000 bytes are each named and cannot be sent",
         tried.every((one) => one.ok) && (await sentTo(page, "/api/cu/instruct")).length === 0, JSON.stringify(tried));
@@ -1959,7 +1989,7 @@ export async function testPhonePage(browser, ok) {
         ...instructList(NOW, panes), workVersion: 2, canReview: true, canStart,
       });
       const agents = [
-        { id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }, { id: "gemini", name: "Gemini" },
+        { id: "claude", name: "Claude" }, { id: "codex", name: "Codex", efforts: ["low", "high"] }, { id: "gemini", name: "Gemini" },
         { id: "zo", name: "Zo" }, { id: "antigravity", name: "Antigravity" },
       ];
       const tasks = agents.map(({ id }, i) => ({
@@ -2027,7 +2057,13 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { created: "새 프로젝트" });
         await pick("에이전트 선택");
         await capture("phone-agent-picker");
+        await pick("Claude");
+        const plain = (await sheet.innerText()).includes("추론 노력");
+        await pick("Claude");
         await pick("Codex");
+        ok("an effort row shows only for an agent the PC offers efforts for", !plain && (await sheet.innerText()).includes("추론 노력"));
+        await pick("추론 노력");
+        await pick("높음");
         await pick("기본 모델");
         await answer(path, 200, { models: [{ id: "test-id", provider: "openai", display_name: "Test model" }] });
         await pick("Test model");
@@ -2043,7 +2079,8 @@ export async function testPhonePage(browser, ok) {
         const launch = launches[0];
         ok("one press pair launches the chosen model in exactly the new folder once", launches.length === 1 &&
           launch.folder.path.join("/") === "existing/새 프로젝트" && launch.folder.root === "extra" &&
-          launch.text === draft && launch.agent === "codex" && launch.model === "test-id" && UUID.test(launch.requestId));
+          launch.text === draft && launch.agent === "codex" && launch.model === "test-id" && launch.effort === "high" &&
+          UUID.test(launch.requestId));
         await answer(path, 200, { pane: tasks[1].id });
         await answer("/api/panes", 200, desk(tasks));
         ok("the matching PC session opens directly after creation", await page.locator(".work-detail h2").innerText() === tasks[1].review.title);
@@ -2136,6 +2173,580 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a readable session answers in one tap, keeps the place chosen and every disclosure as left", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, sent, answer } = phone;
+      const history = "/api/panes/history";
+      const pane = { ...keyed(running(12)), review: { title: "코드 검토", latest: "검토 중", seat: "work-term-12", at: NOW } };
+      const plain = seated(running(13), "seat-13", "key-term-13");
+      const desk = (panes, options) => ({ ...instructList(NOW, panes, options), workVersion: 2, canReview: true });
+      const event = (text) => ({ role: "assistant", text, at: NOW });
+      const tool = { role: "tool", tool: "Edit", text: "source", at: NOW,
+        edits: [{ file: "a.rs", lines: [{ kind: "add", new: 1, text: "pass" }] }] };
+      const reply = (events, more) => answer(history, 200, {
+        seat: pane.review.seat, page: { events, live: [], start: 1, next: 3, more: false, folded: false, ...more },
+      });
+      const target = page.locator(".work-target");
+      const box = page.locator(".work-compose input");
+      const log = page.locator(".work-log");
+      const block = log.locator("details.work-tool").first();
+      const state = () => block.evaluate((el) => [el.open, el.querySelector("details.work-file").open]);
+      try {
+        await answer("/api/status", 200, { version: "test", name: "PC" });
+        await answer("/api/panes", 200, desk([pane, plain]));
+        const actions = await page.locator(".work-actions button").evaluateAll((items) =>
+          items.map((item) => [item.className, item.getBoundingClientRect().height]));
+        ok("the work list ends in one action, a new task, as a 44px target with nothing sideways at 320px",
+          actions.length === 1 && actions[0][0] === "work-primary" && actions[0][1] >= 44 &&
+          await page.evaluate(() => document.scrollingElement.scrollWidth <= 320), JSON.stringify(actions));
+        await page.locator(".work-card").filter({ hasText: "코드 검토" }).click();
+        await reply([tool, event("검토를 마쳤습니다.")], { folded: true });
+        ok("a readable session starts on its own conversation", await target.inputValue() === "follow");
+        await box.fill("테스트도 돌려 줘");
+        await page.locator(".work-compose .work-send").click();
+        const posted = (await sent()).filter((m) => m.path === "/api/cu/instruct");
+        ok("one tap sends a follow-up to that conversation", posted.length === 1 && posted[0].body.followUp === true &&
+          posted[0].body.text === "테스트도 돌려 줘", JSON.stringify(posted));
+        await answer("/api/cu/instruct", 200, { accepted: true });
+        await target.selectOption("pc");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, plain]));
+        ok("a place the person chose holds across list updates", await target.inputValue() === "pc");
+        const steered = { ...pane, review: { ...pane.review, steer: true } };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([steered, plain]));
+        ok("a place no longer offered gives way to the session's own conversation", await target.inputValue() === "follow");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, plain]));
+        await target.selectOption("dev-ios");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, plain], { cuTargets: [DEVICES[1]] }));
+        ok("a chosen device that left asks again rather than turning to the conversation", await target.inputValue() === "");
+        await block.locator("summary").first().click();
+        await block.locator("details.work-file summary").click();
+        await reply([event("다음 단계입니다.")], { next: 4 });
+        ok("a live redraw keeps an opened tool open and a closed file closed",
+          JSON.stringify(await state()) === "[true,false]" && (await log.innerText()).includes("다음 단계"), JSON.stringify(await state()));
+        await log.locator(".work-link").first().click();
+        await reply([event("이전 기록")], { start: 0, next: 1 });
+        ok("earlier rows arriving in front leave each disclosure on its own row",
+          JSON.stringify(await state()) === "[true,false]" && (await log.innerText()).includes("이전 기록"), JSON.stringify(await state()));
+        await page.locator("[data-tab=changes]").click();
+        const card = log.locator("details.work-file").first();
+        await card.locator("summary").click();
+        await page.clock.runFor(1200);
+        await reply([event("또 다른 단계입니다.")], { next: 5 });
+        ok("a file closed in the changes tab stays closed through a live redraw", await card.evaluate((el) => !el.open));
+        await page.locator("[data-tab=all]").click();
+        ok("each tab keeps its own disclosures", JSON.stringify(await state()) === "[true,false]", JSON.stringify(await state()));
+        await page.locator(".work-back").click();
+        await page.locator(".work-card").filter({ hasText: "t-13" }).click();
+        await box.fill("빌드를 다시 돌려 줘");
+        const pick = await target.evaluate((el) => [el.value, el.getBoundingClientRect().height]);
+        ok("a status-only pane still asks where Computer Use acts, with a 44px choice",
+          pick[0] === "" && pick[1] >= 44 && await page.locator(".work-compose .work-send").isDisabled(),
+          JSON.stringify(pick));
+        const reviewed = { ...plain, review: { title: "빌드 확인", latest: "", seat: "work-term-13", at: NOW } };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, reviewed]));
+        await page.locator(".work-card").filter({ hasText: "빌드 확인" }).click();
+        ok("a held draft whose pane becomes readable turns to that session's conversation",
+          await target.inputValue() === "follow" && await box.inputValue() === "빌드를 다시 돌려 줘" && !phone.faults.length,
+          JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
+    // A task's reading view (t-193512): a worker's briefing is not shown as its
+    // title, a reply reads as markdown built from text alone, a reply still
+    // arriving is patched in place rather than redrawn, tools run back to back
+    // fold into one line, and the log follows only a reader at its bottom.
+    await scene(ok, "a task's reply reads as markdown, streams in place, folds its tools and follows only a reader at the bottom", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const history = "/api/panes/history";
+      const titled = (row, title, at) => ({ ...row, review: { title, latest: "", seat: `work-${row.id}`, at } });
+      const pane = titled(running(12), "You are a worker in this window's orchestration, carrying task Optimize the build cache (t-4). When your work is done, write…", NOW);
+      const zo = titled({ ...running(13), agent: "zo" }, "This Zo pane reports turn/start and turn/end over its event channel. A turn/end only…", NOW - 1);
+      const clamped = titled(running(14), "You are a worker in this window's orchestration, carrying task Implement the phone's reading view and its…", NOW - 2);
+      const plain = titled(running(15), "코드 검토", NOW - 3);
+      const say = (text) => ({ role: "assistant", text, at: NOW });
+      const tool = (name, extra = {}) => ({ role: "tool", tool: name, text: name.toLowerCase(), at: NOW, ...extra });
+      const reply = (events, live, next) => answer(history, 200, {
+        seat: pane.review.seat, page: { events, live: live.map(say), start: 0, next, more: false, folded: false },
+      });
+      const poll = async (events, live, next) => {
+        await page.clock.runFor(1200);
+        await reply(events, live, next);
+      };
+      const log = page.locator(".work-detail .work-log");
+      const down = page.locator(".work-detail .work-new");
+      const ends = () => log.evaluate((el) => ({ top: el.scrollTop, gap: el.scrollHeight - el.clientHeight - el.scrollTop }));
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [pane, zo, clamped, plain]), workVersion: 2, canReview: true });
+        const titles = await page.locator(".work-card strong").allTextContents();
+        ok("a worker's briefing gives way to its task, and a Zo pane's to its agent and task, while a plain title stays",
+          JSON.stringify([...titles].sort()) === JSON.stringify(["Implement the phone's reading view and its…",
+            "Optimize the build cache", "codex · t-13".replace("codex", "zo"), "코드 검토"].sort()), JSON.stringify(titles));
+
+        await page.locator(".work-card").filter({ hasText: "Optimize the build cache" }).click();
+        const lines = Array.from({ length: 16 }, (_, i) => say(`${i + 1}번째 진행 보고입니다.`));
+        await reply([
+          { role: "user", text: "캐시를 **고쳐** 줘", at: NOW },
+          say("키에 `Cargo.lock` 해시가 없습니다. **원인**은 둘입니다:\n\n- 하나\n- 둘\n\n[문서](https://example.com/cache) · [위험](javascript:alert(1))\n\n```sh\nkey=$(rustc -V)\n```"),
+          tool("Read"), tool("Grep"), tool("Read"), say("중간 보고"), tool("Edit"), ...lines,
+        ], ["첫 문단입니다.\n\n둘째 문단 `just"], 23);
+        const drawn = await log.evaluate((el) => ({
+          pills: [...el.querySelectorAll("code.work-inline-code")].map((one) => one.textContent),
+          code: [...el.querySelectorAll(".work-code-block pre code")].map((one) => one.textContent),
+          strong: [...el.querySelectorAll(".work-prose strong")].map((one) => one.textContent),
+          items: [...el.querySelectorAll(".work-prose li")].map((one) => one.textContent),
+          links: [...el.querySelectorAll("a")].map((one) => [one.textContent, one.getAttribute("href"), one.rel, one.target]),
+          mine: el.querySelector('article[data-role="user"] p').textContent,
+          marks: /```|\*\*|`/.test([...el.querySelectorAll('article[data-role="assistant"]')].map((one) => one.innerText).join("\n")),
+        }));
+        ok("a settled reply draws inline code pills, a fenced block, bold, a list and only an https link, with no raw marks, while the person's own words stay as typed",
+          JSON.stringify(drawn.pills) === '["Cargo.lock","just"]' && JSON.stringify(drawn.code) === '["key=$(rustc -V)"]' &&
+          JSON.stringify(drawn.strong) === '["원인"]' && JSON.stringify(drawn.items) === '["하나","둘"]' &&
+          JSON.stringify(drawn.links) === '[["문서","https://example.com/cache","noopener noreferrer","_blank"]]' &&
+          drawn.mine === "캐시를 **고쳐** 줘" && !drawn.marks, JSON.stringify(drawn));
+        const groups = await log.evaluate((el) => [...el.querySelectorAll("details.work-tool-group")].map((one) => ({
+          tools: one.querySelectorAll(":scope > details.work-tool[data-key]").length, open: one.open,
+          words: one.querySelector(":scope > summary").textContent,
+        })));
+        const loose = await log.locator("details.work-tool").evaluateAll((all) => all.filter((one) => !one.closest(".work-tool-group")).length);
+        ok("three tools in a row fold into one closed line naming them, each still inside, while a lone tool stands as it was",
+          groups.length === 1 && groups[0].tools === 3 && !groups[0].open &&
+          groups[0].words === `${await said(page, "work.toolGroup", { n: 3 })} · Read, Grep` && loose === 1, JSON.stringify({ groups, loose }));
+        ok("a log that opens follows to its newest line with no way down offered", (await ends()).gap < 2 && await down.isHidden());
+
+        await log.evaluate((el) => {
+          window.__settled = [...el.children].slice(0, -1);
+          window.__live = el.lastElementChild;
+          window.__first = el.lastElementChild.querySelector(".work-prose").firstElementChild;
+          getSelection().selectAllChildren(el.querySelector('article[data-role="assistant"] .work-prose p'));
+        });
+        await poll([], ["첫 문단입니다.\n\n둘째 문단 `just check` 진행\n\n```sh\njust lane"], 23);
+        // What a read brings is written out a few characters a frame.
+        await page.clock.runFor(16 * 30);
+        const streamed = await log.evaluate((el) => ({
+          settled: window.__settled.every((one, i) => el.children[i] === one),
+          live: el.lastElementChild === window.__live,
+          first: window.__live.querySelector(".work-prose").firstElementChild === window.__first,
+          code: [...window.__live.querySelectorAll(".work-code-block pre code")].map((one) => one.textContent),
+          raw: /```|`/.test(window.__live.innerText),
+          selected: getSelection().toString(),
+        }));
+        ok("a reply still arriving is patched in place: settled rows, the selection in them and its finished paragraph keep their nodes, and an open fence shows as code, never as raw marks",
+          streamed.settled && streamed.live && streamed.first && JSON.stringify(streamed.code) === '["just lane"]' &&
+          !streamed.raw && streamed.selected.startsWith("키에 Cargo.lock"), JSON.stringify(streamed));
+
+        await log.evaluate((el) => { el.scrollTop = 0; });
+        await down.waitFor({ state: "visible", timeout: 2000 });
+        await poll([say("새 보고입니다."), tool("Bash"), tool("Bash", { failed: true })], [], 26);
+        const away = { ...(await ends()), words: await down.innerText() };
+        const failed = await log.evaluate((el) => [...el.querySelectorAll("details.work-tool-group")].map((one) => one.open));
+        ok("scrolled up, new rows leave the reader where they are and the way down counts them",
+          away.top === 0 && away.gap > 100 && away.words === await said(page, "work.unread", { n: 3 }), JSON.stringify(away));
+        ok("a folded run holding a failed tool opens by itself", JSON.stringify(failed) === "[false,true]", JSON.stringify(failed));
+        await log.evaluate((el) => {
+          window.__kept = [...el.children].filter((one) => one.tagName === "ARTICLE").slice(0, 10);
+        });
+        await down.click();
+        const back = await ends();
+        await poll([say("마지막 보고입니다.")], [], 27);
+        const after = await ends();
+        ok("the way down returns to the newest line, hides, and the log follows again, its earlier rows the same nodes",
+          back.gap < 2 && after.gap < 2 && await down.isHidden() &&
+          await log.evaluate((el) => window.__kept.every((one) => one.parentNode === el)), JSON.stringify({ back, after }));
+
+        const space = await page.evaluate(() => {
+          const log = document.querySelector(".work-detail .work-log");
+          const wrap = log.parentElement;
+          const fade = getComputedStyle(wrap, "::before");
+          log.scrollTop = 0;
+          const first = log.firstElementChild.getBoundingClientRect().top - log.getBoundingClientRect().top;
+          return {
+            share: log.getBoundingClientRect().height / innerHeight,
+            bar: getComputedStyle(document.querySelector(".phone-bar")).display,
+            fade: parseFloat(fade.height), pad: parseFloat(getComputedStyle(log).paddingTop), first,
+            through: fade.pointerEvents,
+          };
+        });
+        ok("with Computer Use off the task's log takes over 55% of an 844px phone, and its first line sits below the faded top edge",
+          space.share >= 0.55 && space.bar === "none" && space.fade > 0 && space.first >= space.fade &&
+          space.pad >= space.fade && space.through === "none" && !phone.faults.length, JSON.stringify({ space, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "on an iPhone the screen holds still sideways, lines up on one rail, and makes room for the keyboard", async () => {
+      const long = `https://example.com/${"a".repeat(120)}`;
+      const say = (text) => ({ role: "assistant", text, at: NOW });
+      const wide = say(`주소: ${long}\n\n코드 \`${"x".repeat(90)}\` 를 보세요.\n\n\`\`\`sh\n${"echo wide ".repeat(30)}\n\`\`\``);
+      for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
+        const phone = await appPhone(browser, { bundle, viewport });
+        const { page, answer } = phone;
+        const at = `${viewport.width}px`;
+        const pane = { ...running(12), instructKey: "ik-12",
+          review: { title: "You have 2 orchestration messages. Run `zerocode-orc check`.", latest: "", seat: "work-term-12", at: NOW } };
+        const fits = () => page.evaluate(() => ({ doc: document.documentElement.scrollWidth, body: document.body.scrollWidth, wide: innerWidth }));
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, [pane]), workVersion: 2, canReview: true, canInstruct: true });
+          const title = await page.locator(".work-card strong").first().textContent();
+          ok(`an orchestration notice is no title: the row reads its agent and task (${at})`, title === "codex · t-12", title);
+          let fit = await fits();
+          ok(`the work list stays inside the screen (${at})`, fit.doc <= fit.wide && fit.body <= fit.wide, JSON.stringify(fit));
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, { seat: pane.review.seat, page: { events: [
+            { role: "user", text: "보여 줘", at: NOW }, wide, { role: "tool", tool: "Read", text: "read", at: NOW },
+            { role: "tool", tool: "Grep", text: "grep", at: NOW }, say("끝"),
+          ], live: [], start: 0, next: 5, more: false, folded: false } });
+          const log = page.locator(".work-detail .work-log");
+          const shot = async (name) => {
+            if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, `phone-detail-${name}-${viewport.width}.png`) });
+          };
+          await shot("rest");
+          const sideways = await log.evaluate((el) => {
+            const edge = el.getBoundingClientRect().right;
+            const over = [...el.querySelectorAll("*")].filter((one) => one.getBoundingClientRect().right > edge + 0.5 && !one.closest("pre"))
+              .map((one) => `${one.tagName.toLowerCase()}.${[...one.classList].join(".")}`);
+            el.scrollLeft = 80;
+            return { wide: el.scrollWidth, inner: el.clientWidth, left: el.scrollLeft, over: [...new Set(over)] };
+          });
+          fit = await fits();
+          ok(`a long address, a long code pill and a wide block never make the log scroll sideways (${at})`,
+            sideways.wide <= sideways.inner && sideways.left === 0 && fit.doc <= fit.wide && fit.body <= fit.wide,
+            JSON.stringify({ sideways, fit }));
+          const pre = await log.locator(".work-code-block pre").evaluate((el) => ({ wide: el.scrollWidth, inner: el.clientWidth }));
+          ok(`only the fenced block scrolls sideways, inside itself (${at})`, pre.wide > pre.inner, JSON.stringify(pre));
+          const rails = await page.evaluate(() => [".work-detail .work-head", ".work-detail .work-tabs", ".work-detail .work-compose"]
+            .map((one) => {
+              const box = document.querySelector(one).getBoundingClientRect();
+              return [box.left, box.right];
+            }));
+          const icons = await page.evaluate(() => {
+            const head = document.querySelector(".work-detail .work-head").getBoundingClientRect();
+            const last = document.querySelector(".work-detail .work-head > .work-icon:last-child").getBoundingClientRect();
+            return { head: head.right, icon: last.right };
+          });
+          ok(`the header, the tabs and the composer share one left and one right edge, the settings inside it (${at})`,
+            rails.every(([left, right]) => Math.abs(left - rails[0][0]) <= 1 && Math.abs(right - rails[0][1]) <= 1) &&
+            icons.icon <= icons.head + 0.5, JSON.stringify({ rails, icons }));
+          const input = page.locator(".work-detail .work-editor input");
+          await input.focus();
+          // The app's frame shrinks the page with the keyboard, so the
+          // composer's focus folds the page before any shrink is seen.
+          const unmoved = await page.evaluate(() =>
+            document.body.classList.contains("kb-open") && visualViewport.height === innerHeight);
+          const short = Math.round(viewport.height * 0.55);
+          await page.setViewportSize({ width: viewport.width, height: short });
+          await page.waitForFunction((tall) => {
+            const scroller = document.querySelector(".work-detail .work-log");
+            return innerHeight === tall && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+          }, short, { timeout: 3000 }).catch(() => {});
+          await shot("keyboard");
+          const open = await page.evaluate(() => {
+            const scroller = document.querySelector(".work-detail .work-log");
+            return {
+              kb: document.body.classList.contains("kb-open"),
+              tabs: getComputedStyle(document.querySelector(".work-detail .work-tabs")).display,
+              hints: getComputedStyle(document.querySelector(".work-detail .work-suggestions")).display,
+              gap: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop,
+              key: document.querySelector(".work-detail .work-editor input").getAttribute("enterkeyhint"),
+              ring: getComputedStyle(document.querySelector(".work-detail .work-editor input")).outlineStyle,
+            };
+          });
+          const typed = await fits();
+          ok(`focus on the composer folds the tabs and hints away with no shrink seen, and the keyboard rising keeps the last line in view, offers Send, rings the pill alone and stays inside the screen (${at})`,
+            unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none" &&
+            typed.doc <= typed.wide && typed.body <= typed.wide, JSON.stringify({ unmoved, ...open, typed }));
+          await input.blur();
+          const held = await page.evaluate(() => document.body.classList.contains("kb-open"));
+          await page.setViewportSize(viewport);
+          await page.waitForFunction(() => !document.body.classList.contains("kb-open"));
+          ok(`the tabs come back once the keyboard has gone, not at the tap that closes it (${at})`, held);
+          await page.evaluate(() => window.zeroideShow("new"));
+          ok(`the drawer's new task leaves the conversation for the list and begins one there (${at})`,
+            await page.locator(".work-list").isVisible() && await page.locator(".work-sheet").isVisible() &&
+            (await page.locator(".work-sheet h2").first().textContent()) === "새 작업");
+          ok(`the page raised no errors (${at})`, !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+
+    await scene(ok, "the composer pill stays unclipped, diffs scroll horizontally inside their card with harmonized tones, and the scroll button sits bottom-right", async () => {
+      const longDiff = {
+        file: "crates/zerocode-shell/src/mobile_diff_demo.rs",
+        lines: [
+          { kind: "ctx", old: 41, new: 41, text: "pub fn format_mobile_composer(layout: &ComposerLayout) -> Result<String, LayoutError> {" },
+          { kind: "del", old: 42, text: "    let inset = layout.padding_inline.unwrap_or(4); // clips curved left edge on narrow viewports;" },
+          { kind: "add", new: 42, text: "    let inset = layout.padding_inline.unwrap_or(16).max(layout.send_inset_px + 12);" },
+          { kind: "add", new: 43, text: "    ensure_within_viewport(layout.editor_left, layout.editor_right, layout.viewport_width)?;" },
+          { kind: "ctx", old: 43, new: 44, text: "    Ok(format!(\"inset={}px\", inset))" },
+          { kind: "ctx", old: 44, new: 45, text: "}" },
+        ],
+      };
+      const filler = Array.from({ length: 14 }, (_, i) => ({ role: "assistant", text: `${i + 1}번째 작업 로그 항목입니다.`, at: NOW }));
+      for (const colorScheme of ["light", "dark"]) {
+        const viewport = { width: 390, height: 844 };
+        const phone = await appPhone(browser, { bundle, viewport, colorScheme });
+        const { page, answer } = phone;
+        const pane = { ...keyed(running(12)), review: { title: "모바일 diff 및 입력창 점검", latest: "", seat: "work-term-12", at: NOW } };
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true });
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, {
+            seat: pane.review.seat,
+            page: {
+              events: [
+                { role: "user", text: "모바일 입력창과 diff 색상을 정리해 줘", at: NOW },
+                { role: "assistant", text: "입력창 여백과 diff 줄바꿈을 수정했습니다.", at: NOW },
+                { role: "tool", tool: "Edit", text: "updated mobile_diff_demo.rs", at: NOW, edits: [longDiff] },
+                ...filler,
+              ],
+              live: [], start: 0, next: 17, more: false, folded: false,
+            },
+          });
+          const log = page.locator(".work-detail .work-log");
+          const down = page.locator(".work-detail .work-new");
+          await log.locator("details.work-tool summary").first().click();
+          await log.evaluate((el) => { el.scrollTop = 0; });
+          await down.waitFor({ state: "visible", timeout: 2000 });
+
+          const measured = await page.evaluate(() => {
+            const editor = document.querySelector(".work-detail .work-editor");
+            const send = document.querySelector(".work-detail .work-editor .work-send");
+            const scroller = document.querySelector(".work-detail .work-log");
+            const file = document.querySelector(".work-detail .work-file");
+            const add = document.querySelector('.work-detail .work-diff[data-kind="add"]');
+            const del = document.querySelector('.work-detail .work-diff[data-kind="del"]');
+            const btn = document.querySelector(".work-detail .work-new");
+            const eRect = editor.getBoundingClientRect();
+            const sRect = send.getBoundingClientRect();
+            const bRect = btn.getBoundingClientRect();
+            const eStyle = getComputedStyle(editor);
+            const aStyle = getComputedStyle(add);
+            const dStyle = getComputedStyle(del);
+            return {
+              viewportWidth: innerWidth,
+              editor: {
+                left: eRect.left, right: eRect.right,
+                padLeft: parseFloat(eStyle.paddingLeft),
+                padRight: parseFloat(eStyle.paddingRight),
+                sendInside: sRect.left >= eRect.left && sRect.right <= eRect.right && sRect.top >= eRect.top && sRect.bottom <= eRect.bottom,
+              },
+              log: { scrollWidth: scroller.scrollWidth, clientWidth: scroller.clientWidth },
+              file: { scrollWidth: file.scrollWidth, clientWidth: file.clientWidth },
+              diff: {
+                whiteSpace: aStyle.whiteSpace,
+                overflowWrap: aStyle.overflowWrap,
+                addBg: aStyle.backgroundColor,
+                addColor: aStyle.color,
+                delBg: dStyle.backgroundColor,
+                delColor: dStyle.color,
+              },
+              down: { left: bRect.left, right: bRect.right, bottom: bRect.bottom },
+            };
+          });
+
+          const wantColors = colorScheme === "light"
+            ? { addBg: "rgba(45, 118, 78, 0.09)", addColor: "rgb(31, 91, 58)", delBg: "rgba(180, 62, 54, 0.09)", delColor: "rgb(154, 47, 40)" }
+            : { addBg: "rgba(74, 189, 126, 0.13)", addColor: "rgb(143, 224, 176)", delBg: "rgba(235, 98, 88, 0.13)", delColor: "rgb(245, 163, 157)" };
+
+          ok(`composer pill fits strictly inside viewport with 16px left inset (${colorScheme})`,
+            measured.editor.left >= 0 && measured.editor.right <= measured.viewportWidth &&
+            measured.editor.padLeft >= 16 && measured.editor.padRight >= 4 && measured.editor.sendInside,
+            JSON.stringify(measured.editor));
+          ok(`diff preserves indentation via white-space: pre inside a scrolling card while work-log stays clipped (${colorScheme})`,
+            measured.diff.whiteSpace === "pre" && measured.diff.overflowWrap === "normal" &&
+            measured.file.scrollWidth > measured.file.clientWidth &&
+            measured.log.scrollWidth <= measured.log.clientWidth,
+            JSON.stringify({ diff: measured.diff, file: measured.file, log: measured.log }));
+          ok(`diff uses harmonized editorial sage and terracotta surfaces (${colorScheme})`,
+            measured.diff.addBg === wantColors.addBg && measured.diff.addColor === wantColors.addColor &&
+            measured.diff.delBg === wantColors.delBg && measured.diff.delColor === wantColors.delColor,
+            JSON.stringify({ got: measured.diff, want: wantColors }));
+          ok(`floating scroll-to-bottom button sits near the right edge out of code center (${colorScheme})`,
+            measured.down.right > measured.viewportWidth * 0.65 && measured.down.right <= measured.viewportWidth,
+            JSON.stringify(measured.down));
+
+          // Verify composer pill stays unclipped when keyboard opens.
+          await page.locator(".work-detail .work-editor input").focus();
+          await page.setViewportSize({ width: 390, height: 480 });
+          const kbEditor = await page.evaluate(() => {
+            const box = document.querySelector(".work-detail .work-editor").getBoundingClientRect();
+            return { kb: document.body.classList.contains("kb-open"), left: box.left, right: box.right, width: innerWidth };
+          });
+          ok(`composer pill stays strictly inside viewport when keyboard opens (${colorScheme})`,
+            kbEditor.kb && kbEditor.left >= 0 && kbEditor.right <= kbEditor.width && !phone.faults.length,
+            JSON.stringify({ kbEditor, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+    });
+
+    await scene(ok, "with Computer Use on, the stop stays above a task whose log still takes over half the phone", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const title = "릴리스 레인의 빌드 캐시가 자주 깨지는 원인을 찾아 고치고 회귀 시험까지 추가하기";
+      const pane = { ...keyed(running(12)), review: { title, latest: "", seat: "work-term-12", at: NOW, model: "claude-opus-5-5" } };
+      const child = { ...running(13), review: { title: "회귀 시험 추가", latest: "", seat: "work-term-13", at: NOW - 1, parent: pane.id } };
+      const links = page.locator(".work-detail .work-links");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...instructList(NOW, [pane, child]), workVersion: 2, canReview: true });
+        await page.locator(".work-card").filter({ hasText: "빌드 캐시" }).click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat,
+          page: { events: [{ role: "assistant", text: "준비됐습니다.", at: NOW }], live: [], start: 0, next: 1, more: false, folded: false } });
+        const space = await page.evaluate(() => {
+          const stop = document.getElementById("phone-cu-stop").getBoundingClientRect();
+          return {
+            share: document.querySelector(".work-detail .work-log").getBoundingClientRect().height / innerHeight,
+            stop: stop.height, inside: stop.top >= 0 && stop.right <= innerWidth,
+          };
+        });
+        ok("the stop keeps a 44px target in reach and the log keeps over 55% of the height beside the composer, under a long title",
+          space.share >= 0.55 && space.stop >= 44 && space.inside && !phone.faults.length, JSON.stringify(space));
+        const targets = await page.evaluate(() => {
+          const size = (where) => {
+            const box = document.querySelector(where)?.getBoundingClientRect();
+            return box ? [Math.round(box.width), Math.round(box.height)] : [0, 0];
+          };
+          return {
+            back: size(".work-back"), gear: size(".work-detail .work-head .work-icon"), headline: size(".work-headline"),
+            input: parseFloat(getComputedStyle(document.querySelector(".work-compose input")).fontSize),
+          };
+        });
+        ok("the task header's back, title and settings are each at least a 44px target, and the field is set at 16px so iOS does not zoom into it",
+          targets.back.every((side) => side >= 44) && targets.gear.every((side) => side >= 44) && targets.headline[1] >= 44 &&
+          targets.input >= 16, JSON.stringify(targets));
+        const folded = await links.evaluate((el) => el.getClientRects().length);
+        await page.locator(".work-title").click();
+        ok("the title opens the task's links, folded away until then",
+          folded === 0 && await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
+          await page.locator(".work-title").getAttribute("aria-expanded") === "true", String(folded));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "the assistant's reply streams in place and its log offers a way down when scrolled up", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "c1", scope: "chat-c", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const read = (page, events, live, status = "working") => answer(endpoint, 200, { ...assistant, page: { next: page, status, skipped: false, live, events } });
+      const log = page.locator(".work-private .work-log");
+      const down = page.locator(".work-private .work-new");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator(".work-nav button").last().click();
+        const turns = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `${i + 1}번째 말입니다.\n\n둘째 문단입니다.` }));
+        await read(12, turns, "답을 쓰는 중입니다.\n\n`코드");
+        await log.evaluate((el) => {
+          window.__turns = [...el.children].slice(0, -1);
+          window.__stream = el.lastElementChild;
+          window.__first = el.lastElementChild.querySelector(".work-prose").firstElementChild;
+          el.scrollTop = 0;
+        });
+        await down.waitFor({ state: "visible", timeout: 2000 });
+        await page.clock.runFor(1200);
+        await read(12, [], "답을 쓰는 중입니다.\n\n`코드` 다음\n\n```js\nlet a");
+        const streamed = await log.evaluate((el) => ({
+          turns: window.__turns.every((one, i) => el.children[i] === one),
+          stream: el.lastElementChild === window.__stream && window.__stream.classList.contains("work-message"),
+          first: window.__stream.querySelector(".work-prose").firstElementChild === window.__first,
+          pills: [...window.__stream.querySelectorAll("code.work-inline-code")].map((one) => one.textContent),
+          raw: /```|`/.test(window.__stream.innerText),
+          top: el.scrollTop,
+        }));
+        ok("the assistant patches its reply in place: earlier turns and the finished paragraph keep their nodes, the open fence shows as code, and a reader scrolled up stays put",
+          streamed.turns && streamed.stream && streamed.first && JSON.stringify(streamed.pills) === '["코드"]' && !streamed.raw &&
+          streamed.top === 0, JSON.stringify(streamed));
+        await page.clock.runFor(1200);
+        await read(13, [{ role: "assistant", text: "답을 다 썼습니다." }], "", "idle");
+        const settled = await log.evaluate((el) => ({
+          turns: window.__turns.every((one, i) => el.children[i] === one),
+          stream: window.__stream.isConnected,
+          count: el.children.length,
+        }));
+        ok("the finished reply takes the stream's place, earlier turns untouched, and the way down counts it",
+          settled.turns && !settled.stream && settled.count === 13 && await down.innerText() === await said(page, "work.unread", { n: 1 }),
+          JSON.stringify(settled));
+        await down.click();
+        ok("the assistant's way down lands on the newest turn and hides", await log.evaluate((el) =>
+          el.scrollHeight - el.clientHeight - el.scrollTop < 2) && await down.isHidden() && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "with the keyboard up at 390×500, one header row and one slim composer leave the log over 340px, in a task and in an empty assistant", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 500 } });
+      const { page, answer } = phone;
+      const pane = { ...keyed(running(12)), review: { title: "빌드 캐시 고치기", latest: "", seat: "work-term-12", at: NOW, model: "claude-opus-5-5" } };
+      const assistant = { key: "c1", scope: "chat-c", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const measure = (where) => page.evaluate((scope) => {
+        const height = (one) => Math.round(document.querySelector(`${scope} ${one}`)?.getBoundingClientRect().height ?? 0);
+        const drawn = (one) => !!document.querySelector(one)?.getClientRects().length;
+        return {
+          kb: document.body.classList.contains("kb-open"), same: visualViewport.height === innerHeight,
+          log: height(".work-log"), editor: height(".work-editor"), head: height(".work-head"),
+          nav: drawn(".work-nav"), row: drawn(".work-target-row"), machine: drawn("#phone-machine"),
+        };
+      }, where);
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true, assistant });
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat, page: { events: [
+          { role: "user", text: "캐시를 고쳐 줘", at: NOW }, { role: "assistant", text: "고쳤습니다.", at: NOW },
+        ], live: [], start: 0, next: 2, more: false, folded: false } });
+        const rest = { ...await measure(".work-detail"), meta: await page.locator(".work-detail .work-meta").innerText() };
+        const shot = (name) => process.env.PHONE_SHOTS && page.screenshot({ path: join(process.env.PHONE_SHOTS, `phone-keyboard-${name}.png`) });
+        await shot("task-rest");
+        await page.locator(".work-detail .work-editor input").focus();
+        const typing = await measure(".work-detail");
+        await shot("task-typing");
+        ok("in a task the header is one row that keeps its details for a screen reader, and focus on the composer, with no shrink, folds the page to leave the log over 340px above one slim row",
+          rest.head <= 48 && rest.editor < 64 && rest.row && !rest.machine && rest.meta.includes("claude-opus-5-5") && rest.meta.includes("site-12") &&
+          typing.kb && typing.same && typing.log >= 340 && typing.editor < 64 && !typing.row && !typing.machine,
+          JSON.stringify({ rest, typing }));
+        await page.locator(".work-detail .work-editor input").blur();
+        ok("leaving the composer with no shrink unfolds the page", !(await measure(".work-detail")).kb);
+        await page.locator(".work-detail .work-editor input").focus();
+        const held = await page.locator(".work-detail .work-log").evaluate((log) => {
+          // A press on the conversation that takes the focus and sends no click, as a phone's long press does.
+          log.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          document.activeElement.blur();
+          log.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+          return document.body.classList.contains("kb-open");
+        });
+        await page.clock.runFor(600);
+        const after = await measure(".work-detail");
+        const tabs = await page.locator(".work-detail .work-tabs").isVisible();
+        ok("a press that takes the focus and never clicks still unfolds the page once it lets go",
+          held && !after.kb && tabs, JSON.stringify({ held, after, tabs }));
+        await page.locator(".work-back").click();
+        await page.locator(".work-nav button").last().click();
+        await answer("/api/assistant", 200, { ...assistant, page: null });
+        await shot("assistant-rest");
+        await page.locator(".work-private .work-editor .work-entry").focus();
+        const empty = await measure(".work-private");
+        await shot("assistant-typing");
+        const down = await page.locator(".work-private .work-log").evaluate((log) => {
+          // A greeting taller than the room the keyboard leaves, scrolled to its top.
+          log.style.paddingBottom = "600px";
+          log.scrollTop = 0;
+          log.dispatchEvent(new Event("scroll"));
+          const hidden = log.parentElement.querySelector(".work-new").hidden;
+          log.style.paddingBottom = "";
+          return { hidden, orb: !!log.querySelector(".work-orb")?.getClientRects().length };
+        });
+        ok("in an empty assistant, focus on the composer folds the dock and the mark away, offers no way down over the greeting, and keeps the log over 340px above one slim row",
+          empty.kb && empty.same && !empty.nav && !empty.machine && empty.log >= 340 && empty.editor < 64 && down.hidden && !down.orb &&
+          !phone.faults.length, JSON.stringify({ empty, down, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "timeline follows a session even if its pane status stays unchanged", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, sent, answer } = phone;
@@ -2168,6 +2779,101 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "an unchanged work list keeps its cards; the timeline reads three histories at a time and forgets a closed pane", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const path = "/api/panes/history";
+      const review = (n, latest = "검토 중") => ({ ...running(30 + n), review: { title: `작업 ${n}`, latest, seat: `seat-${n}`, at: NOW } });
+      const board = (panes) => ({ ...listOf(NOW, false, panes), workVersion: 2, canReview: true });
+      const waiting = () => page.evaluate((want) =>
+        window.__sent.filter((one) => one.path === want && !one.answered).map((one) => one.body), path);
+      const settles = (left) => page.waitForFunction(([want, count]) =>
+        window.__sent.filter((one) => one.path === want && !one.answered).length === count, [path, left], { timeout: 3000 });
+      // Answers the oldest read still waiting, with its own pane's seat.
+      const reply = async (next, text) => {
+        await page.evaluate(([want, at, said]) => {
+          const one = window.__sent.find((message) => message.path === want && !message.answered);
+          one.answered = true;
+          const events = said ? [{ role: "assistant", text: `${said} ${one.body.pane}`, at: 1_800_000_000_000 + at }] : [];
+          window.zeroideReply(one.id, 200, { seat: one.body.seat, page: { events, live: [], next: at, start: 0, folded: false, more: false } });
+        }, [path, next, text]);
+        await page.clock.runFor(1);
+      };
+      // Answers `count` reads as they come; the most that waited at once and the bodies asked.
+      const drain = async (count, next, text) => {
+        let most = 0;
+        const asked = [];
+        for (let done = 1; done <= count; done++) {
+          const open = await waiting();
+          most = Math.max(most, open.length);
+          asked.push(open[0]);
+          await reply(next, text);
+          await settles(Math.min(3, count - done));
+        }
+        return { most, asked };
+      };
+      const all = [1, 2, 3, 4, 5].map((n) => review(n));
+      const changed = [review(1, "테스트 통과"), ...all.slice(1)];
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board(all));
+        await page.evaluate(() => { window.__cards = [...document.querySelectorAll(".work-card")]; });
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(all));
+        const kept = await page.evaluate(() => {
+          const cards = [...document.querySelectorAll(".work-card")];
+          return { count: cards.length, same: cards.length === window.__cards.length && cards.every((one, at) => one === window.__cards[at]) };
+        });
+        ok("an unchanged list keeps every work card as the same node", kept.count === 5 && kept.same, JSON.stringify(kept));
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        const summary = await page.locator(".work-card").filter({ hasText: "작업 1" }).locator(".work-summary").innerText();
+        ok("a changed pane redraws its card at once", summary === "테스트 통과", summary);
+
+        await page.locator(".work-tabs button").last().click();
+        await settles(3);
+        const first = await drain(5, 7, "완료");
+        const feed = await page.locator(".work-items").innerText();
+        ok("the timeline reads five histories with three at a time at most, and shows each once",
+          first.most === 3 && first.asked.length === 5 && first.asked.every((body) => body.after === undefined) &&
+            [31, 32, 33, 34, 35].every((n) => (feed.match(new RegExp(`완료 term-${n}`, "g")) || []).length === 1),
+          JSON.stringify({ most: first.most, asked: first.asked, feed }));
+
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed.slice(0, 4)));
+        await settles(3);
+        await drain(4, 7);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        await settles(3);
+        const back = await drain(5, 7);
+        const returned = back.asked.find((body) => body.pane === "term-35");
+        ok("a pane gone from the list loses its history: back again, it is read from the start, the others from their cursor",
+          returned && returned.after === undefined && back.asked.filter((body) => body.pane !== "term-35").every((body) => body.after === 7) &&
+            back.most === 3, JSON.stringify(back.asked));
+
+        // Leaving the timeline and coming back while three reads still wait
+        // starts no more: the three count against the next read too.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        await settles(3);
+        await page.locator(".work-tabs button").first().click();
+        await page.locator(".work-tabs button").last().click();
+        await page.clock.runFor(1);
+        const after = (await waiting()).length;
+        ok("a timeline left and opened again with three reads waiting asks for none more", after === 3, String(after));
+        await drain(3, 7);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        await settles(3);
+        const again = await drain(5, 8, "다시");
+        const refilled = await page.locator(".work-items").innerText();
+        ok("once those are answered, the next list fills the timeline three reads at a time",
+          again.most === 3 && [31, 32, 33, 34, 35].every((n) => refilled.includes(`다시 term-${n}`)) &&
+            !phone.faults.length, JSON.stringify({ most: again.most, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "paired assistant: verified speech, one contact, one delegation and a provider switch", async () => {
       const phone = await appPhone(browser, { bundle, colorScheme: "dark" });
       const { page, answer, sent } = phone;
@@ -2183,10 +2889,10 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, board(assistant));
         await page.locator(".work-nav button").last().click();
         await answer(endpoint, 200, {...assistant,page:null});
-        await page.locator(".work-voice").click();
+        await page.getByRole("button", { name: await said(page, "assistant.voice"), exact: true }).click();
         await page.locator(".work-sheet .work-primary").click();
         await answer("listen",200,{text:"카페에 자리가 있는지 알고 싶어"});
-        const editor = page.locator(".work-private input");
+        const editor = page.locator(".work-private .work-editor .work-entry");
         ok("the microphone yields an editable draft, never an automatic send",
           (await editor.inputValue()).includes("카페") && !(await actions("send")).length);
         await page.locator(".work-send").click();
@@ -2239,6 +2945,223 @@ export async function testPhonePage(browser, ok) {
     });
 
 
+    await scene(ok, "the phone's own assistant: a switch from the PC, a reply with the PC out of reach, a phone tool shown, and a call placed only on a press", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null };
+      // The phone's binding carries its table of tools, each with its words.
+      const tools = [{ group: "comms", tools: [
+        { wire: "contact_pick", group: "comms", tier: 2, label: "tool.name.contact_pick", progress: "tool.contact", on: true, available: true },
+        { wire: "phone_dial", group: "comms", tier: 3, label: "tool.name.phone_dial", progress: "tool.dial", on: true, available: true },
+      ] }];
+      const mine = { direct: true, providers, key: "d1", scope: "phone-chat", agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, tools };
+      // A dial's card as the phone's table sends it (assistant_tools_test pins the shape).
+      const dialCard = { tool: "phone_dial", label: "tool.name.phone_dial", ask: "tool.ask", icon: "call", tier: 3 };
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const pageOf = (next, events, status, extra = {}) => ({ next, events, status, skipped: false, live: "", ...extra });
+      const card = page.locator(".work-private .work-ask");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...pc, page: pageOf(0, [], "idle") });
+        ok("a PC binding reads as before, with no wait the PC would refuse", !("waitMs" in (await actions("read"))[0].body));
+        ok("a PC assistant offers no model or effort pill", await page.locator(".work-private .work-options").isHidden());
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        const select = (await actions("select")).at(-1);
+        ok("picking a phone provider is a select with the PC's key", select.body.key === "pc1" && select.body.agent === "direct:openrouter");
+        await answer(endpoint, 200, { direct: true, key: "d1", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine, pcOffline: true });
+        const input = page.locator(".work-private .work-editor .work-entry");
+        await input.fill("카페에 전화해 줘");
+        ok("with the PC out of reach the page says so and the phone's assistant still takes a message",
+          await page.locator("#phone-list-error").isVisible() && await page.locator(".work-private .work-send").isEnabled());
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [{ role: "user", text: "카페에 전화해 줘" }], "working", { tool: "contact_pick" }) });
+        const reads = await actions("read");
+        ok("a read on the phone's assistant waits for the next piece and carries the new key",
+          reads.at(-1).body.waitMs === 120 && reads.at(-1).body.key === "d2", JSON.stringify(reads.at(-1)));
+        ok("the phone tool at work shows as a pill in the reply's place",
+          (await page.locator(".work-stream .work-tool-pill").innerText()) === "연락처를 고르는 중…");
+        const stops = (await sent()).filter((m) => m.path === "cancel").length;
+        await page.clock.runFor(16);
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [], "asking", {
+          pendingAction: { actionId: "a1", ...dialCard, target: "2025550101", name: "Example Cafe", reason: "자리 문의" },
+        }) });
+        const shown = await card.innerText();
+        ok("a call the assistant asks for waits on a card with its number, its name and why",
+          shown.includes("Example Cafe · 2025550101") && shown.includes("자리 문의") && shown.includes("실행") && shown.includes("취소") &&
+          !(await page.locator(".work-private").innerText()).includes("비서 대화에서는 승인할 수 없습니다"), shown);
+        ok("the card dials nothing and stops nothing, so the picked number stays the phone's",
+          !(await sent()).some((m) => m.path === "dial") && (await sent()).filter((m) => m.path === "cancel").length === stops);
+        await card.locator(".work-primary").click();
+        const confirms = await actions("confirmTool");
+        ok("the press sends one confirmation for this card and key", confirms.length === 1 &&
+          confirms[0].body.actionId === "a1" && confirms[0].body.key === "d2", JSON.stringify(confirms));
+        await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(2, [{ role: "assistant", text: "다시 확인할게요." }], "asking", {
+          pendingAction: { actionId: "a2", ...dialCard, target: "2025550101", reason: "" },
+        }) });
+        ok("a new card replaces the one pressed", (await card.count()) === 1 && (await card.innerText()).includes("2025550101") &&
+          !(await card.innerText()).includes("Example Cafe"));
+        await card.locator(".work-choice").click();
+        const cancels = await actions("cancelTool");
+        ok("cancel sends the card's own refusal and no confirmation", cancels.length === 1 && cancels[0].body.actionId === "a2" &&
+          (await actions("confirmTool")).length === 1);
+        await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(3, [{ role: "assistant", text: "전화를 걸지 않았습니다." }], "idle") });
+        ok("the card goes once the turn ends, and the page raised no errors",
+          (await card.count()) === 0 && (await page.locator(".work-private").innerText()).includes("전화를 걸지 않았습니다.") &&
+          !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "live voice on the phone's own assistant reads a streamed reply as it arrives, and the app's drawer moves the page", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const mine = { direct: true, providers: [{ id: "direct:gemini", name: "Gemini" }], key: "g1", scope: "phone-chat",
+        agent: "direct:gemini", voice: null, inCall: false, hasCall: false };
+      const of = async (path) => (await sent()).filter((m) => m.path === path);
+      const actions = async (name) => (await of(endpoint)).filter((m) => m.body.action === name);
+      const talk = page.locator(".work-live-voice");
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
+        ok("with no PC the page opens on the assistant, with nowhere else to go",
+          await page.locator(".work-private").isVisible() && (await page.locator(".work-nav").count()) === 0);
+        await page.evaluate(() => window.zeroideShow("list"));
+        ok("the drawer cannot show a PC list there is not", (await page.locator(".work-private").count()) === 1);
+        await answer(endpoint, 200, { ...mine, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: "오늘 일정 알려 줘" });
+        const sends = await actions("send");
+        ok("what live voice hears goes to the phone's assistant", sends.length === 1 && sends[0].body.key === "g1");
+        await answer(endpoint, 200, { direct: true, key: "g2", scope: "phone-chat", agent: "direct:gemini" });
+        await answer(endpoint, 200, { ...mine, key: "g2", page: { next: 1, events: [{ role: "user", text: "오늘 일정 알려 줘" }],
+          status: "working", skipped: false, live: "네, 오늘 일정을 바로 확인해 드릴게요. 잠시만" } });
+        ok("its reply is read aloud from the first sentence while it streams",
+          JSON.stringify((await of("speak")).map((m) => m.body.text)) === '["네, 오늘 일정을 바로 확인해 드릴게요."]');
+        const reads = (await actions("read")).length;
+        await page.clock.runFor(16);
+        ok("the next piece is asked for at once, the phone holding the read",
+          (await actions("read")).length === reads + 1 && (await actions("read")).at(-1).body.waitMs === 120);
+        ok("the standalone page raised no errors", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "the phone's own assistant picks its model and effort from a pill, and a reply eases in under a breathing dot", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const options = { model: "claude-opus-5-5", models: ["claude-opus-5-5", "claude-sonnet-5-5"], effort: "auto",
+        efforts: ["low", "medium", "high", "xhigh"] };
+      const mine = { direct: true, providers: [{ id: "direct:anthropic", name: "Claude" }], key: "c1", scope: "phone-chat",
+        agent: "direct:anthropic", voice: null, inCall: false, hasCall: false, ...options };
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const pill = page.locator(".work-private .work-options");
+      const prose = page.locator(".work-private .work-stream .work-prose");
+      const shots = process.env.PHONE_SHOTS;
+      const shoot = async (name) => {
+        if (!shots) return;
+        for (const colorScheme of ["dark", "light"]) {
+          await page.emulateMedia({ colorScheme });
+          // A sheet rises on the page's own clock: let it land first.
+          await page.waitForTimeout(400);
+          await page.screenshot({ path: join(shots, `dot-${name}-${colorScheme}.png`) });
+        }
+        await page.emulateMedia({ colorScheme: "no-preference" });
+      };
+      const user = { role: "user", text: "이번 주 일정을 정리해 줘" };
+      const first = "이번 주 일정을 정리했습니다.";
+      const whole = `${first} 월요일에는 설계 검토가 있고, 수요일에는 배포 점검, 금요일에는 회고가 잡혀 있습니다.\n\n- 월요일 10시 설계 검토\n- 수요일 14시 배포 점검`;
+      const extra = "금요일 회고는 30분입니다.";
+      const working = (live, events = []) => ({ ...mine, key: "c2", page: { next: 1, events, status: "working", skipped: false, live } });
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
+        await answer(endpoint, 200, { ...mine, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+        const box = await pill.boundingBox();
+        ok("the phone's assistant shows one compact model · effort pill over its composer, a 44px target",
+          (await pill.innerText()).trim() === "claude-opus-5-5 · 자동" && box.height >= 44 &&
+          (await pill.getAttribute("aria-label")) === "모델 · 추론 노력: claude-opus-5-5 · 자동", JSON.stringify(box));
+        await page.evaluate(() => { window.__log = document.querySelector(".work-private .work-log"); });
+        await pill.click();
+        const sheet = page.locator(".work-sheet");
+        const before = await sheet.innerText();
+        const listed = await actions("options");
+        ok("the pill opens its sheet at once and asks the phone what it offers now, with the conversation's key",
+          listed.length === 1 && listed[0].body.key === "c1" && before.includes("claude-sonnet-5-5") && !before.includes("claude-listed-1"),
+          JSON.stringify(listed));
+        await answer(endpoint, 200, { ...mine, models: [...options.models, "claude-listed-1"], page: null });
+        const offered = await sheet.innerText();
+        ok("its sheet lists the models it read live and every effort the road takes",
+          ["claude-listed-1", "claude-sonnet-5-5", "추론 노력", "자동", "낮음", "보통", "높음", "최대"].every((one) => offered.includes(one)), offered);
+        await shoot("options-sheet");
+        await sheet.locator(".work-choice").filter({ hasText: "높음" }).click();
+        const set = (await actions("setOptions")).at(-1);
+        ok("a pick is one setOptions with the key and only what changed",
+          set.body.key === "c1" && set.body.effort === "high" && !("model" in set.body), JSON.stringify(set.body));
+        mine.effort = "high";
+        await answer(endpoint, 200, { ...mine, page: null });
+        ok("the pill shows the pick, and the conversation's log is the same node",
+          (await pill.innerText()).trim() === "claude-opus-5-5 · 높음" &&
+          await page.evaluate(() => window.__log === document.querySelector(".work-private .work-log")));
+
+        await page.locator(".work-private .work-editor .work-entry").fill(user.text);
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { direct: true, key: "c2", scope: "phone-chat", agent: "direct:anthropic", ...options });
+        await answer(endpoint, 200, working(first, [user]));
+        const opening = (await prose.innerText()).trim();
+        await page.clock.runFor(16 * 10);
+        ok("a reply's first words ease in where the thinking line stood",
+          opening.length < first.length && (await prose.innerText()).trim() === first, opening);
+        await answer(endpoint, 200, working(whole));
+        const held = (await prose.innerText()).trim();
+        await page.clock.runFor(16);
+        const one = (await prose.innerText()).trim();
+        await page.clock.runFor(16 * 4);
+        const more = (await prose.innerText()).trim();
+        const live = await page.evaluate(() => {
+          const box = document.querySelector(".work-private .work-stream .work-prose");
+          const mark = getComputedStyle(box.lastElementChild, "::after");
+          const log = document.querySelector(".work-private .work-log");
+          return { streaming: box.classList.contains("work-streaming"), mark: mark.animationName,
+            wide: log.scrollWidth - log.clientWidth, page: document.scrollingElement.scrollWidth };
+        });
+        await page.clock.runFor(16 * 60);
+        const full = (await prose.innerText()).trim();
+        ok("a longer read eases in a few characters a frame instead of jumping, then is written out whole",
+          held.startsWith(first) && held.length <= first.length + 10 && one.length > held.length && more.length > one.length &&
+          full.length > more.length && full.includes("수요일 14시 배포 점검"),
+          JSON.stringify({ first: first.length, held: held.length, one: one.length, more: more.length, full: full.length }));
+        ok("while it writes, the live tail breathes a dot and nothing scrolls sideways",
+          live.streaming && live.mark === "dot-breathe" && live.wide <= 0 && live.page <= 390, JSON.stringify(live));
+        await answer(endpoint, 200, working(`${whole}\n\n${extra}`));
+        await page.clock.runFor(16);
+        const behind = await prose.innerText();
+        await shoot("streaming");
+        await answer(endpoint, 200, { ...mine, key: "c2", page: { next: 2, events: [{ role: "assistant", text: `${whole}\n\n${extra}` }],
+          status: "idle", skipped: false, live: "" } });
+        const settled = await page.locator(".work-private .work-log").innerText();
+        ok("a reply that settles while the view is behind shows whole at once, with no dot left breathing",
+          !behind.includes(extra) && settled.includes(extra) && await page.locator(".work-private .work-streaming").count() === 0,
+          JSON.stringify({ behind, settled }));
+        if (shots) {
+          await page.getByRole("button", { name: "휴대폰 접근 관리" }).click({ timeout: 2000 });
+          await page.locator('.work-sheet [role="switch"]').first().click();
+          await shoot("access-sheet");
+        }
+        ok("the pill and the streaming raised no page errors", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "phone features stay with a single assistant and require an explicit send", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, answer, sent } = phone;
@@ -2247,10 +3170,9 @@ export async function testPhonePage(browser, ok) {
       ] };
       const board = (info) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: info });
       const editor = page.locator(".work-private .work-editor");
-      const gear = page.locator(".work-private header .work-icon");
+      const gear = page.getByRole("button", { name: await said(page, "device.settings"), exact: true });
       const open = () => editor.locator(".work-icon").first().click();
       const option = (label) => page.locator(".work-sheet .work-choice").filter({ hasText: label }).first();
-      const onlyOnce = () => page.locator(".work-sheet .work-primary").click();
       const image = "/9j/AAAA";
       const sentMessages = async () => (await sent()).filter((m) => m.path === "/api/assistant" && m.body.action === "send");
       try {
@@ -2260,9 +3182,9 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/assistant", 200, { ...assistant, page: null });
         await gear.click();
         const switches = page.locator('.work-sheet [role="switch"]');
-        ok("seven phone features start in ask-each-time mode", await switches.count() === 7 &&
-          await page.locator('.work-sheet [aria-checked=true]').count() === 0);
-        await option("사진 선택").click();
+        ok("one switch replaces seven tips and starts off for an older PC", await switches.count() === 1 &&
+          await switches.getAttribute("aria-checked") === "false");
+        await switches.click();
         await page.locator(".work-sheet .work-icon").click();
         await open();
         await option("사진 선택").click();
@@ -2272,11 +3194,10 @@ export async function testPhonePage(browser, ok) {
           !(await sentMessages()).length && await editor.locator(".work-send").isDisabled());
         await open();
         await option("현재 위치").click();
-        await onlyOnce();
         await answer("location", 200, "0.000, 0.000");
-        ok("only the editable draft contains the chosen location", (await editor.locator("input").inputValue()).includes("0.000") &&
+        ok("only the editable draft contains the chosen location", (await editor.locator(".work-entry").inputValue()).includes("0.000") &&
           !(await sentMessages()).length);
-        await editor.locator("input").fill("사진을 확인해 줘");
+        await editor.locator(".work-entry").fill("사진을 확인해 줘");
         await editor.locator(".work-send").click();
         const messages = await sentMessages();
         ok("one approved photo goes to its own assistant without discarded coordinates", messages.length === 1 &&
@@ -2287,9 +3208,403 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, board({ ...assistant, agent: "second", key: "two", scope: "different" }));
         await gear.click();
         ok("an assistant switch clears photo, draft and all feature choices", await preview.count() === 0 &&
-          await editor.locator("input").inputValue() === "" && await page.locator('.work-sheet [aria-checked=true]').count() === 0 &&
+          await editor.locator(".work-entry").inputValue() === "" && await page.locator('.work-sheet [aria-checked=true]').count() === 0 &&
           !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
+    });
+
+    await scene(ok, "one mobile grant, local sign-in, speech captions and draft-only shortcuts", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const messages = async (path) => (await sent()).filter((one) => one.path === path);
+      const sends = async () => (await messages(endpoint)).filter((one) => one.body.action === "send");
+      const agent = { id: "direct:openai", name: "OpenAI" };
+      const assistant = { key: "device", scope: "mine", agent: agent.id, providers: [agent], direct: true, automation: true,
+        tools: [{ group: "schedule", tools: [
+          { wire: "calendar_list_today", label: "tool.name.calendar_list_today", available: true, on: true,
+            draft: "tool.draft.calendar_list_today", icon: "calendar", tier: 1 },
+          { wire: "maps_navigate", label: "tool.name.maps_navigate", available: true, on: false,
+            draft: "tool.draft.maps_navigate", icon: "pin", tier: 2 },
+        ] }] };
+      const board = { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: true, canAnswer: true,
+        canStart: true, canReview: true, canInstruct: true, assistant };
+      const entry = page.locator(".work-private .work-editor .work-entry");
+      const caption = page.locator(".work-caption");
+      const control = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      try {
+        await answer("/api/status", 200, { name: "PC", appProtocol: 1 });
+        await answer("/api/panes", 200, { ...board, assistant: null, mobileAccess: false });
+        await page.locator(".work-nav button").last().click();
+        await (await control("assistant.accounts")).click();
+        const accounts = await messages("accounts");
+        ok("no PC permission needed to open the native sign-in sheet, with no secret or endpoint in the message",
+          accounts.length === 1 && accounts[0].method === "DEVICE" && accounts[0].body === null &&
+          !(await messages(endpoint)).length, JSON.stringify(accounts));
+        await answer("accounts", 200, null);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board);
+        await answer(endpoint, 200, { ...assistant, page: null });
+        await (await control("tool.name.calendar_list_today")).click();
+        ok("only usable shortcuts appear and a tap prepares words without any tool or send",
+          await entry.inputValue() === await said(page, "tool.draft.calendar_list_today") &&
+          await page.locator(".work-choices button").count() === 1 && !(await sends()).length && !(await messages("today")).length);
+        await entry.fill("한 줄");
+        const line = await entry.evaluate((el) => el.getBoundingClientRect().height);
+        await entry.fill("회의 자료를 정리해 주세요.\n" + "결정 사항과 담당자를 알려 주세요. ".repeat(20));
+        const wrapped = await entry.evaluate((el) => ({
+          height: el.getBoundingClientRect().height, scroll: el.scrollHeight > el.clientHeight,
+          noHorizontal: el.scrollWidth <= el.clientWidth, value: el.value,
+        }));
+        ok("a long draft wraps, stays bounded and keeps pasted lines separated without an implicit send",
+          wrapped.height > line && wrapped.scroll && wrapped.noHorizontal && !wrapped.value.includes("\n") &&
+          wrapped.value.includes("주세요. 결정") && !(await sends()).length, JSON.stringify({ ...wrapped, value: undefined }));
+        await entry.fill("");
+        await (await control("assistant.voice")).click();
+        await page.waitForFunction(() => window.__sent.some((one) => one.path === "listen"));
+        const listen = (await messages("listen"))[0];
+        const preview = (partial) => page.evaluate(({ id, partial }) => window.zeroideReply(id, 102, { partial }),
+          { id: listen.id, partial });
+        await preview("<b>아직</b>");
+        ok("the grant skips repeat tips and interim words are plain local text, never a draft or message",
+          !await page.locator("dialog").count() && await caption.innerText() === "<b>아직</b>" &&
+          !(await caption.locator("b").count()) && !(await entry.inputValue()) && !(await sends()).length);
+        await preview("완성 전 문장");
+        await answer("listen", 200, { text: "완성된 문장" });
+        await preview("늦은 자막");
+        ok("the final dictation replaces the caption, remains editable and ignores a late partial",
+          await caption.isHidden() && await caption.textContent() === "" && await entry.inputValue() === "완성된 문장" &&
+          !(await sends()).length);
+        await entry.fill("");
+        await page.locator(".work-live-voice").click();
+        await page.waitForFunction(() => window.__sent.filter((one) => one.path === "listen").length === 2);
+        const voice = (await messages("listen"))[1];
+        await page.evaluate((id) => window.zeroideReply(id, 102, { partial: "중간" }), voice.id);
+        ok("live voice has one Stop and waits for the final result before sending",
+          await (await control("assistant.stop")).count() === 1 && await caption.innerText() === "중간" && !(await sends()).length);
+        await answer("listen", 200, { text: "확정된 요청" });
+        await answer(endpoint, 200, { ...assistant, key: "next" });
+        await answer(endpoint, 200, { ...assistant, key: "next", page: {
+          status: "failed", failure: "auth", next: 1, live: "", events: [{ role: "user", text: "확정된 요청" }],
+        } });
+        ok("an expired login ends the mic and offers the local account sheet without replaying speech",
+          (await sends()).length === 1 && (await sends())[0].body.text === "확정된 요청" &&
+          await page.locator(".work-live-voice").getAttribute("aria-pressed") === "false" &&
+          await (await control("assistant.accounts")).isVisible() &&
+          (await page.locator(".work-private").innerText()).includes(await said(page, "assistant.auth")) && !phone.faults.length,
+          JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "live voice keeps one conversation going by voice, and anything else the person does ends it", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "k1", scope: "chat-1", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const of = async (path) => (await sent()).filter((m) => m.path === path);
+      const actions = async (name) => (await of(endpoint)).filter((m) => m.body.action === name);
+      const speech = async () => (await of("speak")).map((m) => m.body.text);
+      const count = (path, n) => page.waitForFunction(([want, size]) =>
+        window.__sent.filter((m) => m.path === want).length === size, [path, n], { timeout: 3000 }).then(() => true, () => false);
+      const turn = (key, next, events, status = "idle", live = "") =>
+        answer(endpoint, 200, { ...assistant, key, page: { next, events, status, skipped: false, live } });
+      const talk = page.locator(".work-live-voice");
+      const editor = page.locator(".work-private .work-editor");
+      const input = editor.locator(".work-entry");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...assistant, page: null });
+        const plus = await editor.locator(".work-icon").first().evaluate((el) => el.querySelector("path").getAttribute("d"));
+        await editor.locator(".work-icon").first().click();
+        const menu = await page.locator(".work-sheet .work-choice").allTextContents();
+        ok("the composer opens phone features from a plus, and that menu holds phone features only",
+          plus === "M5 12h14M12 5v14" && menu.length === 7 && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
+        await page.locator(".work-sheet .work-icon").click();
+        await editor.locator(".work-icon").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: "회의 시간 알려 줘" });
+        ok("with live voice off the microphone still yields an editable draft, never a send",
+          await input.inputValue() === "회의 시간 알려 줘" && !(await actions("send")).length &&
+          await talk.isHidden() && await editor.locator(".work-send").isVisible());
+        await input.fill("");
+        ok("with nothing to send, live voice takes the send button's place, off",
+          await talk.getAttribute("aria-pressed") === "false" && await talk.isEnabled() &&
+          await editor.locator(".work-send").isHidden());
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-live-voice-on-dark.png") });
+        await answer("listen", 200, { text: "오늘 일정 알려 줘" });
+        const first = await actions("send");
+        ok("what live voice hears goes to this conversation without a press", first.length === 1 &&
+          first[0].body.text === "오늘 일정 알려 줘" && first[0].body.key === "k1" && await talk.getAttribute("aria-pressed") === "true",
+          JSON.stringify(first));
+        await answer(endpoint, 200, { ...assistant, key: "k2" });
+        await turn("k2", 1, [{ role: "user", text: "오늘 일정 알려 줘" }], "working", "네, 오늘 일정을 바로 확인해 드릴게요. 잠시만");
+        ok("a reply is read aloud from its first sentence while the PC still writes it",
+          JSON.stringify(await speech()) === '["네, 오늘 일정을 바로 확인해 드릴게요."]', JSON.stringify(await speech()));
+        const reads = (await actions("read")).length;
+        await page.clock.runFor(250);
+        ok("a reply being read aloud is read again after 250 ms", (await actions("read")).length === reads + 1);
+        await turn("k2", 2, [{ role: "assistant",
+          text: "네, 오늘 일정을 바로 확인해 드릴게요. 잠시만요, **세 건**이 [달력](https://example.com/cal)에 있습니다.\n```js\nlet x = 1;\n```" }]);
+        await answer("speak", 200, null);
+        await count("speak", 2);
+        ok("the rest is read sentence by sentence, without code, link addresses or markdown marks",
+          JSON.stringify(await speech()) === JSON.stringify(["네, 오늘 일정을 바로 확인해 드릴게요.", "잠시만요, 세 건이 달력에 있습니다."]),
+          JSON.stringify(await speech()));
+        await answer("speak", 200, null);
+        ok("once the reply is read out, live voice listens again by itself", await count("listen", 3));
+        const cancels = (await of("cancel")).length;
+        await input.fill("직접 쓸게요");
+        ok("typing while live voice listens stops the microphone and turns live voice off",
+          (await of("cancel")).length === cancels + 1 && await talk.getAttribute("aria-pressed") === "false" &&
+          await input.inputValue() === "직접 쓸게요");
+        await answer("listen", 200, { text: "늦게 들린 말" });
+        await answer("cancel", 200, null);
+        ok("an utterance heard after live voice ended is dropped, not sent or written in",
+          (await actions("send")).length === 1 && await input.inputValue() === "직접 쓸게요");
+        await editor.locator(".work-send").click();
+        await answer(endpoint, 200, { ...assistant, key: "k3" });
+        await turn("k3", 4, [{ role: "user", text: "직접 쓸게요" }, { role: "assistant", text: "알겠습니다." }]);
+        ok("a typed message afterwards is neither read aloud nor followed by listening",
+          (await speech()).length === 2 && (await of("listen")).length === 3 && (await actions("send")).length === 2);
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await count("listen", 4);
+        await talk.click();
+        await answer("listen", 204, null);
+        ok("the switch turns live voice off at once and nothing heard is sent",
+          (await of("cancel")).length === cancels + 2 && await talk.getAttribute("aria-pressed") === "false" &&
+          (await actions("send")).length === 2 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a PC out of reach mid-reply ends live voice, and nothing is read or heard when it returns", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "o1", scope: "chat-o", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const board = { ...listOf(NOW, false, []), workVersion: 2, assistant };
+      const of = async (path) => (await sent()).filter((m) => m.path === path);
+      const talk = page.locator(".work-live-voice");
+      const turn = (key, next, events, status) =>
+        answer(endpoint, 200, { ...assistant, key, page: { next, events, status, skipped: false, live: "" } });
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board);
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...assistant, page: null });
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: "날씨 알려 줘" });
+        await answer(endpoint, 200, { ...assistant, key: "o2" });
+        await turn("o2", 1, [{ role: "user", text: "날씨 알려 줘" }], "working");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 503, null);
+        await turn("o2", 1, [], "working");
+        await page.clock.runFor(250);
+        ok("live voice ends once the PC is out of reach", await talk.getAttribute("aria-pressed") === "false");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board);
+        await turn("o1", 2, [{ role: "assistant", text: "오늘은 맑습니다." }], "idle");
+        ok("the reply that arrives after the PC returns is shown but not read aloud, and the microphone stays off",
+          (await page.locator(".work-private .work-log").innerText()).includes("오늘은 맑습니다.") &&
+          !(await of("speak")).length && (await of("listen")).length === 1 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    // The assistant on a phone that runs one phone action at a time.
+    const oneVoice = { key: "b1", scope: "chat-b", agent: "first", voice: "test", providers: [{ id: "first", name: "First" }] };
+    const oneAction = async (first = null) => {
+      const phone = await appPhone(browser, { bundle, busy: true });
+      await phone.answer("/api/status", 200, { name: "PC" });
+      await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: oneVoice });
+      await phone.page.locator(".work-nav button").last().click();
+      await phone.answer("/api/assistant", 200, { ...oneVoice, page: first });
+      const refused = () => phone.page.evaluate(() => window.__refused);
+      // The actions that hold the phone; a haptic tap holds nothing.
+      const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE" && m.path !== "haptic").map((m) => m.path);
+      // The phone lets go of what it was doing, then confirms the stop.
+      const letGo = async (path) => {
+        await phone.answer(path, 204, null);
+        await phone.answer("cancel", 200, null);
+      };
+      return { ...phone, refused, devices, letGo };
+    };
+
+    await scene(ok, "typing a number ends live voice, and the number is checked once the microphone has let go", async () => {
+      const phone = await oneAction();
+      const { page, answer, refused, devices, letGo } = phone;
+      const talk = page.locator(".work-live-voice");
+      try {
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        ok("choosing to type a number turns live voice off", await talk.getAttribute("aria-pressed") === "false");
+        await page.locator(".work-sheet input").fill("2025550101");
+        await page.locator(".work-sheet .work-primary").click();
+        await letGo("listen");
+        await answer("international", 200, "+1 202-555-0101");
+        const paths = await devices();
+        ok("the typed number is checked after the stop, not refused as busy",
+          !(await refused()).length && await page.locator(".work-sheet .work-number").textContent() === "+1 202-555-0101" &&
+          JSON.stringify(paths) === '["listen","cancel","international"]' && !phone.faults.length,
+          JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a phone feature allowed for the conversation waits for live voice to let go of the microphone", async () => {
+      const phone = await oneAction();
+      const { page, answer, refused, devices, letGo } = phone;
+      const talk = page.locator(".work-live-voice");
+      try {
+        await page.getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
+        await page.getByRole("switch").click();
+        await page.locator(".work-sheet .work-icon").click();
+        await talk.click();
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(2).click();
+        await letGo("listen");
+        await answer("today", 200, []);
+        const paths = await devices();
+        ok("today's calendar opens after live voice stops listening, not refused as busy",
+          !(await refused()).length && await page.getByRole("dialog", { name: await said(page, "assistant.today") }).count() === 1 &&
+          await talk.getAttribute("aria-pressed") === "false" && JSON.stringify(paths) === '["listen","cancel","today"]' &&
+          !phone.faults.length, JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a phone feature allowed for the conversation waits for live voice to let go of the voice", async () => {
+      const phone = await oneAction();
+      const { page, answer, refused, devices, letGo } = phone;
+      const talk = page.locator(".work-live-voice");
+      const reply = { next: 2, status: "idle", skipped: false, live: "", events: [
+        { role: "user", text: "날씨 알려 줘" }, { role: "assistant", text: "오늘은 맑고 따뜻합니다." }] };
+      try {
+        await page.getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
+        await page.getByRole("switch").click();
+        await page.locator(".work-sheet .work-icon").click();
+        await talk.click();
+        await answer("listen", 200, { text: "날씨 알려 줘" });
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2" });
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2", page: reply });
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(6).click();
+        await letGo("speak");
+        await answer("location", 200, "0.000, 0.000");
+        const paths = await devices();
+        ok("the location comes after live voice stops reading aloud, not refused as busy",
+          !(await refused()).length && (await page.locator(".work-private .work-editor .work-entry").inputValue()).includes("0.000") &&
+          await talk.getAttribute("aria-pressed") === "false" &&
+          JSON.stringify(paths) === '["listen","speak","cancel","location"]' && !phone.faults.length,
+          JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "reading another reply aloud waits for the voice to let go of the first", async () => {
+      const phone = await oneAction({ next: 2, status: "idle", skipped: false, live: "", events: [
+        { role: "assistant", text: "첫째 답입니다." }, { role: "assistant", text: "둘째 답입니다." }] });
+      const { page, answer, refused, devices, letGo } = phone;
+      const play = page.locator('.work-message[data-role="assistant"] .work-link');
+      try {
+        await play.first().click();
+        await page.waitForFunction(() => window.__sent.some((m) => m.path === "speak"), null, { timeout: 3000 });
+        await play.last().click();
+        await letGo("speak");
+        await answer("speak", 200, null);
+        const speech = await page.evaluate(() => window.__sent.filter((m) => m.path === "speak").map((m) => m.body.text));
+        const paths = await devices();
+        ok("the second reply is read once the first has stopped, not refused as busy",
+          !(await refused()).length && JSON.stringify(speech) === '["첫째 답입니다.","둘째 답입니다."]' &&
+          JSON.stringify(paths) === '["speak","cancel","speak"]' && !phone.faults.length,
+          JSON.stringify({ paths, speech, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "removing a photo brings live voice back at once, and an emoji at a cut is never split", async () => {
+      const phone = await oneAction({ next: 1, status: "idle", skipped: false, live: "", events: [
+        { role: "assistant", text: `${"가".repeat(44)}😀${"나".repeat(20)}` }] });
+      const { page, answer } = phone;
+      const editor = page.locator(".work-private .work-editor");
+      const talk = page.locator(".work-live-voice");
+      try {
+        await editor.locator(".work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(4).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("photo", 200, "/9j/AAAA");
+        const attached = await talk.isHidden() && await editor.locator(".work-send").isVisible();
+        await page.locator(".work-attachment .work-link").click();
+        ok("removing the attached photo brings live voice back without waiting for the next poll",
+          attached && await talk.isVisible() && await editor.locator(".work-send").isHidden());
+        await page.locator('.work-message[data-role="assistant"] .work-link').click();
+        await answer("speak", 200, null);
+        await answer("speak", 200, null);
+        const pieces = await page.evaluate(() => window.__sent.filter((m) => m.path === "speak")
+          .map((m) => ({ text: m.body.text, whole: m.body.text.isWellFormed() })));
+        ok("an emoji across the 45th code unit stays whole: no piece read aloud holds half of it",
+          pieces.length === 2 && pieces.every((piece) => piece.whole) &&
+          pieces[0].text === "가".repeat(44) && pieces[1].text === "나".repeat(20) && !phone.faults.length,
+          JSON.stringify({ pieces, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a reply made only of code is announced, not read out", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "c1", scope: "chat-c", agent: "first", providers: [{ id: "first", name: "First" }] };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...assistant, page: { next: 1, status: "idle", skipped: false, live: "",
+          events: [{ role: "assistant", text: "```rust\nfn main() {}\n```" }] } });
+        await page.locator(".work-private .work-message .work-link").click();
+        const spoken = (await sent()).filter((m) => m.path === "speak").map((m) => m.body.text);
+        ok("a code-only reply plays as one short notice while the screen keeps the code",
+          JSON.stringify(spoken) === '["화면에 코드를 표시했습니다."]' &&
+          (await page.locator(".work-private .work-log").innerText()).includes("fn main() {}") && !phone.faults.length,
+          JSON.stringify(spoken));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "live voice fits a 320px assistant in all five languages, dark and light", async () => {
+      const misfits = [];
+      for (const locale of ["ko-KR", "en-US", "ja-JP", "zh-CN", "es-ES"]) {
+        for (const colorScheme of ["dark", "light"]) {
+          const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, colorScheme, locale });
+          const assistant = { key: "f1", scope: "chat-f", agent: "antigravity",
+            providers: [{ id: "antigravity", name: "Antigravity" }] };
+          try {
+            await phone.answer("/api/status", 200, { name: "PC" });
+            await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+            await phone.page.locator(".work-nav button").last().click();
+            await phone.answer("/api/assistant", 200, { ...assistant, page: null });
+            const fit = await phone.page.evaluate(() => {
+              const pane = document.querySelector(".work-private");
+              const boxes = [...pane.querySelectorAll("header .work-icon, .work-editor button")]
+                .filter((one) => one.getClientRects().length).map((one) => one.getBoundingClientRect());
+              return {
+                wide: document.scrollingElement.scrollWidth, pane: pane.scrollWidth - pane.clientWidth,
+                inside: boxes.every((box) => box.left >= 0 && box.right <= innerWidth),
+                tall: boxes.every((box) => box.height >= 44 && box.width >= 44),
+                talk: document.querySelector(".work-live-voice")?.getClientRects().length === 1,
+              };
+            });
+            if (process.env.PHONE_SHOTS && locale === "ko-KR") {
+              await phone.page.screenshot({ path: join(process.env.PHONE_SHOTS, `phone-live-voice-off-${colorScheme}.png`) });
+            }
+            if (fit.wide > 320 || fit.pane > 0 || !fit.inside || !fit.tall || !fit.talk || phone.faults.length) {
+              misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
+            }
+          } finally { await phone.close(); }
+        }
+      }
+      ok("the assistant with live voice scrolls nowhere sideways and keeps 44px targets in every language and theme",
+        !misfits.length, JSON.stringify(misfits));
     });
 
     await scene(ok, "an unsaved number stays local until confirmation, even if the grant changes", async () => {
@@ -2472,20 +3787,38 @@ export async function testPhonePage(browser, ok) {
     });
 
     await scene(ok, "the app's page loaded as a string takes the channel at about:blank too", async () => {
-      const phone = await appPhone(browser, { string: await appString() });
+      const html = await appString();
+      const phone = await appPhone(browser, { string: html });
       try {
         await phone.answer("/api/status", 200, { version: "test", name: "desk" });
         await phone.answer("/api/panes", 200, listOf(NOW, false, [running(12)]));
+        const first = await phone.sent();
         const blank = await phone.page.evaluate(() => ({
           href: location.href,
           rows: document.querySelectorAll("#phone-groups .work-card").length,
           pair: getComputedStyle(document.getElementById("phone-pair")).display,
+          posted: window.__posted,
+          scripts: document.scripts.length,
         }));
         const touched = await phone.touched();
         ok("a page the app loads as a string at about:blank reads through the channel and shows no pairing card",
           blank.href === "about:blank" && blank.rows === 1 && blank.pair === "none"
             && touched.fetch === 0 && touched.storage === 0 && touched.worker === 0 && phone.faults.length === 0,
           JSON.stringify({ blank, touched, faults: phone.faults }));
+        const expectedScripts = (html.match(/<\/script>/gi) ?? []).length;
+        const released = process.env.PHONE_INDEX ? await readFile(process.env.PHONE_INDEX) : null;
+        const exact = !released || (
+          Buffer.compare(await readFile(join(bundle, "index.html")), released) === 0
+          && Buffer.compare(Buffer.from(html, "utf8"), released) === 0
+        );
+        ok("the about:blank string and bundle preserve the document without an inline channel script and post their first native reads",
+          exact && !html.includes("window.__sent") && blank.scripts === expectedScripts
+            && blank.posted.every((kind) => kind === "string")
+            && JSON.stringify(first) === JSON.stringify([
+              { id: 1, method: "GET", path: "/api/status", body: null },
+              { id: 2, method: "GET", path: "/api/panes", body: null },
+            ]),
+          JSON.stringify({ exact, scripts: blank.scripts, expectedScripts, first, posted: blank.posted }));
       } finally { await phone.close(); }
     });
 
@@ -2561,6 +3894,739 @@ export async function testPhonePage(browser, ok) {
           ok(`the app's page at 320px (${colorScheme}) raises no page errors`, phone.faults.length === 0, phone.faults.join("\n"));
         } finally { await phone.close(); }
       }
+    });
+
+    /* ---- v1.1.219: the Mobile tab, as a matrix ------------------------------
+     * A — a tap answers by the next frame (real clock) and each job takes few
+     *     taps. B — a streamed reply eases in evenly; no long task, no layout
+     *     shift, nothing sideways, every control 44×44, reduced motion flushes.
+     * C — slow, offline, refused and late answers, and 16 ms double taps.
+     * MOBILE_SHOTS=<dir> keeps 390×844 pictures of it in dark and light. */
+    const mobileRow = (group, wire, tier, on = true, available = true, progress) =>
+      ({ wire, group, tier, label: `tool.name.${wire}`, ...(progress ? { progress } : {}), on, available });
+    // The rows as permissionGroups() sends them (assistant_tools_test pins the shape).
+    const mobileTools = (webOn = false) => [
+      { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, true, true, "tool.today"),
+        mobileRow("schedule", "reminder_create", 2), mobileRow("schedule", "mail_recent", 1, false, false)] },
+      { group: "comms", tools: [mobileRow("comms", "contact_pick", 2, true, true, "tool.contact"),
+        mobileRow("comms", "phone_dial", 3, true, true, "tool.dial"), mobileRow("comms", "app_open", 2),
+        mobileRow("comms", "web_search", 1, webOn)] },
+      { group: "device", tools: [mobileRow("device", "location_approx", 1, true, true, "tool.location"),
+        mobileRow("device", "memory_save", 2, false), mobileRow("device", "pc_task_create", 3)] },
+    ];
+    const mobile = { direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }], key: "m1", scope: "s1",
+      agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, name: "", nameMax: 32, maxTextBytes: 16384,
+      tools: mobileTools(), memories: 3 };
+    const quiet = (next = 0, events = []) => ({ next, events, status: "idle", skipped: false, live: "" });
+    const shootMobile = async (page, name) => {
+      const dir = process.env.MOBILE_SHOTS;
+      if (!dir) return;
+      await mkdir(dir, { recursive: true });
+      for (const colorScheme of ["dark", "light"]) {
+        await page.emulateMedia({ colorScheme });
+        // A sheet rises on the page's own animation clock: let it land first.
+        await page.waitForTimeout(400);
+        await page.screenshot({ path: join(dir, `mobile-${name}-${colorScheme}.png`) });
+      }
+      await page.emulateMedia({ colorScheme: "no-preference" });
+    };
+    // What on screen is under 44×44, the open sheet's controls or the page's.
+    const smallControls = (page) => page.evaluate(() => {
+      const scope = document.querySelector("dialog.work-sheet[open]") ?? document.body;
+      return [...scope.querySelectorAll("button, input, textarea, [role='switch']")].filter((el) => {
+        const box = el.getBoundingClientRect();
+        if (!box.width || !box.height || !el.closest(".work-private, dialog[open], #phone-cu, .work-nav")) return false;
+        return box.width < 44 || box.height < 44;
+      }).map((el) => `${el.className || el.tagName}:${Math.round(el.getBoundingClientRect().width)}x${Math.round(el.getBoundingClientRect().height)}`);
+    });
+    const sideways = (page) => page.evaluate(() => document.scrollingElement.scrollWidth > innerWidth);
+    const percentile = (values, q) => {
+      const sorted = [...values].sort((a, b) => a - b);
+      return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+    };
+
+    await scene(ok, "v1.1.219 Mobile, real clock: a tap answers by the next frame, a reply eases in evenly, nothing blocks or shifts, and reduced motion flushes", async () => {
+      const phone = await appPhone(browser, { bundle, clock: false });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const errors = [];
+      page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const sheetGone = () => page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+      let scope = "s1";
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...mobile, page: quiet() });
+        await page.locator(".work-private .work-chat-name").waitFor();
+        // From here on: a tap to its next frame, long tasks and layout shifts.
+        await page.evaluate(() => {
+          const seen = window.__seen = { taps: [], long: 0, shift: 0 };
+          let down = 0;
+          addEventListener("pointerdown", (event) => { down = event.timeStamp; }, true);
+          // Bubbling to the window, the control's own handler has run.
+          addEventListener("click", () => {
+            const from = down;
+            requestAnimationFrame(() => seen.taps.push(performance.now() - from));
+          });
+          new PerformanceObserver((list) => { seen.long += list.getEntries().length; }).observe({ type: "longtask" });
+          // The breathing dot after the words being written walks with them
+          // (t-193756); it is counted apart from everything else.
+          seen.caret = 0;
+          seen.others = [];
+          const caret = (source) => source.node?.nodeName === "::after" && !!source.node.parentNode?.closest?.(".work-streaming");
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+              if (entry.hadRecentInput) continue;
+              seen.shift += entry.value;
+              const sources = entry.sources ?? [];
+              if (sources.length && sources.every(caret)) seen.caret += entry.value;
+              else seen.others.push(sources.map((one) => one.node?.className || one.node?.nodeName).join(","));
+            }
+          }).observe({ type: "layout-shift" });
+        });
+        for (let round = 0; round < 5; round++) {
+          await (await role("assistant.threads")).click();
+          await answer(endpoint, 200, { direct: true, key: "m1", scope, agent: "direct:openrouter", name: "", page: null, threads: [] });
+          await page.keyboard.press("Escape");
+          await sheetGone();
+          await (await role("device.settings")).click();
+          await page.getByRole("switch").click();
+          await answer(endpoint, 200, { direct: true, key: "m1", scope, agent: "direct:openrouter", name: "", page: null,
+            automation: round % 2 === 0, tools: mobileTools(round % 2 === 0), memories: 3 });
+          await page.keyboard.press("Escape");
+          await sheetGone();
+          await page.locator(".work-private .work-chat-name").click();
+          await page.keyboard.press("Escape");
+          await sheetGone();
+          await (await role("assistant.newChat")).click();
+          scope = `s1-${round}`;
+          await answer(endpoint, 200, { direct: true, key: "m1", scope, agent: "direct:openrouter", name: "", page: null });
+          await answer(endpoint, 200, { ...mobile, scope, page: quiet() });
+        }
+        const taps = await page.evaluate(() => new Promise((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done(window.__seen.taps)))));
+        const p50 = percentile(taps, 0.5);
+        const p95 = percentile(taps, 0.95);
+        console.log(`MEASURE mobile_tap_to_frame_ms p50=${p50.toFixed(1)} p95=${p95.toFixed(1)} n=${taps.length} (real clock: pointerdown to the first frame after the click handler)`);
+        ok("A: a tap answers by the next frame — pointerdown to rAF p50 ≤ 32 ms, p95 ≤ 80 ms (real clock, 25 taps over history, access, a switch, the name and new chat)",
+          taps.length >= 20 && p50 <= 32 && p95 <= 80, JSON.stringify({ n: taps.length, p50, p95 }));
+
+        // A reply that comes in 40-character lumps every 120 ms is drawn a
+        // few characters a frame: each frame's growth stays even.
+        const user = { role: "user", text: "이번 주 일정을 정리해 줘" };
+        const whole = "월요일 10시에는 설계 검토가 있고, 화요일에는 고객 통화, 수요일 14시에는 배포 점검이 잡혀 있습니다. 목요일은 비어 있고 금요일 16시에는 회고가 있습니다. ".repeat(3).trim();
+        await page.locator(".work-private .work-editor .work-entry").fill(user.text);
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { direct: true, key: "k-s", scope, agent: "direct:openrouter" });
+        await page.evaluate(() => {
+          const frames = window.__frames = [];
+          const tick = (now) => {
+            const box = document.querySelector(".work-private .work-stream .work-prose");
+            frames.push({ at: now, n: box?.textContent.length ?? 0, streaming: !!box?.classList.contains("work-streaming") });
+            if (!window.__framesDone) requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+        for (let at = 40, first = true; at < whole.length + 40; at += 40, first = false) {
+          await answer(endpoint, 200, { ...mobile, key: "k-s", scope, page: { next: 1, events: first ? [user] : [], status: "working",
+            skipped: false, live: whole.slice(0, at) } });
+          await page.waitForTimeout(120);
+        }
+        await page.waitForTimeout(400);
+        const frames = await page.evaluate(() => { window.__framesDone = true; return window.__frames; });
+        const grew = [];
+        for (let i = 1; i < frames.length; i++) {
+          if (frames[i].streaming && frames[i - 1].streaming && frames[i].n > frames[i - 1].n) grew.push({ at: frames[i].at, chars: frames[i].n - frames[i - 1].n });
+        }
+        const mean = grew.reduce((sum, one) => sum + one.chars, 0) / grew.length;
+        const cv = Math.sqrt(grew.reduce((sum, one) => sum + (one.chars - mean) ** 2, 0) / grew.length) / mean;
+        const gapP95 = percentile(grew.slice(1).map((one, i) => one.at - grew[i].at), 0.95);
+        console.log(`MEASURE mobile_stream charsPerFrameCv=${cv.toFixed(2)} updateGapP95Ms=${gapP95.toFixed(1)} growingFrames=${grew.length} meanChars=${mean.toFixed(1)} (real clock)`);
+        ok("B: a streamed reply eases in evenly — chars-per-frame CV < 2.0 and p95 gap between growing frames < 250 ms (real clock)",
+          grew.length >= 10 && cv < 2 && gapP95 < 250, JSON.stringify({ frames: grew.length, cv, gapP95, mean }));
+        await answer(endpoint, 200, { ...mobile, key: "k-s", scope, page: quiet(2, [{ role: "assistant", text: whole }]) });
+        await page.locator(".work-private .work-log").getByText("금요일 16시에는 회고가 있습니다.", { exact: false }).first().waitFor();
+        const seen = await page.evaluate(() => ({ long: window.__seen.long, shift: window.__seen.shift, caret: window.__seen.caret,
+          others: window.__seen.others }));
+        const other = seen.shift - seen.caret;
+        console.log(`MEASURE mobile_long_tasks=${seen.long} mobile_layout_shift total=${seen.shift.toFixed(4)} caret=${seen.caret.toFixed(4)} other=${other.toFixed(4)} (real clock, after the first paint, through 25 taps and a streamed reply)`);
+        ok("B: no long task, and no layout shift but the breathing dot that trails the words being written",
+          seen.long === 0 && !seen.others.length && other < 1e-9, JSON.stringify(seen));
+
+        // Reduced motion: a sheet neither rises nor slides away, and a
+        // stream is shown whole as it comes.
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await (await role("device.settings")).click();
+        const moving = await page.evaluate(() => document.querySelector("dialog.work-sheet").getAnimations().length);
+        await page.keyboard.press("Escape");
+        const goneAtOnce = await page.evaluate(() => !document.querySelector("dialog.work-sheet"));
+        await page.locator(".work-private .work-editor .work-entry").fill("하나 더");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { direct: true, key: "k-r", scope, agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mobile, key: "k-r", scope, page: { next: 3, events: [{ role: "user", text: "하나 더" }],
+          status: "working", skipped: false, live: whole.slice(0, 40) } });
+        await answer(endpoint, 200, { ...mobile, key: "k-r", scope, page: { next: 3, events: [], status: "working", skipped: false, live: whole } });
+        const flushed = await page.evaluate(() => new Promise((done) => requestAnimationFrame(() =>
+          done(document.querySelector(".work-private .work-stream .work-prose")?.textContent.trim().length ?? 0))));
+        ok("B: with reduced motion a sheet does not move, closes at once, and a stream is shown whole in the next frame",
+          moving === 0 && goneAtOnce && flushed === whole.length, JSON.stringify({ moving, goneAtOnce, flushed, whole: whole.length }));
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        ok("the real-clock run raised no page errors and no console errors", !phone.faults.length && !errors.length,
+          JSON.stringify({ faults: phone.faults, errors }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "v1.1.219 Mobile: the tab, a name, new chat, kept conversations with undo, access by section, a tier 3 card, the stop note; few taps, double taps once, slow, offline and refused answers", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const errors = [];
+      page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const clicks = () => page.evaluate(() => window.__clicks);
+      const fresh = () => page.evaluate(() => { window.__clicks = 0; });
+      const held = () => page.evaluate((want) => window.__sent.filter((one) => one.path === want && !one.answered).map((one) => one.body.action), endpoint);
+      const named = "자비스";
+      // A double tap: the same spot again 16 ms after the first, with the
+      // phone's answer to the first already in, as the app answers at once.
+      const spot = async (locator) => {
+        // Where it rests: a sheet still rising would move it under the tap.
+        await page.evaluate(() => Promise.all((document.querySelector("dialog.work-sheet")?.getAnimations() ?? []).map((one) => one.finished)));
+        const box = await locator.boundingBox();
+        return () => page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      };
+      const bound = (key, scope, extra = {}) => ({ direct: true, key, scope, agent: "direct:openrouter", name: named, page: null, ...extra });
+      const small = [];
+      const look = async (where) => {
+        for (const one of await smallControls(page)) small.push(`${where} ${one}`);
+        if (await sideways(page)) small.push(`${where} sideways`, ...await page.evaluate(() => [...document.querySelectorAll("body *")]
+          .filter((el) => el.getBoundingClientRect().right > innerWidth + 0.5).slice(0, 6)
+          .map((el) => `${el.id || el.className}:${Math.round(el.getBoundingClientRect().left)}-${Math.round(el.getBoundingClientRect().right)}`)));
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile, canInstruct: true });
+        await page.evaluate(() => { window.__clicks = 0; addEventListener("click", () => { window.__clicks++; }, true); });
+        const tab = page.locator(".work-nav button").last();
+        const tabWords = (await tab.innerText()).trim();
+        await tab.click();
+        await answer(endpoint, 200, { ...mobile, page: quiet() });
+        const name = page.locator(".work-private .work-chat-name");
+        ok("the tab and header name the assistant consistently until it has a name",
+          tabWords === await said(page, "work.assistant") && (await name.innerText()).trim() === tabWords, tabWords);
+        await look("home");
+        await shootMobile(page, "home");
+
+        // A name, typed with a Korean keyboard: Enter mid-syllable names nothing.
+        await name.click();
+        const field = page.locator(".work-sheet input");
+        await field.fill(named);
+        await look("rename");
+        await shootMobile(page, "rename");
+        const enter = (more) => field.evaluate((el, { composing, code }) => {
+          const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, isComposing: composing });
+          if (code) Object.defineProperty(event, "keyCode", { get: () => code });
+          el.dispatchEvent(event);
+        }, more);
+        await enter({ composing: true, code: 0 });
+        await enter({ composing: false, code: 229 });
+        const early = (await actions("rename")).length;
+        await field.press("Enter");
+        const renamed = (await actions("rename")).at(-1)?.body;
+        await answer(endpoint, 200, bound("m1", "s1"));
+        ok("a name is saved by Enter only once composing ends (isComposing or keyCode 229), at most 32 characters, and the header shows it",
+          early === 0 && renamed?.name === named && (await field.count()) === 0 && (await name.innerText()).trim() === named &&
+          await page.evaluate(() => true), JSON.stringify({ early, renamed }));
+
+        await fresh();
+        await (await role("assistant.newChat")).click();
+        const chatTaps = await clicks();
+        await answer(endpoint, 200, bound("m2", "s2"));
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m2", scope: "s2", page: quiet() });
+        ok("A: a new conversation is one tap", chatTaps === 1 && (await actions("newThread")).length === 1, String(chatTaps));
+
+        // Kept conversations: switch, delete with undo, clear.
+        const rows = [
+          { id: "t1", title: "카페 예약 문의", at: NOW - 3_600_000, count: 4, current: false },
+          { id: "t2", title: "이번 주 일정 정리", at: NOW - 86_400_000, count: 6, current: false },
+        ];
+        await fresh();
+        await (await role("assistant.threads")).click();
+        await answer(endpoint, 200, bound("m2", "s2", { threads: rows }));
+        const list = page.locator(".work-sheet .work-threads");
+        const listed = await list.innerText();
+        await look("threads");
+        await shootMobile(page, "threads");
+        const remove = await spot(list.locator(".work-thread").first().locator(".work-icon"));
+        await remove();
+        const deleteTaps = await clicks();
+        await answer(endpoint, 200, bound("m2", "s2", { threads: [rows[1]] }));
+        const toast = page.locator(".work-sheet .work-toast");
+        const after = { rows: await list.locator(".work-thread").count(), toast: await toast.isVisible(),
+          focus: await page.evaluate(() => document.activeElement?.closest(".work-thread")?.dataset.thread) };
+        await page.clock.runFor(16);
+        await remove();
+        const deletes = (await actions("deleteThread")).length;
+        ok("A/C: deleting is two taps (history, delete), a 16 ms double tap deletes once, the row goes at once and focus moves to the next",
+          listed.includes("카페 예약 문의") && listed.includes("이번 주 일정 정리") && deleteTaps === 2 && deletes === 1 &&
+          after.rows === 1 && after.toast && after.focus === "t2", JSON.stringify({ deleteTaps, deletes, after }));
+        await toast.getByRole("button").click();
+        const restored = (await actions("restoreThread")).at(-1)?.body;
+        await answer(endpoint, 200, bound("m2", "s2", { threads: rows }));
+        ok("undo, pressed in the open sheet, brings the conversation back",
+          restored?.id === "t1" && (await list.locator(".work-thread").count()) === 2, JSON.stringify(restored));
+        await list.locator(".work-thread").first().locator(".work-icon").click();
+        await answer(endpoint, 200, bound("m2", "s2", { threads: [rows[1]] }));
+        const standing = await page.locator(".work-toast").count();
+        await page.clock.runFor(5000);
+        ok("the undo bar stands for 5 s, then goes", standing === 1 && (await page.locator(".work-toast").count()) === 0);
+        await (await role("assistant.clearChat")).click();
+        await answer(endpoint, 200, bound("m3", "s3"));
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m3", scope: "s3", page: quiet() });
+        ok("clearing the chat starts an empty conversation and closes the sheet",
+          (await actions("clearThread")).length === 1 && (await page.locator("dialog.work-sheet").count()) === 0);
+
+        // One control, with supporting detail available on demand.
+        await fresh();
+        await (await role("device.settings")).click();
+        const sheet = page.locator(".work-sheet");
+        const toggle = sheet.getByRole("switch");
+        ok("one switch and a collapsed list replace the individual tools and tips",
+          await toggle.count() === 1 && !await sheet.locator(".work-tool-list").evaluate((el) => el.open) &&
+          await sheet.locator("[data-tool]").count() === 0);
+        await look("access");
+        await shootMobile(page, "access");
+        const flip = await spot(toggle);
+        await flip();
+        const toggleTaps = await clicks();
+        await answer(endpoint, 200, bound("m3", "s3", { automation: true, tools: mobileTools(true), memories: 3 }));
+        await page.clock.runFor(16);
+        await flip();
+        const changes = await actions("setAutomation");
+        ok("A/C: full access takes two taps including settings, a 16 ms double tap sends one change",
+          toggleTaps === 2 && changes.length === 1 && changes[0].body.on === true &&
+          (await toggle.getAttribute("aria-checked")) === "true", JSON.stringify({ toggleTaps, changes: changes.map((one) => one.body) }));
+        await sheet.locator(".work-tool-list summary").click();
+        const sections = await sheet.locator(".work-access-group h3").allInnerTexts();
+        const tiers = await sheet.locator("[data-tool] .work-tier").allInnerTexts();
+        ok("the detail gets its three sections and usable tools from the phone with no further switches",
+          JSON.stringify(sections) === JSON.stringify(["일정 · 알림", "대화 · 앱", "기기 · 기억 · PC"]) &&
+          (await sheet.locator("[data-tool]").count()) === 9 && (await sheet.locator("[data-tool='mail_recent']").count()) === 0 &&
+          tiers.length === 9 && (await sheet.locator("[data-tool='phone_dial'] .work-tier").innerText()) === "확인" &&
+          (await sheet.locator("[data-tool='web_search'] .work-tier").innerText()) === "읽기", JSON.stringify({ sections, tiers }));
+        await shootMobile(page, "grouped-sheet");
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "memory.clear") }).click();
+        await answer(endpoint, 200, bound("m3", "s3", { tools: mobileTools(true), memories: 0 }));
+        ok("clearing notes is one press and says so", (await actions("forgetAll")).length === 1 &&
+          (await sheet.innerText()).includes(await said(page, "memory.cleared")));
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+
+        // The PC's stop note is one line that can be put away.
+        await page.locator("#phone-cu-stop").click();
+        await answer("/api/cu/stop", 200, { stopped: true });
+        const note = await page.evaluate(() => {
+          const state = document.getElementById("phone-cu-state");
+          return { shown: !state.hidden, height: state.getBoundingClientRect().height, wrap: getComputedStyle(state).whiteSpace,
+            away: !document.getElementById("phone-cu-dismiss").hidden };
+        });
+        await look("stop note");
+        await page.locator("#phone-cu-dismiss").click();
+        ok("in the Mobile tab the Computer Use note is one line with a close, and a press puts it away",
+          note.shown && note.height <= 44 && note.wrap === "nowrap" && note.away && await page.locator("#phone-cu-state").isHidden(),
+          JSON.stringify(note));
+
+        // A tier 3 action: send, then run on its card — two taps, no fewer.
+        const input = page.locator(".work-private .work-editor .work-entry");
+        const send = page.locator(".work-private .work-send");
+        const words = "zerocode에서 실패한 시험을 고쳐 줘";
+        await input.fill(words);
+        await fresh();
+        const press = await spot(send);
+        await press();
+        const sendTaps = await clicks();
+        await answer(endpoint, 200, { direct: true, key: "m4", scope: "s3", agent: "direct:openrouter" });
+        await page.clock.runFor(16);
+        await press();
+        const sends = (await actions("send")).length;
+        const stopped = (await actions("cancel")).length;
+        const task = { actionId: "p1", tool: "pc_task_create", label: "tool.name.pc_task_create", ask: "tool.confirmTitle", icon: "ok",
+          tier: 3, target: "zerocode · Claude Code", reason: words };
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m4", scope: "s3",
+          page: { next: 1, events: [{ role: "user", text: words }], status: "asking", skipped: false, live: "", pendingAction: task } });
+        const card = page.locator(".work-private .work-ask");
+        const asked = await card.innerText();
+        await look("card");
+        const before = (await actions("confirmTool")).length;
+        const run = await spot(card.locator(".work-primary"));
+        await fresh();
+        await run();
+        const confirmTaps = sendTaps + await clicks();
+        const confirmed = await actions("confirmTool");
+        ok("C: a 16 ms double tap on send sends once and does not stop the reply it started", sends === 1 && stopped === 0,
+          JSON.stringify({ sends, stopped }));
+        ok("A: a tier 3 PC task waits on its card (exact folder, agent, words) and runs on the second tap — send, run — once",
+          asked.includes("PC에 새 작업 · zerocode · Claude Code") && asked.includes(await said(page, "tool.confirmTitle")) &&
+          before === 0 && confirmTaps === 2 && confirmed.length === 1 && confirmed[0].body.actionId === "p1",
+          JSON.stringify({ asked, before, confirmTaps, confirmed: confirmed.length }));
+        await answer(endpoint, 200, { direct: true, key: "m5", scope: "s3", agent: "direct:openrouter" });
+        await page.clock.runFor(16);
+        await run();
+        const runs = (await actions("confirmTool")).filter((one) => one.body.actionId === "p1").length;
+        ok("C: a 16 ms double tap on a task's run starts it once", runs === 1, String(runs));
+        const dial = { actionId: "p2", tool: "phone_dial", label: "tool.name.phone_dial", ask: "tool.ask", icon: "call", tier: 3,
+          target: "2025550101", name: "Example Cafe", reason: "자리 문의" };
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m5", scope: "s3",
+          page: { next: 2, events: [], status: "asking", skipped: false, live: "", pendingAction: dial } });
+        const call = await spot(card.locator(".work-primary"));
+        // The person reads the new card before pressing run on it.
+        await page.clock.runFor(400);
+        await call();
+        await answer(endpoint, 200, { direct: true, key: "m6", scope: "s3", agent: "direct:openrouter" });
+        await page.clock.runFor(16);
+        await call();
+        const dials = (await actions("confirmTool")).filter((one) => one.body.actionId === "p2").length;
+        ok("C: a 16 ms double tap on a call's run dials once", dials === 1, String(dials));
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m6", scope: "s3", page: quiet(2) });
+
+        // A reply held 15 s: the tabs and the stop still answer; what comes
+        // after the stop is dropped.
+        await input.fill("오늘 할 일을 알려 줘");
+        await send.click();
+        await answer(endpoint, 200, { direct: true, key: "m7", scope: "s3", agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m7", scope: "s3", page: { next: 3,
+          events: [{ role: "user", text: "오늘 할 일을 알려 줘" }], status: "working", skipped: false, live: "오늘은" } });
+        await page.clock.runFor(16);
+        await page.clock.runFor(15_000);
+        await page.locator(".work-nav button").first().click();
+        const away = await page.locator(".work-list").isVisible();
+        await page.locator(".work-nav button").last().click();
+        const back = await page.locator(".work-private").isVisible();
+        const stop = page.locator(".work-private .work-send");
+        const stopState = { label: await stop.getAttribute("aria-label"), on: await stop.isEnabled(), shown: await stop.isVisible() };
+        await stop.click();
+        const outstanding = await held();
+        ok("C: a reply held 15 s blocks neither the tabs nor the stop, which goes out while the read is still open",
+          away && back && stopState.on && stopState.shown && stopState.label === await said(page, "assistant.stopReply") &&
+          outstanding.at(-1) === "cancel" && outstanding.includes("read"), JSON.stringify({ away, back, stopState, outstanding }));
+        const late = { ...mobile, name: named, key: "m7", scope: "s3", page: { next: 4,
+          events: [{ role: "assistant", text: "늦게 도착한 답입니다." }], status: "idle", skipped: false, live: "" } };
+        for (const action of outstanding) if (action === "read") await answer(endpoint, 200, late);
+        await answer(endpoint, 200, { direct: true, key: "m7", scope: "s3", agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m7", scope: "s3",
+          page: { next: 4, events: [{ role: "assistant", text: "오늘은" }], status: "idle", skipped: false, live: "" } });
+        const shown = await page.locator(".work-private .work-log").innerText();
+        ok("C: a reply that arrives after the stop is dropped, and what was written before it stays",
+          !shown.includes("늦게 도착한 답") && shown.includes("오늘은"), shown);
+
+        // Refused and out of reach.
+        await input.fill("다시 해 줘");
+        await send.click();
+        await answer(endpoint, 503, null);
+        const refused = { said: (await page.locator(".work-private").innerText()).includes(await said(page, "assistant.unknown")),
+          kept: await input.inputValue() };
+        ok("C: a 503 says what to do next (check the conversation, then try again) and keeps the words",
+          refused.said && refused.kept === "다시 해 줘", JSON.stringify(refused));
+        // The app answers for a PC out of reach with what it still holds.
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, pcOffline: true,
+          assistant: { ...mobile, name: named, key: "m7", scope: "s3" } });
+        await page.locator("#phone-list-error").waitFor();
+        await send.click();
+        await answer(endpoint, 200, { direct: true, key: "m8", scope: "s3", agent: "direct:openrouter" });
+        ok("C: with the PC out of reach the phone's own assistant still takes and sends a message",
+          (await actions("send")).at(-1).body.text === "다시 해 줘" && await page.locator("#phone-list-error").isVisible());
+        await answer(endpoint, 200, { ...mobile, name: named, key: "m8", scope: "s3", page: quiet(5) });
+
+        ok("B: every control in the Mobile tab and its sheets is at least 44×44, and nothing scrolls sideways at 390 px",
+          !small.length, JSON.stringify(small));
+        ok("C: the matrix raised no page errors and no console errors", !phone.faults.length && !errors.length,
+          JSON.stringify({ faults: phone.faults, errors }));
+      } finally { await phone.close(); }
+    });
+
+    /* An undo bar belongs to the last delete: a second delete, a sheet that
+     * closes or a conversation that moves never brings an older one back. */
+    await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, clearing or opening a conversation brings no older one back", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const restores = async () => (await sent()).filter((m) => m.path === endpoint && m.body.action === "restoreThread").map((m) => m.body.id);
+      const bound = (key, scope, extra = {}) => ({ direct: true, key, scope, agent: "direct:openrouter", name: "", page: null, ...extra });
+      const rows = ["t1", "t2", "t3", "t4", "t5", "t6"].map((id, i) => ({ id, title: `대화 ${i + 1}`, at: NOW - (i + 1) * 3_600_000, count: 2, current: false }));
+      const pick = (...ids) => rows.filter((row) => ids.includes(row.id));
+      const list = page.locator(".work-sheet .work-threads");
+      const bars = () => page.locator(".work-toast").count();
+      // A dialog's close event comes a task after it closes: let it come.
+      const tasks = () => page.evaluate(async () => {
+        for (let i = 0; i < 2; i++) {
+          await new Promise((done) => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => done();
+            channel.port2.postMessage(0);
+          });
+        }
+      });
+      const history = async (key, scope, shown) => {
+        await (await role("assistant.threads")).click();
+        await answer(endpoint, 200, bound(key, scope, { threads: shown }));
+        await list.locator(".work-thread").first().waitFor();
+        // Where it rests: a sheet still rising would put two rows' taps on one spot.
+        await page.evaluate(() => Promise.all((document.querySelector("dialog.work-sheet")?.getAnimations() ?? []).map((one) => one.finished)));
+      };
+      const remove = async (key, scope, id, left) => {
+        await list.locator(`[data-thread="${id}"] .work-icon`).click();
+        await answer(endpoint, 200, bound(key, scope, { threads: left }));
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...mobile, page: quiet() });
+
+        await history("m1", "s1", rows);
+        // Top down: the sheet sits on the bottom edge, so a row above a deleted
+        // one drops into its place, where a second tap that quick is a double tap.
+        await remove("m1", "s1", "t1", pick("t2", "t3", "t4"));
+        await remove("m1", "s1", "t2", pick("t3", "t4"));
+        const inSheet = await page.locator(".work-sheet .work-toast").count();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        const afterClose = await bars();
+        await page.locator(".work-toast").getByRole("button").click();
+        await answer(endpoint, 200, bound("m1", "s1", { threads: pick("t2", "t3", "t4") }));
+        ok("deleting A then B leaves one undo bar, and closing the sheet brings back B's alone",
+          inSheet === 1 && afterClose === 1 && JSON.stringify(await restores()) === '["t2"]',
+          JSON.stringify({ inSheet, afterClose, restores: await restores() }));
+
+        await history("m1", "s1", pick("t2", "t3", "t4"));
+        await remove("m1", "s1", "t3", pick("t2", "t4"));
+        const beforeClear = await bars();
+        await (await role("assistant.clearChat")).click();
+        await answer(endpoint, 200, bound("m2", "s2"));
+        await answer(endpoint, 200, { ...mobile, key: "m2", scope: "s2", page: quiet() });
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        ok("a delete, then clearing the chat: no undo bar comes back on the new conversation",
+          beforeClear === 1 && (await bars()) === 0, JSON.stringify({ beforeClear, after: await bars() }));
+
+        // The bar stands over the sheet's last row: the one opened is the top one.
+        await history("m2", "s2", pick("t4", "t5", "t6"));
+        await remove("m2", "s2", "t6", pick("t4", "t5"));
+        const beforeOpen = await bars();
+        await list.locator('[data-thread="t4"] .work-choice').click();
+        await answer(endpoint, 200, bound("m3", "s4"));
+        await answer(endpoint, 200, { ...mobile, key: "m3", scope: "s4", page: quiet() });
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        ok("a delete, then opening another conversation: no undo bar comes back on it",
+          beforeOpen === 1 && (await bars()) === 0, JSON.stringify({ beforeOpen, after: await bars() }));
+        ok("C: the undo scenes raised no page errors", !phone.faults.length, JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
+    /* One Mobile tab for every provider: a PC's assistant gets the same name,
+     * new chat, composer and options pill as the phone's own, within what the
+     * PC takes; each side's byte limit comes from its binding. */
+    await scene(ok, "v1.1.219 Mobile, every provider: a PC conversation has the same name, new chat and composer, the PC hears only its own actions, and each side's limit comes from its binding", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
+      // As the app hands a PC binding on: the name is the phone's.
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "", nameMax: 32 };
+      const pcActions = new Set(["read", "select", "reset", "cancel", "send", "call", "callStatus", "hangUp"]);
+      const note = page.locator(".work-private p.work-sub[role='status']");
+      const input = page.locator(".work-private .work-editor .work-entry");
+      const sendButton = page.locator(".work-private .work-send");
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const controls = () => page.locator(".work-private .work-editor button").evaluateAll((all) =>
+        all.map((one) => one.getAttribute("aria-label")));
+      const bytes = (words) => new TextEncoder().encode(words).length;
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...pc, page: quiet() });
+        const title = page.locator(".work-private .work-chat-name");
+        ok("a PC conversation shows the phone's name and new chat; the kept list stays the phone's own",
+          (await title.innerText()).trim() === await said(page, "work.assistant") && await (await role("assistant.newChat")).isVisible() &&
+          await page.getByRole("button", { name: await said(page, "assistant.threads"), exact: true }).count() === 0);
+        const pcControls = await controls();
+
+        const overPc = `${"가".repeat(333)}ab`;
+        await input.fill(overPc);
+        ok("a PC's assistant takes its own 1000 bytes, and the note names that limit",
+          (await note.innerText()) === await said(page, "instruct.long", { n: bytes(overPc), limit: 1000 }) &&
+          await sendButton.isDisabled(), await note.innerText());
+        await input.fill("");
+
+        await title.click();
+        await page.locator(".work-sheet input").fill("자비스");
+        await page.locator(".work-sheet input").press("Enter");
+        const rename = (await sent()).filter((m) => m.path === endpoint && m.body.action === "rename").at(-1)?.body;
+        await answer(endpoint, 200, { name: "자비스" });
+        ok("renaming on a PC conversation names the phone's assistant and keeps the PC's conversation",
+          rename?.key === "pc1" && rename?.name === "자비스" && (await title.innerText()).trim() === "자비스" &&
+          await page.locator(".work-sheet").count() === 0, JSON.stringify(rename));
+
+        await (await role("assistant.newChat")).click();
+        const fresh = (await sent()).filter((m) => m.path === endpoint && m.body.action === "reset").at(-1)?.body;
+        // As the PC answers (fc4374a0a): a new scope and key, and no name of its own.
+        await answer(endpoint, 200, { key: "pc2", scope: "pc-chat-2", agent: "claude", name: null, page: null });
+        const kept = (await title.innerText()).trim();
+        await answer(endpoint, 200, { ...pc, key: "pc2", scope: "pc-chat-2", name: null, page: quiet() });
+        ok("a new chat on a PC is the PC's own reset (its key alone, so the agent and its call grant stay), and a null name from the PC keeps the phone's",
+          JSON.stringify(fresh) === '{"action":"reset","key":"pc1"}' && kept === "자비스" &&
+          (await title.innerText()).trim() === "자비스", JSON.stringify({ fresh, kept }));
+
+        const pcSent = (await sent()).filter((m) => m.path === endpoint).map((m) => m.body.action);
+        ok("on a PC conversation the page asks the PC only what it takes; the name is the phone's to answer",
+          pcSent.every((action) => pcActions.has(action) || action === "rename"), JSON.stringify(pcSent));
+
+        // The phone's own assistant: the same tab, its own 16 KiB.
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        // A select as the phone answers it: the name and the limit come with it.
+        await answer(endpoint, 200, { direct: true, key: "m1", scope: "s1", agent: "direct:openrouter", name: "자비스",
+          nameMax: 32, maxTextBytes: 16384, page: null });
+        await input.fill(`${"가".repeat(400)}`);
+        ok("right after the switch the phone's own assistant keeps the name and takes more than the PC's 1000 bytes",
+          (await title.innerText()).trim() === "자비스" && (await note.innerText()) === "" && await sendButton.isEnabled());
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2,
+          assistant: { ...mobile, providers, name: "자비스", key: "m1", scope: "s1" } });
+        ok("the phone's own assistant has the same composer controls as the PC's",
+          JSON.stringify(await controls()) === JSON.stringify(pcControls), JSON.stringify({ pc: pcControls, mine: await controls() }));
+        const long = "가".repeat(834);
+        await input.fill(long);
+        const fits = { note: await note.innerText(), enabled: await sendButton.isEnabled() };
+        const over = `${"가".repeat(5461)}ab`;
+        await input.fill(over);
+        ok("the phone's own assistant takes a 2,502-byte Korean message and refuses 16,385 bytes, naming its 16,384",
+          bytes(long) === 2502 && fits.note === "" && fits.enabled && bytes(over) === 16385 &&
+          (await note.innerText()) === await said(page, "instruct.long", { n: 16385, limit: 16384 }) && await sendButton.isDisabled(),
+          JSON.stringify({ fits, over: await note.innerText() }));
+        await input.fill(over.slice(0, -1));
+        await sendButton.click();
+        const sentText = (await sent()).filter((m) => m.path === endpoint && m.body.action === "send").at(-1)?.body.text;
+        ok("exactly 16,384 bytes goes to the phone's own assistant whole", sentText === over.slice(0, -1) && bytes(sentText) === 16384);
+        await answer(endpoint, 200, { direct: true, key: "m2", scope: "s1", agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mobile, providers, name: "자비스", key: "m2", scope: "s1", page: quiet(1, [{ role: "user", text: sentText }]) });
+        // And back to the PC: the name stays, the PC's own limit returns.
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").first().click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer(endpoint, 200, { key: "pc3", scope: "pc-chat-3", agent: "claude", name: null, page: null });
+        await input.fill(overPc);
+        ok("back on the PC the name stays and the PC's 1000 bytes hold again",
+          (await title.innerText()).trim() === "자비스" &&
+          (await note.innerText()) === await said(page, "instruct.long", { n: bytes(overPc), limit: 1000 }), await note.innerText());
+        ok("C: the page raised no errors on either provider", !phone.faults.length, JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "v1.1.219 Mobile, every provider: a PC binding that names models and efforts gets the same options pill, read with no request until a tap", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const pc = { providers: [{ id: "claude", name: "Claude Code" }], key: "pc1", scope: "pc-chat", agent: "claude", voice: null,
+        inCall: false, name: "", nameMax: 32, models: ["opus"], model: "opus", efforts: ["high"], effort: "high" };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer("/api/assistant", 200, { ...pc, page: quiet() });
+        const pill = page.locator(".work-private .work-options");
+        const asked = (await sent()).filter((m) => m.path === "/api/assistant").map((m) => m.body.action);
+        ok("a PC binding with models shows the pill as the phone's own does, and asks nothing until tapped",
+          await pill.isVisible() && (await pill.innerText()).includes("opus") && asked.every((action) => action === "read"),
+          JSON.stringify(asked));
+      } finally { await phone.close(); }
+    });
+
+    /* A PC's own answers, as its assistant.rs (fc4374a0a) gives them: no
+     * model before one is picked, a name of null, Claude's `max` effort, and
+     * a stop the PC takes. */
+    await scene(ok, "v1.1.219 Mobile, a PC's own answers: a null model or name, the max effort and an unknown one, an empty list, and a stop", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }];
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "자비스", nameMax: 32,
+        maxTextBytes: 1000, models: ["opus", "sonnet"], model: null, efforts: ["low", "medium", "high", "xhigh", "max"], effort: "auto" };
+      const reply = (key, scope, extra = {}) => ({ key, scope, agent: "claude", maxTextBytes: 1000, models: pc.models, model: null,
+        efforts: pc.efforts, effort: "auto", name: null, page: null, ...extra });
+      const pill = page.locator(".work-private .work-options");
+      const title = page.locator(".work-private .work-chat-name");
+      const input = page.locator(".work-private .work-editor .work-entry");
+      const send = page.locator(".work-private .work-send");
+      const bodies = async (action) => (await sent()).filter((m) => m.path === endpoint && m.body.action === action).map((m) => m.body);
+      const label = async () => (await pill.innerText()).trim();
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...pc, page: quiet() });
+        const auto = await said(page, "effort.auto");
+        ok("with no model picked on the PC the pill names the provider's default, never null",
+          await pill.isVisible() && await label() === `${auto} · ${auto}`, await label());
+
+        await pill.click();
+        await answer(endpoint, 200, reply("pc1", "pc-chat"));
+        const sheet = page.locator(".work-sheet");
+        const words = await sheet.locator(".work-choice").allInnerTexts();
+        const max = await said(page, "effort.max");
+        ok("the PC's max effort has words of its own in the sheet, apart from xhigh, and no key shows raw",
+          max !== "effort.max" && words.map((one) => one.trim()).includes(max) && max !== await said(page, "effort.xhigh") &&
+          !words.some((one) => one.includes("effort.") || one.includes("null")), JSON.stringify(words));
+        await sheet.locator(".work-choice").filter({ hasText: new RegExp(`^${max}$`) }).click();
+        const set = (await bodies("setOptions")).at(-1);
+        await answer(endpoint, 200, reply("pc1", "pc-chat", { effort: "max" }));
+        ok("picking max sends it, and the pill says it with the default model, and the name stays",
+          set?.effort === "max" && await label() === `${auto} · ${max}` && (await title.innerText()).trim() === "자비스",
+          JSON.stringify({ set, label: await label() }));
+
+        // A rung this page has no word for yet shows as the PC names it.
+        await pill.click();
+        await answer(endpoint, 200, reply("pc1", "pc-chat", { efforts: [...pc.efforts, "ultra"], effort: "ultra" }));
+        const later = await sheet.locator(".work-choice").allInnerTexts();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("an effort the page has no word for reads as its own name, never as a key",
+          later.map((one) => one.trim()).includes("ultra") && await label() === `${auto} · ultra`, JSON.stringify({ later, label: await label() }));
+
+        // A provider that names no model and no effort shows no pill; a
+        // select answered with a null name keeps the phone's.
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer(endpoint, 200, reply("pc2", "pc-chat-2", { agent: "codex", models: [], efforts: [] }));
+        ok("a PC provider with empty lists shows no pill, and the select's null name keeps the phone's",
+          await pill.isHidden() && (await title.innerText()).trim() === "자비스", await title.innerText());
+
+        // A stop on a PC: the send button stops the reply, with the PC's key alone.
+        await input.fill("긴 답을 써 줘");
+        await send.click();
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [] }));
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [],
+          page: { next: 1, events: [{ role: "user", text: "긴 답을 써 줘" }], status: "working", skipped: false, live: "첫 줄" } }));
+        const stop = { label: await send.getAttribute("aria-label"), on: await send.isEnabled() };
+        await send.click();
+        const cancel = (await bodies("cancel")).at(-1);
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [] }));
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [],
+          page: { next: 2, events: [{ role: "assistant", text: "첫 줄" }], status: "idle", skipped: false, live: "" } }));
+        ok("while a PC writes, the send button is its stop, and a press sends the PC's cancel with its key alone",
+          stop.label === await said(page, "assistant.stopReply") && stop.on && JSON.stringify(cancel) === '{"action":"cancel","key":"pc3"}' &&
+          await send.getAttribute("aria-label") === await said(page, "assistant.send") &&
+          (await page.locator(".work-private .work-log").innerText()).includes("첫 줄"), JSON.stringify({ stop, cancel }));
+        ok("C: the PC's answers raised no page errors", !phone.faults.length, JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
     });
   } finally {
     await rm(bundle, { recursive: true, force: true });

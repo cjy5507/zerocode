@@ -3,14 +3,28 @@
 self.phoneWork = function phoneWork(context) {
   "use strict";
 
-  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault,
+  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault, instructBytes,
     cuTargets, request, device, isOffline } = context;
-  // Keep a single read in flight while the selected pane is visible.
-  const LIVE_MS = 1200;
+  /* Every streaming pace, in one place. A visible pane keeps one read in
+   * flight: often while its agent writes, less after a read that failed.
+   * What a read brings is written out a few characters a frame, faster the
+   * further the view falls behind. */
+  const PACE = Object.freeze({
+    pcPollMs: 250,
+    retryMs: 1200,
+    // The phone's own assistant holds each read a moment for the next piece.
+    directPollMs: 16,
+    directWaitMs: 120,
+    voicePollMs: 250,
+    minCharsPerFrame: 3,
+    backlogDivisor: 10,
+  });
   // This overview holds short previews. Opening one reads the full session.
   const RECENT_PER_PANE = 24;
   const PREVIEW_CHARS = 192;
   const FOLLOW_GAP = 32;
+  // A log counts as read to its end this close to its bottom.
+  const PIN_GAP = 48;
   const MINUTE = 60_000;
   const SVG = "http://www.w3.org/2000/svg";
   const paths = {
@@ -33,7 +47,16 @@ self.phoneWork = function phoneWork(context) {
     edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
     terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
+    // A chat bubble with a plus: a new conversation, not the composer's actions.
+    newChat: "M4 4h16q1 0 1 1v11q0 1-1 1H9l-5 4V5q0-1 1-1ZM12 7.5v6M9 10.5h6",
+    history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2",
   };
+  // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
+  // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
+  const SHEET = Object.freeze({ dismissShare: 0.25, flickPxPerMs: 0.4, slopPx: 8 });
+  // The keyboard counts as up below 85% of the full height, and down again
+  // only within 60px of it, so a bar that jitters never flaps the fold.
+  const KEYBOARD_BACK_PX = 60;
 
   function icon(name) {
     const svg = document.createElementNS(SVG, "svg");
@@ -52,20 +75,357 @@ self.phoneWork = function phoneWork(context) {
     return element;
   }
 
+  // Puts `wanted` into `parent` in order. A node already in its place is not
+  // touched, so its text selection and disclosure stay as the person left them.
+  function place(parent, wanted) {
+    wanted.forEach((one, i) => {
+      const here = parent.children[i];
+      if (here !== one) parent.insertBefore(one, here ?? null);
+    });
+    while (parent.children.length > wanted.length) parent.lastElementChild.remove();
+  }
+
+  // The node drawn for `key` last time while its `sig` holds, else a new one.
+  function keyed(was, next, key, sig, build) {
+    const drawn = was.get(key);
+    const one = drawn?.sig === sig ? drawn.node : build();
+    next.set(key, { node: one, sig });
+    return one;
+  }
+
+  /* Markdown becomes DOM, never parsed HTML: the blocks of a message, and the
+   * marks inside a line. Text still streaming first closes what it left open,
+   * as vercel/streamdown's remend does, so half a fence or a lone backtick
+   * never shows as raw marks. A block drawn before stays the same node. */
+  const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
+  const BULLET = /^\s*[-*+•]\s+/;
+  const NUMBER = /^\s*\d+[.)]\s+/;
+  const QUOTE = /^ {0,3}> ?/;
+  const HEADING = /^ {0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/;
+  const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+  // Code, bold, italic, then a link that leaves the page only for http(s).
+  // No lookbehind: the app's WebView reaches back to iOS 15.
+  const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)((?:(?!\*\*)[\s\S])*?\S)\*\*|(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const kindOf = (line) => BULLET.test(line) ? "ul" : NUMBER.test(line) ? "ol" : QUOTE.test(line) ? "quote" : "p";
+  const closes = (line, mark) => {
+    const hit = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+    return !!hit && hit[1][0] === mark[0] && hit[1].length >= mark.length;
+  };
+
+  function blocks(text) {
+    const lines = text.split("\n");
+    const starts = [];
+    let pos = 0;
+    for (const line of lines) {
+      starts.push(pos);
+      pos += line.length + 1;
+    }
+    const out = [];
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i];
+      const fence = FENCE.exec(line);
+      if (fence) {
+        let end = i + 1;
+        while (end < lines.length && !closes(lines[end], fence[1])) end++;
+        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
+        i = end + 1;
+        continue;
+      }
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+      const heading = HEADING.exec(line);
+      if (RULE.test(line) || heading) {
+        out.push(heading ? { kind: "h", text: heading[1], src: line, at: starts[i] } : { kind: "hr", src: line, at: starts[i] });
+        i++;
+        continue;
+      }
+      // A list goes on through its items' wrapped lines; a quote and a
+      // paragraph go on through lines of their own kind.
+      const kind = kindOf(line);
+      let end = i + 1;
+      for (; end < lines.length; end++) {
+        const next = lines[end];
+        if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next)) break;
+        const nextKind = kindOf(next);
+        if (nextKind !== kind && !(nextKind === "p" && (kind === "ul" || kind === "ol"))) break;
+      }
+      const part = lines.slice(i, end);
+      const joined = part.join("\n");
+      if (kind === "ul" || kind === "ol") {
+        const marker = kind === "ul" ? BULLET : NUMBER;
+        const items = [];
+        for (const one of part) {
+          if (marker.test(one)) items.push(one.replace(marker, ""));
+          else items[items.length - 1] += "\n" + one.trim();
+        }
+        out.push({ kind, items, start: kind === "ol" ? parseInt(line, 10) : 1, src: joined, at: starts[i] });
+      } else {
+        out.push({ kind, text: kind === "quote" ? part.map((one) => one.replace(QUOTE, "")).join("\n") : joined, src: joined,
+          at: starts[i] });
+      }
+      i = end;
+    }
+    return out;
+  }
+
+  // What a stream has written so far, its open marks closed.
+  function remend(text) {
+    let open = null;
+    // Where the text after the last closed fence starts: no mark in a code
+    // block before it is the tail's to close.
+    let afterFence = 0;
+    let at = 0;
+    for (const line of text.split("\n")) {
+      at += line.length + 1;
+      const fence = FENCE.exec(line);
+      if (!fence) continue;
+      if (!open) open = fence[1];
+      else if (closes(line, open)) {
+        open = null;
+        afterFence = Math.min(at, text.length);
+      }
+    }
+    if (open) return text + "\n" + open;
+    const cut = text.lastIndexOf("\n\n");
+    const start = Math.max(cut < 0 ? 0 : cut + 2, afterFence);
+    let tail = text.slice(start);
+    let ticks = null;
+    let from = 0;
+    for (const run of tail.matchAll(/`+/g)) {
+      if (!ticks) [ticks, from] = [run[0], run.index];
+      else if (run[0] === ticks) ticks = null;
+    }
+    // An opened span with words in it closes; one with none yet waits unseen.
+    if (ticks) tail = tail.slice(from + ticks.length).trim() ? tail + ticks : tail.slice(0, from);
+    if ((tail.replace(/(`+)[\s\S]*?\1/g, "").match(/\*\*/g)?.length ?? 0) % 2) {
+      const last = tail.lastIndexOf("**");
+      tail = tail.slice(last + 2).trim() ? tail + "**" : tail.slice(0, last);
+    }
+    // A link still arriving shows its words alone.
+    return text.slice(0, start) + tail.replace(/\[([^\]\n]*)\](?:\([^)\s]*)?$/, "$1");
+  }
+
+  function inline(text) {
+    const out = [];
+    let at = 0;
+    for (const hit of text.matchAll(INLINE)) {
+      const [whole, ticks, code, bold, lead, em, words, href] = hit;
+      const start = hit.index + (lead?.length ?? 0);
+      if (start > at) out.push(text.slice(at, start));
+      if (ticks) {
+        const shown = code.replace(/^ (.+) $/s, "$1");
+        const pill = node("code", "work-inline-code", shown);
+        pill.addEventListener("click", () => copy(shown, () => {
+          pill.dataset.copied = "true";
+          setTimeout(() => delete pill.dataset.copied, 1200);
+        }));
+        out.push(pill);
+      } else if (bold != null) out.push(node("strong", "", ...inline(bold)));
+      else if (em != null) out.push(node("em", "", ...inline(em)));
+      else {
+        const link = node("a", "", words);
+        link.href = href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        out.push(link);
+      }
+      at = hit.index + whole.length;
+    }
+    if (at < text.length) out.push(text.slice(at));
+    return out;
+  }
+
+  // Copies where the page may write the clipboard; elsewhere a tap does nothing.
+  function copy(text, done) {
+    navigator.clipboard?.writeText(text).then(done, () => {});
+  }
+
+  function drawBlock(block) {
+    if (block.kind === "code") {
+      const head = node("div", "work-code-head", node("span", "", block.lang));
+      if (navigator.clipboard) {
+        const press = button("work-copy", t("work.copy"), () => copy(block.text, () => {
+          press.textContent = t("work.copied");
+          setTimeout(() => { press.textContent = t("work.copy"); }, 1500);
+        }));
+        head.append(press);
+      }
+      return node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
+    }
+    if (block.kind === "hr") return node("hr", "work-md-rule");
+    if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text));
+    if (block.kind === "quote") return node("blockquote", "work-md-quote", node("p", "", ...inline(block.text)));
+    if (block.kind === "p") return node("p", "", ...inline(block.text));
+    const list = node(block.kind, "work-md-list", ...block.items.map((item) => node("li", "", ...inline(item))));
+    if (block.start > 1) list.start = block.start;
+    return list;
+  }
+
+  /* Draws `text` into `box`, keeping every block whose source held. While
+   * it streams, the blocks before its last two stand as drawn and only the
+   * tail after them is read again, however long the reply grows; a block
+   * still being written keeps its node, so its arrival plays once, and a
+   * block new to the stream arrives softly. A later block's growth never
+   * moves where an earlier complete line put a boundary. */
+  const proseDrawn = new WeakMap();
+  function prose(box, words, streaming = false) {
+    const text = String(words ?? "");
+    let drawn = proseDrawn.get(box);
+    if (!drawn) proseDrawn.set(box, drawn = { srcs: [], head: "", kept: 0 });
+    const from = streaming && drawn.head && text.startsWith(drawn.head) ? drawn.head.length : 0;
+    const kept = from ? drawn.kept : 0;
+    const tail = from ? text.slice(from) : text;
+    const parts = blocks(streaming ? remend(tail) : tail);
+    const was = drawn.srcs;
+    parts.forEach((part, i) => {
+      const at = kept + i;
+      const old = box.children[at];
+      if (old && was[at] === part.src) return;
+      const fresh = drawBlock(part);
+      if (streaming && old && at < was.length && old.tagName === fresh.tagName) {
+        old.replaceChildren(...fresh.childNodes);
+        if (old.tagName === "OL") old.start = fresh.start;
+        return;
+      }
+      if (streaming) fresh.classList.add("work-arrive");
+      if (old) old.replaceWith(fresh);
+      else box.append(fresh);
+    });
+    while (box.children.length > kept + parts.length) box.lastElementChild.remove();
+    was.length = kept + parts.length;
+    parts.forEach((part, i) => { was[kept + i] = part.src; });
+    if (!streaming) drawn.head = "";
+    else if (!from) [drawn.head, drawn.kept] = ["", 0];
+    if (streaming && parts.length > 2) {
+      drawn.head = text.slice(0, from + parts[parts.length - 2].at);
+      drawn.kept = kept + parts.length - 2;
+    }
+    return box;
+  }
+
+  /* A reply streams in a few characters a frame, as Dot writes, not in the
+   * lumps each read brings: gently while it keeps up, faster the further it
+   * falls behind. What a box held when it first streamed shows at once, and
+   * a stream that settles, or a reader who asked for less motion, shows
+   * whole. Only the view eases: whatever reads a reply aloud reads the text
+   * as it came. A reader at the log's end stays there through every frame. */
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const reveals = new WeakMap();
+  function smooth(box, words, working, follow) {
+    const text = String(words ?? "");
+    let one = reveals.get(box);
+    if (!one) reveals.set(box, one = { text, shown: text.length, frame: 0 });
+    let same = 0;
+    while (same < one.shown && same < text.length && one.text[same] === text[same]) same++;
+    one.shown = !working || still.matches ? text.length : same;
+    one.text = text;
+    one.follow = follow;
+    box.classList.toggle("work-streaming", !!working);
+    prose(box, text.slice(0, one.shown), true);
+    if (one.shown < text.length && !one.frame) one.frame = requestAnimationFrame(() => reveal(box));
+    return box;
+  }
+
+  function reveal(box) {
+    const one = reveals.get(box);
+    one.frame = 0;
+    if (!box.isConnected || one.shown >= one.text.length) return;
+    const pinned = one.follow?.pinned();
+    const behind = one.text.length - one.shown;
+    let end = one.shown + Math.min(behind, Math.max(PACE.minCharsPerFrame, Math.ceil(behind / PACE.backlogDivisor)));
+    // Never between the two halves of one character, such as an emoji.
+    const code = one.text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end++;
+    one.shown = end;
+    prose(box, one.text.slice(0, end), true);
+    if (pinned) one.follow.settle(true);
+    if (end < one.text.length) one.frame = requestAnimationFrame(() => reveal(box));
+  }
+
+  // A log follows its newest line while the person reads at its bottom.
+  // Scrolled up, it stays put and offers a way down, counting what arrived.
+  // A read draws once, so it follows once per read, right after the draw.
+  const atBottom = (log) => log.scrollHeight - log.clientHeight - log.scrollTop < PIN_GAP;
+  function follower(log) {
+    let unread = 0;
+    const down = button("work-new", t("work.new"), () => {
+      log.scrollTop = log.scrollHeight;
+      unread = 0;
+      paint(true);
+    }, "down", true);
+    down.hidden = true;
+    const paint = (bottom) => {
+      // A greeting the keyboard leaves no room for is nothing to go down to.
+      down.hidden = bottom || !log.querySelector(".work-message, details");
+      const words = unread ? t("work.unread", { n: unread }) : "";
+      if ((down.dataset.count ?? "") === words) return;
+      down.dataset.count = words;
+      down.replaceChildren(icon("down"), words);
+      down.setAttribute("aria-label", words || t("work.new"));
+    };
+    let held = true;
+    let height = 0;
+    log.addEventListener("scroll", () => {
+      // A scroll that arrives with a new size is the browser clamping to
+      // it, not the person: the resize below decides.
+      if (log.clientHeight !== height) return;
+      const bottom = atBottom(log);
+      held = bottom;
+      if (bottom) unread = 0;
+      paint(bottom);
+    }, { passive: true });
+    // The keyboard or a folded bar shrinks the log: a reader at its end stays there.
+    new ResizeObserver(() => {
+      height = log.clientHeight;
+      if (held) log.scrollTop = log.scrollHeight;
+      paint(atBottom(log));
+    }).observe(log);
+    return {
+      down,
+      pinned: () => atBottom(log),
+      settle(pinned, arrived = 0) {
+        if (pinned) {
+          log.scrollTop = log.scrollHeight;
+          unread = 0;
+        } else unread += arrived;
+        held = pinned || atBottom(log);
+        paint(held);
+      },
+    };
+  }
+
+  // A worker's briefing is no title: the task it carries, or what it was
+  // asked, is. These are the openings the PC's orchestration writes.
+  const BRIEFING = /^(?:This Zo pane reports turn\/start|You are a worker (?:in this window|borrowed by another)|You have \d+ orchestration message)/i;
+  function cleanTitle(raw) {
+    const title = String(raw ?? "").trim();
+    if (!BRIEFING.test(title)) return title;
+    const task = /carrying task (.+?)(?:\s*\(t-\d+\)|\. When your work|$)/s.exec(title)?.[1]
+      ?? /Now do this:\s*(.+)/s.exec(title)?.[1];
+    return task?.trim() ?? "";
+  }
+
   // Resolve only marks built into this page. A PC-supplied name is never a URL.
-  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')].map((tag) => {
-    const svg = atob(tag.content.split(",")[1]);
-    const name = /<title>([^<>]+)<\/title>/.exec(svg)?.[1];
-    return [tag.name.slice(5), { url: tag.content, name, tint: svg.includes("currentColor") }];
-  }));
-  const agentName = (pane) => marks.get(pane.agent?.toLowerCase())?.name || pane.agent;
+  // A mark is decoded the first time a pane names it, not every mark at start.
+  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')].map((tag) => [tag.name.slice(5), tag.content]));
+  function markOf(id) {
+    const found = marks.get(id);
+    if (typeof found !== "string") return found;
+    const svg = atob(found.split(",")[1]);
+    const data = { url: found, name: /<title>([^<>]+)<\/title>/.exec(svg)?.[1], tint: svg.includes("currentColor") };
+    marks.set(id, data);
+    return data;
+  }
+  const agentName = (pane) => markOf(pane.agent?.toLowerCase())?.name || pane.agent;
   function agentMark(agent, fallback = "") {
-    const name = String(agent || fallback || "?");
+    const name = String(agent || fallback || "?").replace(/^direct:/, "");
     const mark = node("span", "work-symbol");
     mark.setAttribute("aria-hidden", "true");
     const lookup = (id) => {
       const key = id.toLowerCase();
-      return marks.get(key) || marks.get(key.split(/[- /:]/)[0]);
+      return markOf(key) || markOf(key.split(/[- /:]/)[0]);
     };
     const data = lookup(name) || lookup(fallback);
     if (data) {
@@ -87,6 +447,25 @@ self.phoneWork = function phoneWork(context) {
     return mark;
   }
 
+  /* One tap, one request. On a control that sends, runs or removes, a second
+   * tap on the same spot within a double tap's time, with nothing typed
+   * between, is the same finger again: whatever the first tap put there (the
+   * next row, a stop where send stood) is left alone. Other taps, and clicks
+   * from a keyboard or assistive tech (detail 0), are never held back. */
+  const BOUNCE = Object.freeze({ ms: 300, px: 12 });
+  let taps = [null, null];
+  addEventListener("click", (event) => {
+    taps = [taps[1], event.detail ? { at: event.timeStamp, x: event.clientX, y: event.clientY } : null];
+  }, true);
+  for (const kind of ["input", "keydown"]) addEventListener(kind, () => { taps = [null, null]; }, true);
+  function once(run) {
+    return (event) => {
+      const [before, now] = taps;
+      const again = before && now && now.at - before.at < BOUNCE.ms && Math.hypot(now.x - before.x, now.y - before.y) <= BOUNCE.px;
+      if (!again) run(event);
+    };
+  }
+
   function button(cls, label, run, glyph, iconOnly = false) {
     const item = node("button", cls);
     item.type = "button";
@@ -99,12 +478,23 @@ self.phoneWork = function phoneWork(context) {
     return item;
   }
 
+  // A light tap the person feels, in the app only; it never waits.
+  function haptic(kind = "selection") {
+    if (device) void device("haptic", { kind });
+  }
+
   function sheet(label, ...children) {
     const previous = document.activeElement;
-    const close = button("work-icon", t("work.close"), dismiss, "close", true);
-    const dialog = node("dialog", "work-sheet",
+    const close = button("work-icon", t("work.close"), () => leave(dialog), "close", true);
+    const handle = node("div", "work-sheet-handle");
+    handle.setAttribute("aria-hidden", "true");
+    const dialog = node("dialog", "work-sheet", handle,
       node("header", "work-line", node("h2", "", label), close), ...children);
     dialog.setAttribute("aria-label", label);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      leave(dialog);
+    });
     dialog.addEventListener("close", () => {
       dialog.remove();
       if (previous?.isConnected && !document.querySelector("dialog.work-sheet[open]")) previous.focus({ preventScroll: true });
@@ -112,6 +502,70 @@ self.phoneWork = function phoneWork(context) {
     dismiss();
     document.body.append(dialog);
     dialog.showModal();
+    draggable(dialog);
+    haptic();
+  }
+
+  /* The person closes a sheet (its ×, Escape or a drag): it slides away on
+   * the sheet's curve, then goes. A sheet replaced by code still goes at
+   * once through dismiss(); with reduced motion nothing slides. */
+  function leave(dialog) {
+    if (!dialog.isConnected || dialog.classList.contains("work-leaving")) return;
+    haptic();
+    dialog.classList.add("work-leaving");
+    void Promise.all(dialog.getAnimations().map((one) => one.finished)).catch(() => {}).then(() => {
+      if (!dialog.isConnected) return;
+      dialog.close();
+      dialog.remove();
+    });
+  }
+
+  /* Drag to dismiss: only down, only with the sheet's own list at its top,
+   * never from a field or a range being typed in. The sheet follows the
+   * finger on the GPU (translate3d), then either settles back or slides out
+   * and closes; a reduced-motion setting keeps the gesture, without the slide. */
+  function draggable(dialog) {
+    let from = null;
+    const typing = (target) => target.closest?.("input, textarea, select, [contenteditable]");
+    const move = (y) => { dialog.style.transform = y > 0 ? `translate3d(0, ${y}px, 0)` : ""; };
+    dialog.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || dialog.scrollTop > 0 || typing(event.target)) return;
+      from = { x: event.clientX, y: event.clientY, at: event.timeStamp, id: event.pointerId, dragging: false };
+    });
+    dialog.addEventListener("pointermove", (event) => {
+      if (!from || event.pointerId !== from.id) return;
+      const dy = event.clientY - from.y;
+      if (!from.dragging) {
+        // Sideways or upward first, or a list that scrolled meanwhile: not ours.
+        if (dialog.scrollTop > 0 || dy < -SHEET.slopPx || Math.abs(event.clientX - from.x) > SHEET.slopPx && Math.abs(event.clientX - from.x) > dy) {
+          from = null;
+          return;
+        }
+        if (dy < SHEET.slopPx) return;
+        from.dragging = true;
+        dialog.classList.add("work-dragging");
+        dialog.setPointerCapture?.(event.pointerId);
+      }
+      move(dy);
+    });
+    const end = (event) => {
+      if (!from || event.pointerId !== from.id) return;
+      const { dragging, y, at } = from;
+      from = null;
+      if (!dragging) return;
+      dialog.classList.remove("work-dragging");
+      const dy = Math.max(0, event.clientY - y);
+      const speed = dy / Math.max(1, event.timeStamp - at);
+      if (event.type === "pointerup" && (dy > dialog.offsetHeight * SHEET.dismissShare || speed > SHEET.flickPxPerMs)) {
+        // A click that ends a drag lands nowhere; the next one does.
+        const swallow = (click) => { click.stopPropagation(); click.preventDefault(); };
+        addEventListener("click", swallow, { capture: true, once: true });
+        setTimeout(() => removeEventListener("click", swallow, true), 0);
+        leave(dialog);
+      } else move(0);
+    };
+    dialog.addEventListener("pointerup", end);
+    dialog.addEventListener("pointercancel", end);
   }
 
   function dismiss() {
@@ -122,15 +576,16 @@ self.phoneWork = function phoneWork(context) {
     dialog?.remove();
   }
 
-  function entry(placeholder, send, rows = 1) {
-    const box = node(rows > 1 ? "textarea" : "input", "work-entry");
-    if (rows > 1) box.rows = rows;
+  function entry(placeholder, send, rows) {
+    const box = node(rows ? "textarea" : "input", "work-entry");
+    if (rows) box.rows = rows;
     else box.type = "text";
     box.placeholder = placeholder;
     box.setAttribute("aria-label", placeholder);
     box.autocomplete = "off";
     box.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.isComposing && !event.repeat) {
+      // keyCode 229: an IME still composing on WebKits that do not say so.
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
         event.preventDefault();
         send();
       }
@@ -138,9 +593,11 @@ self.phoneWork = function phoneWork(context) {
     return box;
   }
 
-  function issue(text) {
-    const fault = orderFault(text);
-    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length }) : "";
+  // What keeps words from going, against the receiver's own limit when it
+  // names one (the phone's assistant does), else the PC's.
+  function issue(text, limit = instructBytes) {
+    const fault = orderFault(text, limit);
+    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit }) : "";
   }
 
   let board = null;
@@ -158,10 +615,11 @@ self.phoneWork = function phoneWork(context) {
   let generation = 0;
   const activity = new Map();
   const group = (pane) => t(`group.${pane.group}`);
-  const label = (pane) => pane.review?.title || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
+  const titled = (pane) => cleanTitle(pane.review?.title);
+  const label = (pane) => titled(pane) || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
   const details = (pane, ...extra) => [
-    ...extra, pane.review?.title && agentName(pane), flow?.model || pane.review?.model,
-    flow && pane.review?.title && pane.task, !pane.task && !pane.review?.title && pane.id,
+    ...extra, titled(pane) && agentName(pane), flow?.model || pane.review?.model,
+    flow && titled(pane) && pane.task, !pane.task && !titled(pane) && pane.id,
   ].filter((part, index, all) => part && all.indexOf(part) === index).join(" · ");
   const updateTime = (pane) => pane.review?.at || pane.sinceMs;
   const identity = (pane) => pane.review?.seat || JSON.stringify([pane.id, pane.task, pane.agent, pane.name]);
@@ -170,7 +628,10 @@ self.phoneWork = function phoneWork(context) {
   const visiblePanes = () => panes().filter((p) => !source || sourceOf(p) === source);
   const current = () => panes().find((p) => identity(p) === selected);
   const canRead = () => context.supportsWork(board) && board.canReview === true;
-  const accessHint = (key) => t(context.supportsWork(board) ? key : "work.updatePc");
+  const accessHint = (key) => {
+    if (!context.supportsWork(board)) return t("work.updatePc");
+    return t(typeof board.mobileAccess === "boolean" && key !== "work.statusOnly" ? "work.pcGrant" : key);
+  };
   const empty = (s) => node("p", "work-empty", s);
 
   function clearTimer() {
@@ -204,11 +665,13 @@ self.phoneWork = function phoneWork(context) {
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
     sheet(t("work.permissions"),
       node("p", "work-sub", document.getElementById("phone-machine").textContent),
-      permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
-      permission("task.new", board.canStart),
-      permission("work.answer", board.canAnswer), permission("work.assistant", board.assistant),
+      ...(typeof board.mobileAccess === "boolean" && (board.mobileAccess || !board.canAnswer)
+        ? [permission("work.mobileAccess", board.mobileAccess)]
+        : [permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
+          permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
+          permission("work.assistant", board.assistant && !board.assistant.direct)]),
       ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
-      node("p", "work-sub", accessHint("work.pcGrant")), node("p", "work-sub", t("cu.help")),
+      ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
       node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
   }
 
@@ -236,18 +699,74 @@ self.phoneWork = function phoneWork(context) {
     if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
+    document.body.dataset.view = next;
     selected = pane ? identity(pane) : null;
     flow = null;
     stamp = "";
     if (next === "detail") {
       showDetail(pane, anchor);
     } else if (next === "assistant") {
-      root.replaceChildren(assistant.open(board), nav());
+      // With no PC there is nothing else to go to.
+      root.replaceChildren(assistant.open(board), ...(board.standalone ? [] : [nav()]));
     } else {
       showList();
     }
     callShortcut();
   }
+
+  // The app's drawer shows one of the two places, or starts a task on the PC.
+  self.zeroideShow = (tab) => {
+    if (!board || (board.standalone && tab !== "assistant")) return;
+    if (tab === "new") {
+      if (mode !== "list") go("list");
+      newTask();
+    } else if (mode !== tab && (tab === "assistant" || tab === "list")) go(tab);
+  };
+
+  // The keyboard is up while the composer's field has focus, or any field has
+  // focus and the screen has shrunk: the page folds what it can spare. The
+  // app's frame may shrink the page with the keyboard, so the composer does
+  // not wait for a shrink, and a button of the composer holds the fold its
+  // field opened. Left while the screen is still short, the page unfolds only
+  // once it grows back; left by a tap, once the tap has landed: either way a
+  // tap that closes the keyboard lands where it was aimed.
+  const typing = (target) => target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(target.type));
+  let width = 0;
+  let full = 0;
+  let pressed = false;
+  let shrunk = false;
+  const keyboard = (event) => {
+    const height = self.visualViewport?.height ?? innerHeight;
+    if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
+    shrunk = shrunk ? height < full - KEYBOARD_BACK_PX : height < full * 0.85;
+    const leaving = event?.type === "focusout";
+    const field = leaving ? event.relatedTarget : document.activeElement;
+    const folded = document.body.classList.contains("kb-open");
+    const composer = !!field?.closest?.(".work-editor") && (typing(field) || folded && !!event?.type.startsWith("focus"));
+    const open = composer || typing(field) && shrunk;
+    if (folded && !open && (leaving && shrunk || pressed)) return;
+    document.body.classList.toggle("kb-open", open);
+  };
+  self.visualViewport?.addEventListener("resize", keyboard);
+  addEventListener("resize", keyboard);
+  document.addEventListener("focusin", keyboard);
+  document.addEventListener("focusout", keyboard);
+  // A click is aimed by then, whatever its handler does; a pan cancels, and a
+  // press that never clicks (a long press, a tap on plain text) lets go soon after.
+  let letGo = 0;
+  const release = () => {
+    clearTimeout(letGo);
+    pressed = false;
+    keyboard();
+  };
+  addEventListener("pointerdown", () => {
+    clearTimeout(letGo);
+    pressed = true;
+  }, true);
+  addEventListener("pointerup", () => { letGo = setTimeout(release, 500); }, true);
+  for (const end of ["click", "pointercancel"]) addEventListener(end, release, true);
+  keyboard();
 
   function update(answer, wanted) {
     if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
@@ -266,7 +785,7 @@ self.phoneWork = function phoneWork(context) {
       machine.disabled = false;
       if (!machine.textContent) machine.textContent = t("work.permissions");
       machine.onclick = permissions;
-      go("list");
+      go(answer.standalone ? "assistant" : "list");
     }
     if (lost) {
       activity.clear();
@@ -317,10 +836,9 @@ self.phoneWork = function phoneWork(context) {
     const list = node("div", "work-items");
     list.tabIndex = 0;
     list.setAttribute("aria-label", t("work.title"));
-    const send = button("work-resume", t("instruct.open"), chooseTask, "edit");
     const create = button("work-primary", t("task.new"), newTask, "plus");
     const content = node("section", "work-list", heading, search, filters, list,
-      node("div", "work-line work-actions", send, create));
+      node("div", "work-line work-actions", create));
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
@@ -328,7 +846,7 @@ self.phoneWork = function phoneWork(context) {
 
   function newTask() {
     if (!board.canStart) {
-      return sheet(t("task.new"), node("p", "work-sub", t(board.canStart == null ? "task.update" : "task.grant")));
+      return sheet(t("task.new"), node("p", "work-sub", board.canStart == null ? t("task.update") : accessHint("task.grant")));
     }
     self.phoneTask({ ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss,
       opened(pane) {
@@ -341,16 +859,6 @@ self.phoneWork = function phoneWork(context) {
         void context.refresh();
       },
     });
-  }
-
-  function chooseTask() {
-    const available = visiblePanes().filter(keyOf);
-    const items = available.map((p) => button("work-choice", node("span", "work-line",
-      agentMark(p.agent), `${p.name} · ${label(p)}`), () => {
-      go("detail", p);
-      root.querySelector(".work-compose input")?.focus();
-    }));
-    sheet(t("instruct.open"), ...(items.length ? items : [empty(t("work.wait"))]));
   }
 
   function stateMark(pane) {
@@ -425,10 +933,7 @@ self.phoneWork = function phoneWork(context) {
       buttons.push(select);
     }
     controls.replaceChildren(...buttons);
-    const send = root.querySelector(".work-resume");
     root.querySelector(".work-actions .work-primary").disabled = isOffline();
-    send.disabled = isOffline() || !board.canInstruct;
-    send.hidden = !board.canInstruct || !rows.some((p) => !p.review?.readOnly);
     const q = query.trim().toLocaleLowerCase();
     const sorted = [...rows].sort((a, b) => Number(b.group === "attention") - Number(a.group === "attention")
       || updateTime(b) - updateTime(a));
@@ -472,7 +977,11 @@ self.phoneWork = function phoneWork(context) {
   }
 
   // A visible timeline follows active sessions from their own cursors.
-  // Fetch serially to leave room on the bridge for answers and stop.
+  // At most ACTIVITY_READS wait at once, a read an earlier pass left
+  // unanswered included: the app's bridge refuses every request past eight
+  // in flight, a stop included, so most of it stays free.
+  const ACTIVITY_READS = 3;
+  let activityOpen = 0;
   function preview({ at, role, text = "", tool }) {
     return { at, role, text: [...text].slice(0, PREVIEW_CHARS).join(""), tool };
   }
@@ -482,24 +991,33 @@ self.phoneWork = function phoneWork(context) {
     const start = generation;
     reading = true;
     let changed = false;
-    for (const pane of visiblePanes()) {
-      const key = identity(pane);
-      const previous = activity.get(key);
-      if (!pane.review || (previous && pane.group !== "working" && previous.group === pane.group &&
-          previous.at === updateTime(pane) && !previous.more)) continue;
-      const page = await historyPage(pane, previous ? { after: previous.next } : {});
-      if (generation !== start || query.trim() || !panes().some((p) => identity(p) === key)) break;
-      if (!page) continue;
-      const rows = previous && page.next >= previous.next ? previous.rows : [];
-      const live = page.live.slice(-RECENT_PER_PANE).map(preview);
-      const next = {
-        group: pane.group, at: updateTime(pane), next: page.next, more: page.more, live,
-        rows: [...rows, ...page.events.slice(-RECENT_PER_PANE).map(preview)].slice(-RECENT_PER_PANE),
-      };
-      activity.set(key, next);
-      changed ||= !previous || page.events.length || previous.next !== page.next ||
-        JSON.stringify(previous.live) !== JSON.stringify(live);
-    }
+    let stopped = false;
+    const queue = visiblePanes();
+    const reader = async () => {
+      for (let pane; !stopped && activityOpen < ACTIVITY_READS && (pane = queue.shift());) {
+        const key = identity(pane);
+        const previous = activity.get(key);
+        if (!pane.review || (previous && pane.group !== "working" && previous.group === pane.group &&
+            previous.at === updateTime(pane) && !previous.more)) continue;
+        activityOpen++;
+        const page = await historyPage(pane, previous ? { after: previous.next } : {}).finally(() => activityOpen--);
+        if (generation !== start || query.trim() || !panes().some((p) => identity(p) === key)) {
+          stopped = true;
+          return;
+        }
+        if (!page) continue;
+        const rows = previous && page.next >= previous.next ? previous.rows : [];
+        const live = page.live.slice(-RECENT_PER_PANE).map(preview);
+        const next = {
+          group: pane.group, at: updateTime(pane), next: page.next, more: page.more, live,
+          rows: [...rows, ...page.events.slice(-RECENT_PER_PANE).map(preview)].slice(-RECENT_PER_PANE),
+        };
+        activity.set(key, next);
+        changed ||= !previous || page.events.length || previous.next !== page.next ||
+          JSON.stringify(previous.live) !== JSON.stringify(live);
+      }
+    };
+    await Promise.all(Array.from({ length: ACTIVITY_READS }, reader));
     if (generation === start) {
       reading = false;
       if (changed && !query.trim()) paintTimeline();
@@ -521,7 +1039,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function showDetail(pane, anchor) {
-    const back = button("work-back", t("work.title"), () => go("list"), "back");
+    const back = button("work-back", t("work.title"), () => go("list"), "back", true);
     const tabs = node("div", "work-tabs");
     const paneTabs = ["all", "changes", "tools"];
     for (const tab of paneTabs) {
@@ -531,6 +1049,9 @@ self.phoneWork = function phoneWork(context) {
         flow.tab = tab;
         drawLog();
         flow.log.scrollTop = flow.positions[tab] ?? (tab === "all" ? flow.log.scrollHeight : 0);
+        // No scroll event follows a tab that does not scroll: the way down
+        // is put right here.
+        flow.follow.settle(flow.follow.pinned());
       });
       choice.dataset.tab = tab;
       tabs.append(choice);
@@ -538,24 +1059,27 @@ self.phoneWork = function phoneWork(context) {
     const log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", t("work.history"));
-    const newest = button("work-new", t("work.new"), toBottom, "down");
-    newest.hidden = true;
-    log.addEventListener("scroll", () => {
-      if (flow?.log === log && follows(log)) {
-        newest.hidden = true;
-        flow.unread = 0;
-      }
+    // One row holds the way back, the title and the settings. The title opens
+    // the rest of what is known about the task, and its parent and children.
+    const heading = button("work-title", "", () => {
+      const open = heading.getAttribute("aria-expanded") !== "true";
+      heading.setAttribute("aria-expanded", String(open));
+      screen.dataset.expanded = String(open);
     });
+    heading.setAttribute("aria-expanded", "false");
     flow = {
-      log, newest, tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
-      heading: node("h2", "work-subheading"), meta: node("div", "work-meta"),
-      start: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review,
-      failed: false, unread: 0, composer: null, links: node("div", "work-links"),
+      log, follow: follower(log), tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
+      heading, meta: node("div", "work-meta"), nodes: new Map(),
+      start: 0, base: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review, opened: {}, drawn: "",
+      failed: false, composer: null, links: node("div", "work-links"),
     };
     tabs.hidden = !pane.review;
     const screen = node("section", "work-detail",
-      node("div", "work-line", back, button("work-icon", t("work.permissions"), permissions, "settings", true)),
-      flow.heading, flow.meta, flow.links, tabs, node("div", "work-log-wrap", log, newest), flow.controls);
+      node("header", "work-line work-head", back,
+        node("div", "work-headline", node("h2", "work-subheading", heading), flow.meta),
+        button("work-icon", t("work.permissions"), permissions, "settings", true)),
+      flow.links, tabs, node("div", "work-log-wrap", log, flow.follow.down), flow.controls);
+    screen.dataset.expanded = "false";
     root.replaceChildren(screen);
     updateDetail(pane);
     drawLog();
@@ -572,7 +1096,7 @@ self.phoneWork = function phoneWork(context) {
     if (stamp !== mark) {
       stamp = mark;
       detail.heading.textContent = label(pane);
-      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), details(pane, sourceOf(pane), pane.name));
+      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), node("span", "", details(pane, sourceOf(pane), pane.name)));
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
@@ -596,6 +1120,7 @@ self.phoneWork = function phoneWork(context) {
     const destination = node("select", "work-target");
     destination.setAttribute("aria-label", t("instruct.target"));
     const box = entry(t("work.continue"), deliver);
+    box.enterKeyHint = "send";
     const send = button("work-send", t("instruct.send"), deliver, "up", true);
     const help = node("span", "work-sub");
     const note = node("p", "work-sub");
@@ -610,7 +1135,7 @@ self.phoneWork = function phoneWork(context) {
       }));
     }
     flow.controls.replaceChildren(node("div", "work-compose",
-      node("div", "work-line", destination, help), editor, note, suggestions));
+      node("div", "work-line work-target-row", destination, help), editor, note, suggestions));
 
     function deliver() {
       if (draft.sending || send.disabled || isOffline()) return;
@@ -637,7 +1162,9 @@ self.phoneWork = function phoneWork(context) {
           for (const target of devices) opts.push(new Option(target.label, target.id));
         }
         destination.replaceChildren(new Option(t("instruct.pick"), ""), ...opts);
-        if (active.review?.steer && draft.target !== "follow") draft.target = "";
+        // A readable session answers its own conversation unless the person
+        // chose a place still offered. A device that left asks again.
+        if (active.review && draft.note !== "gone" && !opts.some((one) => one.value === draft.target)) draft.target = "follow";
       }
       destination.value = draft.target;
       destination.disabled = draft.sending;
@@ -648,8 +1175,10 @@ self.phoneWork = function phoneWork(context) {
       const state = active.review?.steer ? "work.steer" : "work.ready";
       help.textContent = ready ? t(state) : t("work.draft");
       send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
+      // The help beside the destination already says when only a draft is
+      // possible; this line is for problems, receipts and where an order acts.
       note.textContent = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
-        : !ready ? t("work.saved") : draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
+        : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
       note.hidden = !note.textContent;
       note.dataset.error = String(!!error || !!draft.note && draft.note !== "accepted");
     }
@@ -658,17 +1187,20 @@ self.phoneWork = function phoneWork(context) {
     return paint;
   }
 
-  function record(row) {
+  function record(row, streaming = false) {
     const who = row.role === "user" ? t("work.me") : agentName(current());
     const time = row.at ? clock(row.at) : "";
     if (!row.role.startsWith("tool")) {
+      const text = String(row.text ?? "");
+      // What the person wrote stays as written; an agent's reply is markdown.
       const message = node("article", "work-message",
-        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")), node("p", "", row.text));
+        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")),
+        row.role === "user" ? node("p", "", text) : prose(node("div", "work-prose"), text, streaming));
       message.dataset.role = row.role;
       return message;
     }
     const head = node("summary", "", icon("terminal"),
-      node("span", "", row.tool || t(row.role === "tool" ? "work.tools" : "work.result")), time, icon("down"));
+      node("span", "", toolName(row)), time, icon("down"));
     const block = node("details", "work-tool", head);
     if (row.failed) head.classList.add("work-failure");
     if (row.text) block.append(node("pre", "", row.text));
@@ -676,71 +1208,138 @@ self.phoneWork = function phoneWork(context) {
     return block;
   }
 
+  const toolName = (row) => row.tool || t(row.role === "tool" ? "work.tools" : "work.result");
+
   function change(edit) {
-    const card = node("details", "work-file", node("summary", "", icon("edit"), edit.file, icon("down")));
+    const card = node("details", "work-file", node("summary", "", icon("edit"), node("span", "", edit.file), icon("down")));
     card.open = true;
+    const body = node("div", "work-diff-lines");
     for (const line of edit.lines) {
       const prefix = line.kind === "del" ? "−" : line.kind === "add" ? "+" : " ";
       const row = node("div", "work-diff", node("span", "", String(line.new ?? line.old ?? "")),
         node("code", "", prefix + " " + line.text));
       row.dataset.kind = line.kind;
-      card.append(row);
+      body.append(row);
     }
+    card.append(body);
     if (edit.omitted) card.append(node("p", "work-sub", t("work.omitted", { n: edit.omitted })));
     return card;
   }
 
   function drawLog() {
     const { log, tab, anchor } = flow;
-    const open = new Set([...log.querySelectorAll("details[open][data-index]")].map((one) => one.dataset.index));
-    const all = [...flow.rows, ...flow.live];
-    const children = [];
-    if (flow.folded) children.push(button("work-link", t("work.older"), () => readLog(true), "clock"));
-    if (flow.skipped) children.push(node("p", "work-sub", t("work.skipped")));
+    // A redraw leaves each disclosure of a tab as the person left it. A row
+    // keeps its key when earlier rows arrive in front of it.
+    if (flow.drawn) {
+      flow.opened[flow.drawn] = new Map([...log.querySelectorAll("details[data-key]")].map((one) => [one.dataset.key, one.open]));
+    }
+    // Only rows of the same tab and session are drawn again in place; a row
+    // drawn before stays the same node, a reply still arriving is patched.
+    const was = flow.drawn === tab ? flow.nodes : new Map();
+    flow.drawn = tab;
+    const kept = flow.opened[tab] ?? new Map();
+    const next = new Map();
+    const keep = (one, key) => {
+      one.dataset.key = key;
+      if (kept.has(key)) one.open = kept.get(key);
+      return one;
+    };
+    const items = [];
+    const extra = (key, sig, build) => items.push(keyed(was, next, key, sig, build));
+    if (flow.folded) extra("older", "", () => button("work-link", t("work.older"), () => readLog(true), "clock"));
+    if (flow.skipped) extra("skipped", "", () => node("p", "work-sub", t("work.skipped")));
+    const settled = flow.rows.length;
+    const rows = [];
     let target;
-    for (const [i, row] of all.entries()) {
+    for (const [i, row] of [...flow.rows, ...flow.live].entries()) {
+      const live = i >= settled;
+      const key = live ? `live:${i - settled}` : String(flow.base + i);
       if (tab === "changes") {
-        if (row.edits) children.push(...row.edits.map(change));
+        if (row.edits) {
+          items.push(...row.edits.map((edit, j) => keyed(was, next, `${key}:${j}`, live ? JSON.stringify(edit) : "",
+            () => keep(change(edit), `${key}:${j}`))));
+        }
         continue;
       }
-      if (tab === "tools" && !row.role.startsWith("tool")) continue;
-      const item = record(row);
-      item.dataset.index = String(i);
-      if (item.tagName === "DETAILS" && (tab === "tools" || open.has(item.dataset.index))) item.open = true;
+      const tool = row.role.startsWith("tool");
+      if (tab === "tools" && !tool) continue;
+      let item;
+      if (live && !tool && row.role !== "user") {
+        item = keyed(was, next, key, `${row.role}:${row.at}`, () => record(row, true));
+        smooth(item.querySelector(".work-prose"), String(row.text ?? ""), current()?.group === "working", flow.follow);
+      } else {
+        item = keyed(was, next, key, live ? JSON.stringify(row) : "", () => {
+          const one = record(row);
+          if (one.tagName === "DETAILS") {
+            one.open = tab === "tools";
+            keep(one, key);
+            [...one.querySelectorAll("details")].forEach((card, j) => keep(card, `${key}:${j}`));
+          }
+          return one;
+        });
+      }
       if (anchor && anchor.role === row.role && anchor.at === row.at && anchor.tool === row.tool &&
           anchor.text === preview(row).text) {
         target = item;
         item.classList.add("work-match");
         if (item.tagName === "DETAILS") item.open = true;
       }
-      children.push(item);
+      rows.push({ row, key, item, tool });
     }
-    if (!all.length && !flow.waiting && !flow.failed && tab === "all") {
+    // Two or more tools in a row fold into one line that opens to each of
+    // them; one with a failure opens by itself.
+    for (let i = 0; i < rows.length;) {
+      let end = i;
+      while (tab === "all" && end < rows.length && rows[end].tool) end++;
+      if (end - i < 2) {
+        items.push(rows[i++].item);
+        continue;
+      }
+      const run = rows.slice(i, end);
+      const key = `g:${run[0].key}`;
+      const failed = run.some((one) => one.row.failed);
+      const group = keyed(was, next, key, "", () => {
+        const one = keep(node("details", "work-tool-group", node("summary")), key);
+        if (!kept.has(key)) one.open = failed;
+        one.dataset.failed = String(failed);
+        return one;
+      });
+      if (failed && group.dataset.failed !== "true") group.open = true;
+      group.dataset.failed = String(failed);
+      if (run.some((one) => one.item === target)) group.open = true;
+      const head = group.firstElementChild;
+      const names = [...new Set(run.map((one) => toolName(one.row)))].join(", ");
+      const words = [t("work.toolGroup", { n: run.length }), names].join(" · ");
+      if (head.dataset.words !== words) {
+        head.dataset.words = words;
+        head.replaceChildren(icon("terminal"), node("span", "", words), icon("down"));
+      }
+      head.classList.toggle("work-failure", failed);
+      place(group, [head, ...run.map((one) => one.item)]);
+      items.push(group);
+      i = end;
+    }
+    if (!flow.rows.length && !flow.live.length && !flow.waiting && !flow.failed && tab === "all") {
       const last = current()?.review?.latest;
-      if (last) children.push(node("p", "work-preview", last));
-      children.push(empty(canRead() ? t("work.noLog") : accessHint("work.statusOnly")));
-    } else if (flow.waiting || flow.failed || !children.length) {
-      children.push(empty(t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty")));
+      if (last) extra("preview", last, () => node("p", "work-preview", last));
+      const words = canRead() ? t("work.noLog") : accessHint("work.statusOnly");
+      extra("empty", words, () => empty(words));
+    } else if (flow.waiting || flow.failed || !items.length) {
+      const words = t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty");
+      extra("empty", words, () => empty(words));
     }
-    if (flow.more) children.push(button("work-link", t("work.later"), () => readLog()));
-    log.replaceChildren(...children);
+    if (flow.more) extra("later", "", () => button("work-link", t("work.later"), () => readLog()));
+    flow.nodes = next;
+    place(log, items);
     for (const choice of flow.tabs.children) choice.setAttribute("aria-pressed", String(choice.dataset.tab === tab));
     if (target) {
       flow.anchor = null;
-      log.scrollTop += target.getBoundingClientRect().top - log.getBoundingClientRect().top;
+      // The match lands below the log's faded top edge, not under it.
+      log.scrollTop += target.getBoundingClientRect().top - log.getBoundingClientRect().top -
+        parseFloat(getComputedStyle(log).paddingTop);
       return true;
     }
     return false;
-  }
-
-  function follows(log) {
-    return log.scrollHeight - log.clientHeight - log.scrollTop < FOLLOW_GAP;
-  }
-
-  function toBottom() {
-    flow.log.scrollTop = flow.log.scrollHeight;
-    flow.newest.hidden = true;
-    flow.unread = 0;
   }
 
   async function readLog(older = false) {
@@ -767,16 +1366,25 @@ self.phoneWork = function phoneWork(context) {
       const { log } = flow;
       const top = log.scrollTop;
       const height = log.scrollHeight;
-      const follow = follows(log) || flow.waiting;
+      const follow = flow.follow.pinned() || flow.waiting;
       flow.waiting = false;
       if (page) {
         if (older || replace || flow.next == null) {
           flow.start = page.start;
           flow.folded = page.folded && page.start > 0;
         }
-        if (older) flow.rows.unshift(...page.events);
+        if (older) {
+          flow.rows.unshift(...page.events);
+          flow.base -= page.events.length;
+        }
         else {
-          if (replace) flow.rows = [];
+          if (replace) {
+            // A session that started over shares no rows, and so no disclosures.
+            flow.rows = [];
+            flow.base = 0;
+            flow.opened = {};
+            flow.drawn = "";
+          }
           flow.rows.push(...page.events);
           flow.live = page.live;
           flow.more = page.more;
@@ -785,24 +1393,18 @@ self.phoneWork = function phoneWork(context) {
       }
       if (!drawLog()) {
         if (older) log.scrollTop = top + log.scrollHeight - height;
-        else if (follow) toBottom();
-        else {
-          log.scrollTop = top;
-          if (page?.events.length) {
-            flow.unread += page.events.length;
-            flow.newest.textContent = t("work.unread", { n: flow.unread });
-            flow.newest.hidden = false;
-          }
-        }
+        else if (!follow) log.scrollTop = top;
+        flow.follow.settle(follow && !older, older ? 0 : page?.events.length ?? 0);
       }
     }
     if (page && !older) flow.next = page.next;
-    const fast = pane.group === "working" || !page;
-    timer = setTimeout(() => { timer = null; void readLog(); }, page?.more && !older ? 0 : fast ? LIVE_MS : context.pollMs);
+    const wait = page?.more && !older ? 0 : !page ? PACE.retryMs : pane.group === "working" ? PACE.pcPollMs : context.pollMs;
+    timer = setTimeout(() => { timer = null; void readLog(); }, wait);
   }
 
   const assistant = self.phoneAssistant({
-    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
+    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
+    place, prose, smooth, follower, haptic, once,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

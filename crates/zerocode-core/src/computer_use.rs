@@ -1010,6 +1010,8 @@ pub const EYE_IDLE_STOP_MS: u64 = 30_000;
 pub const EYE_FIRST_FRAME_MS: u64 = 2_000;
 /// What `watch` waits for: the first repaint, or the screen going still.
 pub const WATCH_UNTIL: &[&str] = &["change", "quiet"];
+/// Valid `--speed` profiles for foreground `--drive` cursor motion.
+pub const DRIVE_SPEED_VALUES: &[&str] = &["human", "fast"];
 /// How often the window reads a live reflex run's receipts, and with them its
 /// status (t-9205). An empirical poll: at 200 actions a minute a second holds
 /// about seven leaves against the helper's queue of
@@ -1257,7 +1259,7 @@ fn checked_parallel(raw: &str, background: bool) -> Result<Vec<Vec<Vec<String>>>
             if let Some(look) = parallel_look(&steps, background) {
                 return look.map_err(|why| format!("batch {batch}: {why}"));
             }
-            let steps = normalise_steps(steps, background)
+            let steps = normalise_steps(steps, background, false)
                 .map_err(|why| format!("batch {batch}: {why}"))?;
             match steps
                 .iter()
@@ -1380,7 +1382,7 @@ fn deadline_for_steps(mut methods: impl Iterator<Item = ComputerMethod>) -> u64 
 /// the first step runs, and normalised: every step answers an envelope, and
 /// an app step's picture is not taken.
 pub fn batch_commands(raw: &str) -> Result<Vec<Vec<String>>, String> {
-    checked_batch(raw, false)
+    checked_batch(raw, false, false)
 }
 
 /// Check the whole request before any step runs. The policy is applied
@@ -1448,9 +1450,9 @@ fn background_clipboard_chord(key: &str) -> bool {
         || (chord.key == "delete" && shift)
 }
 
-fn checked_batch(raw: &str, background: bool) -> Result<Vec<Vec<String>>, String> {
+fn checked_batch(raw: &str, background: bool, drive: bool) -> Result<Vec<Vec<String>>, String> {
     let steps = serde_json::from_str(raw).map_err(|_| batch_usage())?;
-    normalise_steps(steps, background)
+    normalise_steps(steps, background, drive)
 }
 
 fn batch_usage() -> String {
@@ -1459,7 +1461,11 @@ fn batch_usage() -> String {
     )
 }
 
-fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<String>>, String> {
+fn normalise_steps(
+    steps: Vec<Vec<String>>,
+    background: bool,
+    drive: bool,
+) -> Result<Vec<Vec<String>>, String> {
     let most = COMPUTER_BATCH_MAX_STEPS;
     if steps.is_empty() || steps.len() > most {
         return Err(format!(
@@ -1509,7 +1515,7 @@ fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<
                 .any(|flag| ELEMENT_INDEX_FLAGS.contains(&flag))
         {
             return Err(format!(
-                "step {n}: element indexes change after every action and every element wait-for — use coordinates, or batch from a fresh get-app-state"
+                "step {n}: element indexes change after every action and every element wait-for — target by --label and --role, use coordinates, or batch from a fresh get-app-state"
             ));
         }
         // A batch is looked at once, after: no frame of its steps, and no look
@@ -1518,6 +1524,16 @@ fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<
         step.retain(|word| word != "--full-state");
         if method.is_app_act() && !step.iter().any(|word| word == "--no-state") {
             step.push("--no-state".to_owned());
+        }
+        if drive {
+            if step.iter().any(|word| word == "--background") {
+                return Err(format!(
+                    "step {n} ({verb}): --drive and --background cannot go together"
+                ));
+            }
+            if allowed(method).contains(&"drive") && !step.iter().any(|word| word == "--drive") {
+                step.push("--drive".to_owned());
+            }
         }
         let command = checked_step(&step, background)
             .map_err(|error| format!("step {n} ({verb}): {error}"))?;
@@ -4483,6 +4499,7 @@ fn parse_flags(
         ("sheet", "sheet"),
         ("table", "table"),
         ("range", "range"),
+        ("speed", "speed"),
     ] {
         if let Some(value) = optional_string_allowing_empty(&flags, flag)? {
             params.insert(key.into(), Value::String(value));
@@ -4508,6 +4525,7 @@ fn parse_flags(
             crate::computer_use_protocol::identity::ALLOW_SELF_KEY,
         ),
         ("instant", "instant"),
+        ("drive", "drive"),
         ("pass", "pass"),
         ("fail", "fail"),
         ("diff", "diff"),
@@ -4599,7 +4617,11 @@ fn parse_flags(
     {
         params.insert(
             BATCH_COMMANDS_FLAG.into(),
-            json!(checked_batch(&raw, background)?),
+            json!(checked_batch(
+                &raw,
+                background,
+                flags.contains_key("drive")
+            )?),
         );
     }
     if method == ComputerMethod::Parallel
@@ -4694,6 +4716,7 @@ fn takes_no_value(name: &str) -> bool {
             | "allow-self"
             | "browser-chrome"
             | "instant"
+            | "drive"
             | "pass"
             | "fail"
             | "diff"
@@ -4771,6 +4794,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ComputerMethod::GetAppState => OBSERVE,
         ComputerMethod::Click => &[
             "background",
+            "drive",
+            "speed",
             "json",
             "app",
             "worktree",
@@ -4813,6 +4838,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::Scroll => &[
             "background",
+            "drive",
             "json",
             "app",
             "worktree",
@@ -4829,6 +4855,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             WINDOW_FRAME_FLAG,
         ],
         ComputerMethod::Drag => &[
+            "drive",
+            "speed",
             "json",
             "app",
             "worktree",
@@ -4847,6 +4875,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::TypeText | ComputerMethod::PasteText => &[
             "background",
+            "drive",
             "json",
             "app",
             "worktree",
@@ -4857,8 +4886,23 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "no-screenshot",
             "text",
         ],
-        ComputerMethod::PressKey | ComputerMethod::Hotkey => &[
+        ComputerMethod::PressKey => &[
             "background",
+            "drive",
+            "json",
+            "app",
+            "worktree",
+            "session",
+            "window-id",
+            "window-index",
+            "restore-window",
+            "no-screenshot",
+            "key",
+            "confirming",
+        ],
+        ComputerMethod::Hotkey => &[
+            "background",
+            "drive",
             "json",
             "app",
             "worktree",
@@ -4872,6 +4916,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::SetValue => &[
             "background",
+            "drive",
+            "speed",
             "json",
             "app",
             "worktree",
@@ -4887,7 +4933,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::Screenshot => &["json", "display", "region", "full-res", "viewer"],
         ComputerMethod::Zoom => &["json", "display", "region"],
-        ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant"],
+        ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant", "drive", "speed"],
         ComputerMethod::MouseClick => &[
             "json",
             "x",
@@ -4896,6 +4942,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "click-count",
             "modifiers",
             "instant",
+            "drive",
+            "speed",
             "allow-self",
             "confirming",
         ],
@@ -4907,6 +4955,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "to-y",
             "steps",
             "instant",
+            "drive",
+            "speed",
             "allow-self",
             "confirming",
         ],
@@ -5012,14 +5062,20 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ComputerMethod::SoundRead => &["json", "after"],
         ComputerMethod::SoundWait => &["json", "label", "min-confidence", "timeout-ms", "after"],
         ComputerMethod::Watch => &["json", "until", "timeout-ms", "display"],
-        ComputerMethod::Batch | ComputerMethod::Parallel
+        ComputerMethod::Batch if crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD => {
+            &["json", BATCH_COMMANDS_FLAG, "background", "drive"]
+        }
+        ComputerMethod::Batch => &["json", BATCH_COMMANDS_FLAG, "drive"],
+        ComputerMethod::Parallel
             if crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD =>
         {
             &["json", BATCH_COMMANDS_FLAG, "background"]
         }
-        ComputerMethod::Batch | ComputerMethod::Parallel => &["json", BATCH_COMMANDS_FLAG],
+        ComputerMethod::Parallel => &["json", BATCH_COMMANDS_FLAG],
         ComputerMethod::Walk => &[
             "background",
+            "drive",
+            "speed",
             "json",
             "goal",
             "app",
@@ -5111,6 +5167,19 @@ fn validate(
         ));
     }
     let has = |key: &str| params.contains_key(key);
+    if has("drive") && params.get("background") == Some(&Value::Bool(true)) {
+        return Err("--drive and --background cannot go together".into());
+    }
+    if let Some(speed) = params.get("speed").and_then(Value::as_str)
+        && !DRIVE_SPEED_VALUES.contains(&speed)
+    {
+        return Err("--speed must be human or fast".into());
+    }
+    if params.get("session").and_then(Value::as_str) == Some(MARK_SNAPSHOT_SESSION) {
+        return Err(format!(
+            "--session '{MARK_SNAPSHOT_SESSION}' is reserved for --mark looks; use observe --marks and target with --mark --look"
+        ));
+    }
     if has("windowId") && has("windowIndex") {
         return Err("use either --window-id or --window-index, not both".into());
     }
@@ -5234,12 +5303,13 @@ fn validate(
                 return Err("--text may not be empty".into());
             }
         }
-        ComputerMethod::PressKey => validate_press_key(
-            params
+        ComputerMethod::PressKey => {
+            let key = params
                 .get("key")
                 .and_then(Value::as_str)
-                .ok_or("missing required --key")?,
-        )?,
+                .ok_or("missing required --key")?;
+            validate_press_key(key)?;
+        }
         ComputerMethod::Hotkey => validate_hotkey(
             params
                 .get("key")
@@ -5682,8 +5752,6 @@ const MARK_CLICK_REFUSES: &[(&str, &str)] = &[
     ("elementIndex", "--element-index"),
     ("x", "--x"),
     ("y", "--y"),
-    ("session", "--session"),
-    ("worktree", "--worktree"),
     ("restoreWindow", "--restore-window"),
     ("text", "--text"),
     ("label", "--label"),
@@ -6060,9 +6128,9 @@ pub fn usage() -> String {
         "  the desktop, no app named — screen points, the mouse and the keys where a person has them:",
         "  zerocode-computer screenshot [--display N] [--region x,y,w,h] [--full-res] [--viewer <id>] [--json]",
         "  zerocode-computer zoom --region x,y,w,h [--display N] [--json]",
-        "  zerocode-computer mouse-move --x X --y Y [--steps N] [--instant] [--json]",
-        "  zerocode-computer mouse-click --x X --y Y [--mouse-button left|right|middle] [--click-count N] [--modifiers chord] [--instant] [--json]",
-        "  zerocode-computer mouse-drag --from-x X --from-y Y --to-x X --to-y Y [--steps N] [--instant] [--json]",
+        "  zerocode-computer mouse-move --x X --y Y [--steps N] [--instant] [--drive] [--json]",
+        "  zerocode-computer mouse-click --x X --y Y [--mouse-button left|right|middle] [--click-count N] [--modifiers chord] [--instant] [--drive] [--json]",
+        "  zerocode-computer mouse-drag --from-x X --from-y Y --to-x X --to-y Y [--steps N] [--instant] [--drive] [--json]",
         "  zerocode-computer mouse-scroll --x X --y Y [--dx N] [--dy N] [--json]",
         "  zerocode-computer cursor-position [--json]",
         "  zerocode-computer key --key <key|modifier+key> [--json]",
@@ -7778,8 +7846,16 @@ mod tests {
                 "--window-id",
             ),
             (
-                &["click", "--mark", "3", "--look", "L", "--session", "s"][..],
-                "--session",
+                &[
+                    "click",
+                    "--mark",
+                    "3",
+                    "--look",
+                    "L",
+                    "--session",
+                    MARK_SNAPSHOT_SESSION,
+                ][..],
+                MARK_SNAPSHOT_SESSION,
             ),
             (
                 &["click", "--app", "X", "--element-index", "2", "--look", "L"][..],
@@ -7789,6 +7865,17 @@ mod tests {
             let refused = parse_command(&words(argv)).unwrap_err();
             assert!(refused.contains(words_), "{argv:?}: {refused}");
         }
+        let scoped_mark = parse_command(&words(&[
+            "click",
+            "--mark",
+            "3",
+            "--look",
+            "L",
+            "--session",
+            "sess-1",
+        ]))
+        .unwrap();
+        assert_eq!(scoped_mark.params["session"], "sess-1");
         let marked =
             parse_command(&words(&["observe", "--app", "Mail", "--marks", "--diff"])).unwrap();
         assert_eq!(marked.params["marks"], true);
@@ -11489,6 +11576,138 @@ mod tests {
         assert!(parse_command(&words(&["key", "--key", "a", "--instant"])).is_err());
     }
 
+    #[test]
+    fn mouse_drive_flag_is_accepted_on_mouse_verbs_and_omitted_by_default() {
+        let move_default = parse_command(&words(&["mouse-move", "--x", "10", "--y", "20"]))
+            .expect("default mouse-move parses");
+        assert!(move_default.params.get("drive").is_none());
+
+        let move_drive =
+            parse_command(&words(&["mouse-move", "--x", "10", "--y", "20", "--drive"]))
+                .expect("drive mouse-move parses");
+        assert_eq!(move_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let click_drive = parse_command(&words(&[
+            "mouse-click",
+            "--x",
+            "10",
+            "--y",
+            "20",
+            "--drive",
+        ]))
+        .expect("drive mouse-click parses");
+        assert_eq!(click_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let drag_drive = parse_command(&words(&[
+            "mouse-drag",
+            "--from-x",
+            "1",
+            "--from-y",
+            "2",
+            "--to-x",
+            "30",
+            "--to-y",
+            "40",
+            "--drive",
+        ]))
+        .expect("drive mouse-drag parses");
+        assert_eq!(drag_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        assert!(parse_command(&words(&["key", "--key", "a", "--drive"])).is_err());
+    }
+
+    #[test]
+    fn drive_and_speed_flags_work_on_app_verbs_batch_and_walk_and_reject_conflicts() {
+        let click_drive = parse_command(&words(&[
+            "click", "--app", "Safari", "--label", "Search", "--drive", "--speed", "fast",
+        ]))
+        .expect("click --drive --speed fast parses");
+        assert_eq!(click_drive.params.get("drive"), Some(&Value::Bool(true)));
+        assert_eq!(click_drive.params.get("speed"), Some(&json!("fast")));
+
+        let set_val = parse_command(&words(&[
+            "set-value",
+            "--app",
+            "Safari",
+            "--element-index",
+            "2",
+            "--value",
+            "hello",
+            "--drive",
+            "--speed",
+            "human",
+        ]))
+        .expect("set-value --drive --speed human parses");
+        assert_eq!(set_val.params.get("drive"), Some(&Value::Bool(true)));
+        assert_eq!(set_val.params.get("speed"), Some(&json!("human")));
+
+        let type_drive = parse_command(&words(&[
+            "type-text",
+            "--app",
+            "Safari",
+            "--text",
+            "hello",
+            "--drive",
+        ]))
+        .expect("type-text --drive parses");
+        assert_eq!(type_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let key_drive = parse_command(&words(&[
+            "press-key",
+            "--app",
+            "Safari",
+            "--key",
+            "Return",
+            "--drive",
+        ]))
+        .expect("press-key --drive parses");
+        assert_eq!(key_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let batch_drive = parse_command(&words(&[
+            "batch",
+            "--drive",
+            "--commands",
+            r#"[["click","--app","Safari","--label","Search","--drive"]]"#,
+        ]))
+        .expect("batch --drive parses");
+        assert_eq!(batch_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let walk_drive = parse_command(&words(&[
+            "walk",
+            "--app",
+            "Safari",
+            "--goal",
+            "Search items",
+            "--drive",
+            "--speed",
+            "fast",
+        ]))
+        .expect("walk --drive --speed fast parses");
+        assert_eq!(walk_drive.params.get("drive"), Some(&Value::Bool(true)));
+        assert_eq!(walk_drive.params.get("speed"), Some(&json!("fast")));
+
+        assert!(
+            parse_command(&words(&[
+                "click",
+                "--app",
+                "Safari",
+                "--label",
+                "Search",
+                "--drive",
+                "--background",
+            ]))
+            .unwrap_err()
+            .contains("--drive and --background cannot go together")
+        );
+        assert!(
+            parse_command(&words(&[
+                "click", "--app", "Safari", "--label", "Search", "--drive", "--speed", "turbo",
+            ]))
+            .unwrap_err()
+            .contains("--speed must be human or fast")
+        );
+    }
+
     /// t-37883: a control on a window with no tree is named by the words its
     /// pixels show — the line it follows tells recurring words apart, a nudge
     /// moves the press off the words — and by nothing else at once.
@@ -11996,7 +12215,7 @@ mod tests {
             "Shift+Delete",
         ] {
             let steps = json!([first, ["key", "--key", key]]);
-            let why = checked_batch(&steps.to_string(), true).unwrap_err();
+            let why = checked_batch(&steps.to_string(), true, false).unwrap_err();
             assert!(
                 why.starts_with("step 2 (key)") && why.contains("clipboard"),
                 "{why}"
@@ -12024,7 +12243,7 @@ mod tests {
                     .contains("--background")
             );
             let first = ["type-text", "--app=A", "--text=first"];
-            assert!(checked_batch(&json!([first, step]).to_string(), true).is_err());
+            assert!(checked_batch(&json!([first, step]).to_string(), true, false).is_err());
             assert!(batch_commands(&json!([first, explicit]).to_string()).is_err());
         }
     }
@@ -12062,7 +12281,7 @@ mod tests {
                 "--timeout-ms=5"
             ],
         ]);
-        let batch = checked_batch(&steps.to_string(), true).unwrap();
+        let batch = checked_batch(&steps.to_string(), true, false).unwrap();
         assert_eq!(batch[1][0], "press-key");
         assert_eq!(
             checked_parallel(&json!([steps]).to_string(), true).unwrap(),
@@ -12617,6 +12836,237 @@ mod tests {
                 .iter()
                 .all(|step| step.iter().any(|word| word == "--window-frame")),
             "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn batch_drive_propagates_to_eligible_scoped_steps_only_and_rejects_background_and_mark_session()
+     {
+        let parsed = parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            json!([
+                ["key", "--key", "Return"],
+                ["wait", "--ms", "500"],
+                ["watch", "--until", "quiet", "--timeout-ms", "1500"],
+                ["activate", "--app", "Safari"],
+                ["click", "--app", "Safari", "--label", "Search"],
+                ["press-key", "--app", "Safari", "--key", "Return"],
+            ])
+            .to_string(),
+            "--json".into(),
+        ])
+        .expect("batch --drive parses");
+        let steps = batch_steps(&parsed);
+        assert!(
+            steps[4].iter().any(|w| w == "--drive"),
+            "click gets --drive: {:?}",
+            steps[4]
+        );
+        assert!(
+            steps[5].iter().any(|w| w == "--drive"),
+            "press-key gets --drive: {:?}",
+            steps[5]
+        );
+        for (idx, step) in steps.iter().enumerate().take(4) {
+            assert!(
+                !step.iter().any(|w| w == "--drive"),
+                "step {idx} must not receive --drive: {step:?}"
+            );
+            assert!(
+                !step.iter().any(|w| w == "--foreground"),
+                "step {idx} must not receive implicit --foreground: {step:?}"
+            );
+        }
+
+        let conflict = parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            json!([[
+                "click",
+                "--app",
+                "Safari",
+                "--label",
+                "Search",
+                "--background"
+            ]])
+            .to_string(),
+            "--json".into(),
+        ]);
+        assert!(
+            conflict.is_err(),
+            "batch --drive must reject a --background step"
+        );
+
+        for args in [
+            vec![
+                "click",
+                "--app",
+                "Safari",
+                "--element-index",
+                "3",
+                "--session",
+                MARK_SNAPSHOT_SESSION,
+                "--json",
+            ],
+            vec![
+                "get-app-state",
+                "--app",
+                "Safari",
+                "--session",
+                MARK_SNAPSHOT_SESSION,
+                "--json",
+            ],
+        ] {
+            let argv: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(
+                parse_command(&argv).is_err(),
+                "explicit mark session must be rejected: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn press_key_rejects_mark_and_expected_sha256_cli_flags() {
+        let digest = "a".repeat(64);
+        for bad in [
+            &[
+                "press-key",
+                "--mark",
+                "1",
+                "--look",
+                "77.1",
+                "--key",
+                "Return",
+            ][..],
+            &[
+                "press-key",
+                "--mark",
+                "1",
+                "--look",
+                "77.1",
+                "--key",
+                "Return",
+                "--expected-sha256",
+                &digest,
+            ][..],
+            &[
+                "press-key",
+                "--app",
+                "Safari",
+                "--key",
+                "Return",
+                "--expected-sha256",
+                &digest,
+            ][..],
+        ] {
+            assert!(parse_command(&words(bad)).is_err(), "must reject: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn walk_step_report_and_batch_answer_preserve_ide_wait_for_and_watch_receipts() {
+        let click_argv = words(&[
+            "click",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--x",
+            "10",
+            "--y",
+            "10",
+        ]);
+        let click_step = walk_step_report(
+            1,
+            &click_argv,
+            true,
+            Some(&json!({
+                "ok": true,
+                "result": {
+                    "action": { "targetWindowId": 41, "actedWindow": { "id": 41, "pid": 42 } },
+                    "snapshot": { "id": "snap-1", "window": { "id": 41 } }
+                }
+            })),
+            "",
+        );
+        let wait_for_argv = words(&[
+            "wait-for",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--text",
+            "Done",
+        ]);
+        let wait_for_step = |result: Value| {
+            walk_step_report(
+                2,
+                &wait_for_argv,
+                true,
+                Some(&json!({ "ok": true, "result": result })),
+                "",
+            )
+        };
+        let pos_answer = batch_answer(
+            vec![
+                click_step.clone(),
+                wait_for_step(json!({
+                    "satisfied": true, "absent": false, "looks": 1, "reads": 1,
+                    "elapsedMs": 15, "budgetMs": 5000, "budgetCapped": false,
+                    "matches": [{ "index": 3, "role": "AXStaticText", "label": "Done" }],
+                    "app": "Fixture", "window": { "id": 41, "title": "Main" }, "snapshotId": "snap-2"
+                })),
+            ],
+            2,
+            20,
+            false,
+        );
+        let steps = pos_answer["result"]["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["result"]["snapshot"]["window"]["id"], 41);
+        assert_eq!(steps[1]["verb"], "wait-for");
+        assert_eq!(steps[1]["result"]["absent"], false);
+        assert_eq!(steps[1]["result"]["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(steps[1]["result"]["app"], "Fixture");
+        assert_eq!(steps[1]["result"]["window"]["id"], 41);
+        assert_eq!(steps[1]["result"]["snapshotId"], "snap-2");
+
+        let neg_answer = batch_answer(
+            vec![
+                click_step.clone(),
+                wait_for_step(json!({
+                    "satisfied": true, "absent": true, "looks": 1, "reads": 1,
+                    "elapsedMs": 12, "budgetMs": 5000, "budgetCapped": false,
+                    "matches": [], "app": "OtherApp", "window": { "id": 99 }, "snapshotId": "snap-other"
+                })),
+            ],
+            2,
+            20,
+            false,
+        );
+        let neg_step = &neg_answer["result"]["steps"][1];
+        assert_eq!(neg_step["result"]["absent"], true);
+        assert_eq!(neg_step["result"]["matches"], json!([]));
+        assert_eq!(neg_step["result"]["app"], "OtherApp");
+        assert_eq!(neg_step["result"]["window"]["id"], 99);
+
+        let watch_argv = words(&["watch", "--until", "quiet", "--timeout-ms", "1500"]);
+        let watch_ok = walk_step_report(
+            2,
+            &watch_argv,
+            true,
+            Some(
+                &json!({ "ok": true, "result": { "satisfied": true, "until": "quiet", "elapsedMs": 45 } }),
+            ),
+            "",
+        );
+        let watch_answer = batch_answer(vec![click_step, watch_ok], 2, 50, false);
+        assert_eq!(watch_answer["result"]["steps"][1]["verb"], "watch");
+        assert_eq!(
+            watch_answer["result"]["steps"][1]["result"]["until"],
+            "quiet"
         );
     }
 }

@@ -102,7 +102,7 @@ private func controlWaitMs(_ params: [String: JSONValue]) throws -> Int {
 /// waiting for a connection and for this app's lock.
 struct SetValueDeadline {
     static var nowMs: Int { Int(HostUptimeClock().nowNs() / 1_000_000) }
-    private let endMs: Int
+    let endMs: Int
 
     init(_ params: [String: JSONValue], startedMs: Int) throws {
         let waitMs = try controlWaitMs(params)
@@ -175,6 +175,8 @@ final class RequestContext {
     var borrowed = false
     /// Where this request last put the desktop's pointer; nil when it never moved it.
     var pointerPosted: SmoothPointerPath.Point?
+    /// When true (`--drive`), leave the cursor where the act arrived instead of snapping back.
+    var keepPointerAtDestination = false
     /// Whether this request goes through the input the person is using, so that
     /// what it sends first asks them first.
     var asksThePerson = false
@@ -440,6 +442,7 @@ struct Snapshot {
     let elements: [Int: ElementRecord]
     let truncated: Bool
     let maxDepthReached: Bool
+    var namespace: String = "default"
     /// The elements' numbers in reading order. A number no longer says where an
     /// element stands, so nothing reads the order off the numbers.
     var order: [Int] = []
@@ -473,6 +476,7 @@ struct Snapshot {
         kept.order = order
         kept.rootIndex = rootIndex
         kept.cutShort = cutShort
+        kept.namespace = namespace
         return kept
     }
 
@@ -500,6 +504,7 @@ struct Snapshot {
         fresh.order = order
         fresh.rootIndex = rootIndex
         fresh.cutShort = cutShort
+        fresh.namespace = namespace
         return fresh
     }
 }
@@ -588,19 +593,28 @@ final class Provider {
     /// Guards everything here that lanes share. Held only to read or write the
     /// tables, never across a call into an app.
     private let cacheLock = NSLock()
-    /// Each app's element numbers, and every element it last showed by number.
+    private static let markSnapshotSession = "zerocode-marks"
+    private static let markNamespace = "session:\(markSnapshotSession)"
+
+    /// Each app's monotonic element numbers, and every element it last showed by number.
     private var books: [pid_t: ElementIdentityBook<AXUIElement>] = [:]
-    private var tables: [pid_t: [Int: ElementRecord]] = [:]
-    /// The numbers each app draws from, kept past any one of its processes.
+    private var tables: [pid_t: [Int: (record: ElementRecord, namespace: String)]] = [:]
+    private var markTables: [pid_t: [Int: ElementRecord]] = [:]
+    /// The numbers each app draws from, kept monotonic across namespaces and launches.
     private var numberSources: [String: ElementNumbers] = [:]
     /// The agents each process has shown numbers to since it or this helper started.
     private var shownTo: [pid_t: Set<String>] = [:]
+    private var markShownTo: [pid_t: Set<String>] = [:]
     /// The apps whose web accessibility was switched on this session.
     private var webAccessibilityAsked: Set<pid_t> = []
     /// When each app's web accessibility was switched on.
     private var webAccessibilityOnAt: [pid_t: Date] = [:]
 
-    private func book(for pid: pid_t) -> ElementIdentityBook<AXUIElement> {
+    private func isMarkNamespace(_ namespace: String) -> Bool {
+        namespace == Self.markNamespace
+    }
+
+    private func book(for pid: pid_t, namespace _: String) -> ElementIdentityBook<AXUIElement> {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         if let book = books[pid] { return book }
@@ -616,17 +630,31 @@ final class Provider {
         return book
     }
 
-    private func knownRecord(pid: pid_t, index: Int) -> ElementRecord? {
+    private func knownRecord(pid: pid_t, namespace: String, index: Int) -> ElementRecord? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        return tables[pid]?[index]
+        if isMarkNamespace(namespace) {
+            return markTables[pid]?[index]
+        }
+        guard let entry = tables[pid]?[index], entry.namespace == namespace else { return nil }
+        return entry.record
+    }
+
+    private func indexExistsInAnotherSession(pid: pid_t, namespace: String, index: Int) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if isMarkNamespace(namespace) {
+            return tables[pid]?[index] != nil
+        }
+        if markTables[pid]?[index] != nil { return true }
+        return tables[pid]?[index].map { $0.namespace != namespace } ?? false
     }
 
     /// The process table also contains the app's other windows. A partial
     /// walk may borrow a record only from the window that still holds it.
     private func knownRecord(in snapshot: Snapshot, index: Int) throws -> ElementRecord? {
         if let record = snapshot.elements[index] { return record }
-        guard let record = knownRecord(pid: snapshot.app.pid, index: index) else { return nil }
+        guard let record = knownRecord(pid: snapshot.app.pid, namespace: snapshot.namespace, index: index) else { return nil }
         try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)
         return record
     }
@@ -648,14 +676,22 @@ final class Provider {
     }
 
     /// File what a walk showed under its numbers. `gone` left the screen.
-    private func fileRecords(pid: pid_t, records: [Int: ElementRecord], gone: [Int]) {
+    private func fileRecords(pid: pid_t, namespace: String, records: [Int: ElementRecord], gone: [Int]) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        var table = tables[pid] ?? [:]
-        for number in gone { table[number] = nil }
-        table.merge(records) { _, new in new }
-        tables[pid] = table
-        if let agent = RequestContext.current.agent { shownTo[pid, default: []].insert(agent) }
+        if isMarkNamespace(namespace) {
+            var table = markTables[pid] ?? [:]
+            for number in gone { table[number] = nil }
+            table.merge(records) { _, new in new }
+            markTables[pid] = table
+            if let agent = RequestContext.current.agent { markShownTo[pid, default: []].insert(agent) }
+        } else {
+            var table = tables[pid] ?? [:]
+            for number in gone { table[number] = nil }
+            for (number, record) in records { table[number] = (record, namespace) }
+            tables[pid] = table
+            if let agent = RequestContext.current.agent { shownTo[pid, default: []].insert(agent) }
+        }
         // A process that ended takes its elements with it.
         for known in Array(launches.keys) where known != pid && !pidIsLive(known) {
             forgetProcess(known)
@@ -667,8 +703,10 @@ final class Provider {
     private func forgetProcess(_ pid: pid_t) {
         launches[pid] = nil
         tables[pid] = nil
+        markTables[pid] = nil
         books[pid] = nil
         shownTo[pid] = nil
+        markShownTo[pid] = nil
         webAccessibilityAsked.remove(pid)
         webAccessibilityOnAt[pid] = nil
     }
@@ -748,6 +786,26 @@ final class Provider {
         if params["background"] != nil && params["background"]?.bool == nil {
             throw ProviderError.coded("invalid_argument", "background must be a boolean")
         }
+        if params["drive"] != nil && params["drive"]?.bool == nil {
+            throw ProviderError.coded("invalid_argument", "drive must be a boolean")
+        }
+        if params["background"]?.bool == true && params["drive"]?.bool == true {
+            throw ProviderError.coded("invalid_argument", "--drive and --background cannot go together")
+        }
+        if let speed = params["speed"] {
+            guard let speedStr = speed.string, speedStr == "human" || speedStr == "fast" else {
+                throw ProviderError.coded("invalid_argument", "--speed must be human or fast")
+            }
+        }
+        if Self.actingMethods.contains(method),
+           params["session"]?.string == Self.markSnapshotSession,
+           try markPin(params) == nil,
+           params["ocrPin"] == nil {
+            throw ProviderError.coded(
+                "element_not_found",
+                "session '\(Self.markSnapshotSession)' is reserved for pinned mark looks; look again with --marks and use --mark --look"
+            )
+        }
         if method == "mouseClick" {
             RequestContext.current.ocrWindow = try OCRWindowTarget.requested(params)
         }
@@ -813,6 +871,7 @@ final class Provider {
                     // Refused with nothing sent: a window raised on the way leaves too.
                     giveFrontBack(before: before, raised: params["app"]?.string.flatMap { try? resolveApp($0) }?.pid)
                 } else if method != "mouseMove",
+                          !RequestContext.current.keepPointerAtDestination,
                           RequestContext.current.pointerPosted.map({ $0.x != pointer.x || $0.y != pointer.y }) == true {
                     Thread.sleep(forTimeInterval: Self.borrowSettleSeconds)
                     givePointerBack(pointer)
@@ -914,7 +973,8 @@ final class Provider {
         guard let back = DesktopBorrow.pointerAfter(
             saved: .init(x: pointer.x, y: pointer.y),
             lastPosted: RequestContext.current.pointerPosted,
-            now: .init(x: here.x, y: here.y)
+            now: .init(x: here.x, y: here.y),
+            keepAtDestination: RequestContext.current.keepPointerAtDestination
         ) else { return }
         let wanted = CGPoint(x: back.x, y: back.y)
         var displays: UInt32 = 0
@@ -1141,12 +1201,27 @@ final class Provider {
             return ["x": point.x, "y": point.y]
         case "mouseMove":
             let target = try desktopPoint(params, "x", "y")
-            let steps = try optionalInteger(params, "steps") ?? 1
-            if steps > 1 {
+            let drive = params["drive"]?.bool == true
+            let fast = params["speed"]?.string == "fast"
+            if drive {
+                try context.askThePersonIfFirst()
+                context.sent = true
+                context.keepPointerAtDestination = true
+            }
+            let explicitSteps = try optionalInteger(params, "steps")
+            if let explicitSteps, explicitSteps > 1 {
+                if drive {
+                    let count = try Input.desktopDriveMove(to: target, steps: explicitSteps, fast: fast)
+                    return ["path": "synthetic", "steps": count, "drive": true]
+                }
                 // One round trip, many events: the helper glides at its own cadence
                 // so a human-paced move costs the caller one call, not one per step.
-                try Input.desktopMove(to: target, steps: steps)
-                return ["path": "synthetic", "steps": steps]
+                try Input.desktopMove(to: target, steps: explicitSteps)
+                return ["path": "synthetic", "steps": explicitSteps]
+            }
+            if drive && explicitSteps == nil {
+                let count = try Input.desktopDriveMove(to: target, steps: nil, fast: fast)
+                return ["path": "synthetic", "steps": count, "drive": true]
             }
             try Input.desktopMove(to: target)
             return ["path": "synthetic"]
@@ -1155,8 +1230,16 @@ final class Provider {
             guard count <= SyntheticMouseClickDelivery.maxClickCount else {
                 throw ProviderError.coded("invalid_argument", "clickCount must be at most \(SyntheticMouseClickDelivery.maxClickCount)")
             }
+            let targetPoint = try desktopPoint(params, "x", "y")
+            let drive = params["drive"]?.bool == true
+            let fast = params["speed"]?.string == "fast"
+            if drive {
+                try context.askThePersonIfFirst()
+                context.keepPointerAtDestination = true
+                _ = try Input.desktopDriveMove(to: targetPoint, steps: nil, fast: fast)
+            }
             try deliverDesktopClick(
-                at: try desktopPoint(params, "x", "y"),
+                at: targetPoint,
                 button: try mouseButton(params["mouseButton"]?.string),
                 count: count,
                 flags: try KeyMap.parseModifiers(params["modifiers"]?.string).flags.rawValue,
@@ -1168,10 +1251,23 @@ final class Provider {
                     try DesktopBorrowHost.refuseIfThePersonIsBusy()
                 }
             }
-            return ["path": "synthetic", "clickCount": count]
+            return drive
+                ? ["path": "synthetic", "clickCount": count, "drive": true]
+                : ["path": "synthetic", "clickCount": count]
         case "mouseDrag":
+            let fromPoint = try desktopPoint(params, "fromX", "fromY")
+            let toPoint = try desktopPoint(params, "toX", "toY")
             let steps = try optionalInteger(params, "steps") ?? Input.desktopDragSteps
-            try Input.desktopDrag(from: try desktopPoint(params, "fromX", "fromY"), to: try desktopPoint(params, "toX", "toY"), steps: steps)
+            let drive = params["drive"]?.bool == true
+            let fast = params["speed"]?.string == "fast"
+            if drive {
+                try context.askThePersonIfFirst()
+                context.sent = true
+                context.keepPointerAtDestination = true
+                try Input.desktopDriveDrag(from: fromPoint, to: toPoint, steps: steps, fast: fast)
+                return ["path": "synthetic", "steps": steps, "drive": true]
+            }
+            try Input.desktopDrag(from: fromPoint, to: toPoint, steps: steps)
             return ["path": "synthetic", "steps": steps]
         case "mouseScroll":
             let dx = Int32(params["dx"]?.number ?? 0)
@@ -1194,7 +1290,7 @@ final class Provider {
         case "type":
             try DesktopBorrowHost.refuseAppLessKeys(agent: RequestContext.current.agent)
             let text = try requiredStringAllowingEmpty(params, "text")
-            let (verification, secureInput) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params))
+            let (verification, secureInput, _, _) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params))
             return withSecureInput(["path": "synthetic", "verification": verification], secureInput)
         // Apps, windows and the system (§2.2).
         case "launchApp":
@@ -1426,9 +1522,11 @@ final class Provider {
             }
             try recoverWindow(app)
         }
+        let namespace = snapshotNamespace(params)
         let shape = try LookShape(params)
         let snapshot = try buildSnapshot(
             app: app,
+            namespace: namespace,
             includeScreenshot: params["noScreenshot"]?.bool != true,
             windowId: windowId,
             windowIndex: windowIndex,
@@ -1441,7 +1539,7 @@ final class Provider {
         }
         // A partial look leaves the full window's observation standing.
         if shape.complete && shape.surface == nil && snapshot.windowId != 0 {
-            let key = WindowSnapshotKey(namespace: snapshotNamespace(params), owner: owner, windowId: snapshot.windowId)
+            let key = WindowSnapshotKey(namespace: namespace, owner: owner, windowId: snapshot.windowId)
             let kept = snapshot.keptBetweenRequests()
             cacheLock.withLock { snapshots.remember(kept, for: key) }
         }
@@ -1489,21 +1587,25 @@ final class Provider {
         // A look at a process that has ended says nothing about the one running now.
         let app = try cached?.app ?? resolveApp(requiredString(params, "app"))
         let pid = try windowOwner(app).pid
-        try requireShownToThisAgent(requested, pid: pid)
-        for index in requested where knownRecord(pid: pid, index: index) == nil {
-            throw staleElement(index)
+        let namespace = cached?.namespace ?? snapshotNamespace(params)
+        try requireShownToThisAgent(requested, pid: pid, namespace: namespace)
+        for index in requested where knownRecord(pid: pid, namespace: namespace, index: index) == nil {
+            throw staleElement(index, namespace: namespace, pid: pid)
         }
     }
 
     /// Another agent's look can give out a number again after a restart. The agent
     /// asking must have been shown this process's numbers itself. A request the
     /// window names no agent for is judged by the numbers alone.
-    private func requireShownToThisAgent(_ requested: [Int], pid: pid_t) throws {
+    private func requireShownToThisAgent(_ requested: [Int], pid: pid_t, namespace: String) throws {
         guard let agent = RequestContext.current.agent, let first = requested.first else { return }
         cacheLock.lock()
-        let shown = shownTo[pid]?.contains(agent) == true
+        let shown = (isMarkNamespace(namespace) ? markShownTo[pid] : shownTo[pid])?.contains(agent) == true
         cacheLock.unlock()
         guard shown else {
+            if indexExistsInAnotherSession(pid: pid, namespace: namespace, index: first) {
+                throw staleElement(first, namespace: namespace, pid: pid)
+            }
             throw ProviderError.coded(
                 "element_not_found",
                 "element \(first) is from before this app or the helper restarted; look again and use a current number"
@@ -1525,18 +1627,26 @@ final class Provider {
     private func standingSnapshot(params: [String: JSONValue], cached: Snapshot, bounds: CGRect) throws -> Snapshot? {
         guard readingQuery(params).isEmpty, params["restoreWindow"]?.bool != true else { return nil }
         let requested = try requestedNumbers(params)
-        if try markPin(params) == nil { try requireShownToThisAgent(requested, pid: cached.app.pid) }
+        let isMarkPin = try markPin(params) != nil
+        if !isMarkPin { try requireShownToThisAgent(requested, pid: cached.app.pid, namespace: cached.namespace) }
         var live: [Int: ElementRecord] = [:]
         for index in requested {
             guard let record = try knownRecord(in: cached, index: index) else { return nil }
-            live[index] = try liveRecord(record, windowBounds: bounds)
+            do {
+                live[index] = try liveRecord(record, windowBounds: bounds)
+            } catch let error as ProviderError where isMarkPin && error.code == "element_not_found" {
+                throw ProviderError.coded(
+                    "element_not_found",
+                    "element \(index) is no longer the control its mark was drawn on (it moved or changed since that look); look again with --marks"
+                )
+            }
         }
         let focus = appFocusedElement(cached.app.pid)
-        let focused = focus.flatMap { book(for: cached.app.pid).existingNumber(for: $0) }
+        let focused = focus.flatMap { book(for: cached.app.pid, namespace: cached.namespace).existingNumber(for: $0) }
         // Keys go where the focus is. A field the last look did not see needs a look.
         if focus != nil, focused == nil, Self.keyboardMethods.contains(params["method"]?.string ?? "") { return nil }
         let standing = cached.standing(windowBounds: bounds, focusedElementId: focused, elements: live)
-        if try markPin(params) != nil {
+        if isMarkPin {
             try validateRequestedElements(cached: cached, current: standing, params: params)
         }
         return standing
@@ -1592,8 +1702,14 @@ final class Provider {
         return record.standing(actions: rawActions, frame: reader.frame(record.element, windowBounds: windowBounds))
     }
 
-    private func staleElement(_ index: Int) -> ProviderError {
-        .coded("element_not_found", "element \(index) is gone: the app removed it since the last look; look again and use a current number")
+    private func staleElement(_ index: Int, namespace: String? = nil, pid: pid_t? = nil) -> ProviderError {
+        if let namespace, let pid, indexExistsInAnotherSession(pid: pid, namespace: namespace, index: index) {
+            return .coded(
+                "element_not_found",
+                "element \(index) is not in this session (it is stale or came from a marked look or another session); look again in this session, target by --label and --role, or use --mark <N> --look <lookId> after observe --marks"
+            )
+        }
+        return .coded("element_not_found", "element \(index) is gone: the app removed it since the last look; look again and use a current number, or target by --label and --role")
     }
 
     /// Hold the press until its control can take it: it may be turning on, or
@@ -1730,6 +1846,9 @@ final class Provider {
         // A click by a mark's number: the pin is the proof, so no cached
         // snapshot is needed — the marked look may be filed anywhere.
         if let pin = try markPin(params) {
+            if params["expectedValueSha256"] != nil {
+                return
+            }
             let index = try requiredInteger(params, "elementIndex")
             let record = current.elements[index]
             guard MarkPin.holds(
@@ -1755,7 +1874,7 @@ final class Provider {
         for index in requestedIndexes {
             // A number names one object, so the walk just made has it or it is gone.
             guard let actual = try knownRecord(in: current, index: index) else {
-                throw staleElement(index)
+                throw staleElement(index, namespace: current.namespace, pid: current.app.pid)
             }
             if let expected = cached?.elements[index], expected.signature != actual.signature {
                 throw ProviderError.coded("element_not_found", "element \(index) changed since the last look; look again")
@@ -1880,6 +1999,7 @@ final class Provider {
                 ],
                 "actions": [
                     "background": true,
+                    "guardedKeyDelivery": true,
                     "click": true,
                     "typeText": true,
                     "pressKey": true,
@@ -2139,6 +2259,7 @@ final class Provider {
 
     private func buildSnapshot(
         app: AppDescriptor,
+        namespace: String,
         includeScreenshot: Bool,
         windowId: CGWindowID?,
         windowIndex: Int?,
@@ -2189,7 +2310,7 @@ final class Provider {
             throw ProviderError.coded("window_not_found", "could not match accessibility window to requested window; run get-app-state again or retry without a window selector")
         }
         let title = stringAttribute(window, kAXTitleAttribute as String) ?? capture.title ?? app.name
-        let book = book(for: app.pid)
+        let book = book(for: app.pid, namespace: namespace)
         let startsAt: AXUIElement
         let rootKey: String
         // What a look below a surface reads stands on that surface too: a
@@ -2203,7 +2324,7 @@ final class Provider {
             rootKey = LookRoot.surface(surface, window: capture.windowId)
             onSurface = true
         } else if let rootIndex = shape.root {
-            guard let record = knownRecord(pid: app.pid, index: rootIndex) else {
+            guard let record = knownRecord(pid: app.pid, namespace: namespace, index: rootIndex) else {
                 throw ProviderError.coded("element_not_found", "element \(rootIndex) is gone; look at the window again")
             }
             try requireRecordWindow(record, window: window, pid: app.pid)
@@ -2240,7 +2361,7 @@ final class Provider {
                 )
                 renderer.render(startsAt)
                 let wholeWalk = shape.complete && !renderer.truncated
-                fileRecords(pid: app.pid, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
+                fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
                 return renderer
             },
             frameOnly: { self.showsOnlyItsFrame($0) },
@@ -2292,6 +2413,7 @@ final class Provider {
         built.order = renderer.order
         built.rootIndex = renderer.order.first
         built.cutShort = settled.building ? WebTreeSettling.buildingCode : renderer.cutShort
+        built.namespace = namespace
         return built
     }
 
@@ -2407,6 +2529,34 @@ final class Provider {
         return result
     }
 
+    /// Visibly glide the physical desktop cursor to `point` in `--drive` mode
+    /// and leave it at the arrived target without snapping back.
+    private func driveCursorTo(_ point: CGPoint, fast: Bool) throws {
+        try RequestContext.current.askThePersonIfFirst()
+        RequestContext.current.keepPointerAtDestination = true
+        _ = try Input.desktopDriveMove(to: point, steps: nil, fast: fast)
+    }
+
+    private func prepareDriveSetValue(
+        _ record: ElementRecord,
+        in snapshot: Snapshot,
+        params: [String: JSONValue],
+        beforeSend: () throws -> Void
+    ) throws {
+        guard params["background"]?.bool != true, params["drive"]?.bool == true else { return }
+        try beforeSend()
+        try RequestContext.current.askThePersonIfFirst()
+        try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+        if let targetPoint = center(record.visible ?? record.localFrame, in: snapshot.windowBounds) {
+            try driveCursorTo(targetPoint, fast: params["speed"]?.string == "fast")
+        }
+        let alreadyFocused = snapshot.focusedElementId == record.index
+            && appFocusedElement(snapshot.app.pid).map { CFEqual($0, record.element) } == true
+        if !alreadyFocused {
+            _ = AXUIElementSetAttributeValue(record.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+    }
+
     private func click(params: [String: JSONValue], snapshot: Snapshot) throws -> [String: Any] {
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -2505,6 +2655,11 @@ final class Provider {
             BackgroundPointerOverlay.pressed(shown, agent: RequestContext.current.agent)
             return actionMetadata(path: "window", verification: unverifiedAction(reason: "synthetic_input"))
         }
+        let drive = params["drive"]?.bool == true
+        let fast = params["speed"]?.string == "fast"
+        if drive {
+            try RequestContext.current.askThePersonIfFirst()
+        }
         // Why: agents expect a click into a target app to make the next
         // keyboard action safe, even when the click uses an AX action path.
         try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
@@ -2524,6 +2679,9 @@ final class Provider {
             // the control, on top at its centre, now that its window is in front.
             if try markPin(params) != nil {
                 try requireOnTop(record, in: snapshot)
+            }
+            if drive, let targetPoint = center(record.visible ?? record.localFrame, in: snapshot.windowBounds) {
+                try driveCursorTo(targetPoint, fast: fast)
             }
             let plain = modifiers.isEmpty && count <= 1
             // A click into a field is where the typing goes: focus it, else
@@ -2565,6 +2723,9 @@ final class Provider {
             throw ProviderError.coded("element_not_clickable", "element \(record.index) has no clickable frame")
         }
         let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
+        if drive {
+            try driveCursorTo(point, fast: fast)
+        }
         try Input.click(
             at: point,
             button: button,
@@ -3291,6 +3452,8 @@ final class Provider {
         let record = try inView(found, in: snapshot) { try beforeScroll() }
         if params["background"]?.bool == true {
             try requireReachable(record, in: snapshot, beforeScroll: beforeScroll)
+        } else {
+            try prepareDriveSetValue(record, in: snapshot, params: params, beforeSend: beforeScroll)
         }
         let current = rawAttributeValue(record.element, kAXValueAttribute as String)
         let coercion = AttributeValueCoercion(existingValue: current, requested: expected)
@@ -3316,16 +3479,92 @@ final class Provider {
         if isSecretField(record.element) {
             return actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: unverifiedAction(reason: "secret_field"))
         }
+        let config = keyboardGuardConfig(params)
+        let leftMs = (try? deadline.remainingMs()) ?? 0
+        let settleBudget = min(config?.settleMs ?? 0, max(0, Int(clamping: leftMs)))
+        let pollMs = config?.pollMs ?? 0
+        let settled = TextReplaceOutcome.settlePoll(
+            settleMs: settleBudget,
+            pollMs: pollMs,
+            deadlineMs: deadline.endMs,
+            read: {
+                coercion.compare(readback: rawAttributeValue(record.element, kAXValueAttribute as String))
+            },
+            matches: { comparison in
+                guard let comparison else { return true }
+                if case .mismatch = comparison { return false }
+                return true
+            },
+            isSameFocus: { true },
+            isWindowValid: { (try? self.requireValueWindow(found, in: snapshot)) != nil },
+            isCancelled: {
+                OperatorGuardHost.isStopped()
+                    || (try? context.requireInput()) == nil
+                    || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
+            },
+            sleepMs: { ms in
+                if ms > 0 { try? OperatorHandHost.sleep(nanoseconds: UInt64(ms) * 1_000_000) }
+            }
+        )
+        let secret = looksLikeSecret(record.element)
+        let safeExpected = secret ? nil : expected
+        let wantProof = params["requestGuardedKeyProof"]?.bool == true
         let verification: [String: Any]
-        switch coercion.compare(readback: rawAttributeValue(record.element, kAXValueAttribute as String)) {
-        case let .match(actualPreview):
-            verification = verifiedAction(property: "value", expected: expected, actualPreview: actualPreview)
-        case let .mismatch(actualPreview):
-            verification = unverifiedAction(reason: "value_mismatch", expected: expected, actualPreview: actualPreview)
-        case .unsupported:
-            verification = unverifiedAction(reason: "readback_unsupported", expected: expected)
+        var proof: [String: Any]?
+        if settled.aborted {
+            verification = settled.windowChanged
+                ? unverifiedAction(reason: "window_changed", expected: safeExpected)
+                : unverifiedAction(reason: "value_mismatch", expected: safeExpected)
+        } else {
+            switch settled.value ?? .unsupported {
+            case let .match(actualPreview):
+                let windowValid = (try? self.requireValueWindow(found, in: snapshot)) != nil
+                let withinDeadline = (try? deadline.remainingMs()) != nil
+                let notCancelled = !OperatorGuardHost.isStopped()
+                    && (try? context.requireInput()) != nil
+                    && (try? OperatorHandHost.sleep(nanoseconds: 0)) != nil
+                let liveStable: Bool
+                if MarkPin.textEntryRoles.contains(found.role) {
+                    liveStable = liveTextElementRecord(found.element, in: snapshot, elementIndex: found.index, includeContext: wantProof)
+                        .map { $0.signature == found.signature } ?? false
+                } else {
+                    liveStable = (try? liveRecord(found, windowBounds: snapshot.windowBounds)) != nil
+                }
+                if !windowValid || !notCancelled || !withinDeadline || !liveStable {
+                    verification = (!windowValid || !liveStable)
+                        ? unverifiedAction(reason: "window_changed", expected: safeExpected)
+                        : (!withinDeadline
+                            ? unverifiedAction(reason: "readback_unsupported", expected: safeExpected)
+                            : unverifiedAction(reason: "value_mismatch", expected: safeExpected))
+                } else {
+                    verification = verifiedAction(
+                        property: "value",
+                        expected: safeExpected,
+                        actualPreview: secret ? nil : actualPreview
+                    )
+                    if wantProof {
+                        proof = guardedKeyProof(
+                            element: found.element,
+                            snapshot: snapshot,
+                            elementIndex: found.index,
+                            expectedValue: expected
+                        )
+                    }
+                }
+            case let .mismatch(actualPreview):
+                verification = unverifiedAction(
+                    reason: "value_mismatch",
+                    expected: safeExpected,
+                    actualPreview: secret ? nil : actualPreview
+                )
+            case .unsupported:
+                verification = unverifiedAction(reason: "readback_unsupported", expected: safeExpected)
+            }
         }
-        return actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: verification)
+        return withGuardedKeyProof(
+            actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: verification),
+            proof
+        )
     }
 
     private func typeText(params: [String: JSONValue]) throws -> [String: Any] {
@@ -3335,32 +3574,478 @@ final class Provider {
             return try typeOnMirroredPhone(text, snapshot: snapshot, params: params)
         }
         if params["background"]?.bool == true {
-            return try backgroundTypeText(text, snapshot: snapshot, config: keyboardGuardConfig(params))
+            return try backgroundTypeText(
+                text,
+                snapshot: snapshot,
+                config: keyboardGuardConfig(params),
+                requestProof: params["requestGuardedKeyProof"]?.bool == true,
+                deadline: try optionalKeyboardDeadline(params)
+            )
         }
-        let focused = focusedRecord(snapshot)?.element
+        let wantProof = params["requestGuardedKeyProof"]?.bool == true
+        let deadline = try optionalKeyboardDeadline(params)
+        let config = keyboardGuardConfig(params)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        if let focused, case .applied(let verification) = try TextInput.replaceSelection(focused, with: text) {
-            return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), secureInput)
+        if let result = try replaceForegroundSelection(
+            text,
+            snapshot: snapshot,
+            config: config,
+            deadline: deadline,
+            secureInput: secureInput,
+            requestProof: wantProof
+        ) {
+            return result
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
-        let (verification, typedSecureInput) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: keyboardGuardConfig(params))
-        return withSecureInput(actionMetadata(path: "synthetic", actionName: "typeText", verification: verification), typedSecureInput)
+        let (verification, typedSecureInput, landedElement, landedFullValue) = try typeWatched(
+            text,
+            pid: snapshot.app.pid,
+            receiver: snapshot.app.pid,
+            config: config,
+            snapshot: snapshot
+        )
+        let proof: [String: Any]? = if wantProof,
+                                        (verification["state"] as? String) == "verified",
+                                        let landedElement,
+                                        let landedFullValue
+        {
+            guardedKeyProof(
+                element: landedElement,
+                snapshot: snapshot,
+                elementIndex: snapshot.elements.values.first(where: { CFEqual($0.element, landedElement) })?.index,
+                expectedValue: landedFullValue
+            )
+        } else {
+            nil
+        }
+        return withGuardedKeyProof(
+            withSecureInput(actionMetadata(path: "synthetic", actionName: "typeText", verification: verification), typedSecureInput),
+            proof
+        )
+    }
+
+    private func liveElementContext(_ element: AXUIElement) -> String? {
+        let reader = AXSnapshotReader()
+        var current: AXUIElement? = copyElement(element, kAXParentAttribute as String)
+        for _ in 0..<MarkPin.hitDepth {
+            guard let node = current else { return nil }
+            let role = reader.stringAttribute(node, kAXRoleAttribute as String) ?? ""
+            if role == "AXWindow" || role == "AXApplication" {
+                return nil
+            }
+            let renderNode = SnapshotRenderNode(
+                role: role,
+                roleDescription: reader.stringAttribute(node, kAXRoleDescriptionAttribute as String),
+                title: reader.stringAttribute(node, kAXTitleAttribute as String),
+                label: reader.stringAttribute(node, kAXDescriptionAttribute as String),
+                value: reader.valueString(node, role: role),
+                rowSummary: reader.rowTextSummary(node, role: role)
+            )
+            if let display = SnapshotRenderHeuristics.displayName(renderNode) {
+                return display
+            }
+            current = copyElement(node, kAXParentAttribute as String)
+        }
+        return nil
+    }
+
+    private func liveTextElementRecord(_ element: AXUIElement, in snapshot: Snapshot, elementIndex: Int?, includeContext: Bool = true) -> ElementRecord? {
+        let reader = AXSnapshotReader()
+        guard let role = reader.stringAttribute(element, kAXRoleAttribute as String),
+              MarkPin.textEntryRoles.contains(role)
+        else {
+            return nil
+        }
+        let rawActions = reader.actions(element)
+        let title = reader.stringAttribute(element, kAXTitleAttribute as String)
+        let label = reader.stringAttribute(element, kAXDescriptionAttribute as String)
+        let roleDescription = reader.stringAttribute(element, kAXRoleDescriptionAttribute as String)
+        let placeholder = reader.placeholderString(element)
+        let url = reader.stringAttribute(element, kAXURLAttribute as String)
+        let node = SnapshotRenderNode(
+            role: role,
+            roleDescription: roleDescription,
+            title: title,
+            label: label,
+            placeholder: placeholder,
+            url: url,
+            rawActions: rawActions
+        )
+        let name = SnapshotRenderHeuristics.displayName(node)
+        let signature = elementSignature(node)
+        let localFrame = frame(element, windowBounds: snapshot.windowBounds)
+        let context = includeContext ? liveElementContext(element) : nil
+        let observedWindow = copyElement(element, kAXWindowAttribute as String)
+        return ElementRecord(
+            index: elementIndex ?? 0,
+            element: element,
+            localFrame: localFrame,
+            actions: rawActions,
+            signature: signature,
+            role: role,
+            name: name,
+            placeholder: placeholder,
+            context: context,
+            observedWindow: observedWindow
+        )
+    }
+
+    private func guardedKeyProof(
+        element: AXUIElement,
+        snapshot: Snapshot,
+        elementIndex: Int?,
+        expectedValue: String
+    ) -> [String: Any]? {
+        guard snapshot.windowId > 0,
+              !looksLikeSecret(element),
+              let record = liveTextElementRecord(element, in: snapshot, elementIndex: elementIndex),
+              let localFrame = record.localFrame,
+              (try? requireValueWindow(record, in: snapshot)) != nil
+        else {
+            return nil
+        }
+        let pid = snapshot.app.pid
+        let identityBook = book(for: pid, namespace: snapshot.namespace)
+        let resolvedIndex: Int
+        if let elementIndex,
+           let existing = try? knownRecord(in: snapshot, index: elementIndex),
+           CFEqual(existing.element, element)
+        {
+            resolvedIndex = elementIndex
+        } else if let existingIndex = identityBook.existingNumber(for: element) {
+            let stored = ElementRecord(
+                index: existingIndex,
+                element: record.element,
+                localFrame: record.localFrame,
+                actions: record.actions,
+                signature: record.signature,
+                role: record.role,
+                name: record.name,
+                placeholder: record.placeholder,
+                context: record.context,
+                observedWindow: record.observedWindow
+            )
+            fileRecords(pid: pid, namespace: snapshot.namespace, records: [existingIndex: stored], gone: [])
+            resolvedIndex = existingIndex
+        } else {
+            let numbered = identityBook.number(for: element, root: "\(snapshot.windowId)")
+            let gone = identityBook.endCutWalk()
+            let stored = ElementRecord(
+                index: numbered,
+                element: record.element,
+                localFrame: record.localFrame,
+                actions: record.actions,
+                signature: record.signature,
+                role: record.role,
+                name: record.name,
+                placeholder: record.placeholder,
+                context: record.context,
+                observedWindow: record.observedWindow
+            )
+            fileRecords(pid: pid, namespace: snapshot.namespace, records: [numbered: stored], gone: gone)
+            resolvedIndex = numbered
+        }
+        let digest = SHA256.hash(data: Data(expectedValue.utf8)).map { String(format: "%02x", $0) }.joined()
+        var proof: [String: Any] = [
+            "expectedValueSha256": digest,
+            "windowId": Int(snapshot.windowId),
+            MarkPin.signatureKey: record.signature,
+            MarkPin.nameKey: record.words ?? "",
+            MarkPin.contextKey: record.context ?? "",
+            MarkPin.frameKey: [
+                "x": Double(localFrame.minX),
+                "y": Double(localFrame.minY),
+                "width": Double(localFrame.width),
+                "height": Double(localFrame.height),
+            ],
+        ]
+        proof["elementIndex"] = resolvedIndex
+        return proof
+    }
+
+    private func withGuardedKeyProof(_ metadata: [String: Any], _ proof: [String: Any]?) -> [String: Any] {
+        guard let proof else { return metadata }
+        var enriched = metadata
+        enriched["guardedKeyProof"] = proof
+        return enriched
+    }
+
+    private func optionalKeyboardDeadline(_ params: [String: JSONValue]) throws -> SetValueDeadline? {
+        guard params["timeoutMs"] != nil || params["setValueDeadlineUptimeMs"] != nil else {
+            return nil
+        }
+        return try SetValueDeadline(params, startedMs: RequestContext.current.receivedUptimeMs)
+    }
+
+    private func isSameForegroundFocus(_ focused: AXUIElement?, in snapshot: Snapshot) -> Bool {
+        let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+            ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
+            : systemWideFocusedElement()
+        guard let focused, let currentFocus else { return false }
+        return CFEqual(currentFocus, focused)
+    }
+
+    private func replaceForegroundSelection(
+        _ text: String,
+        snapshot: Snapshot,
+        config: KeyboardGuardConfig?,
+        deadline: SetValueDeadline?,
+        secureInput: SecureInputState? = nil,
+        requestProof: Bool
+    ) throws -> [String: Any]? {
+        guard let focusedRecord = focusedRecord(snapshot) else { return nil }
+        let focused = focusedRecord.element
+        let isSameFocus: () -> Bool = { self.isSameForegroundFocus(focused, in: snapshot) }
+        let isWindowValid: () -> Bool = { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
+        guard case let .applied(verification, fullValue, hidden) = try TextInput.replaceSelection(
+            focused,
+            with: text,
+            config: config,
+            deadlineMs: deadline?.endMs,
+            isSameFocus: isSameFocus,
+            isWindowValid: isWindowValid
+        ) else {
+            return nil
+        }
+        return finalizeAXReplaceSelection(
+            element: focused,
+            expectedRole: focusedRecord.role,
+            snapshot: snapshot,
+            elementIndex: focusedRecord.index,
+            expected: text,
+            fullValue: fullValue,
+            initialVerification: verification,
+            hidden: hidden,
+            secureInput: secureInput ?? SecureInputState.now(),
+            requestProof: requestProof,
+            deadline: deadline,
+            isSameFocus: isSameFocus,
+            isWindowValid: isWindowValid
+        )
+    }
+
+    static func finalizedAXReplaceVerification(
+        initialVerification: [String: Any],
+        decision: TextReplaceOutcome.AppliedReceiptDecision<[String: Any]>
+    ) -> [String: Any] {
+        switch decision {
+        case .preserved, .verified:
+            return initialVerification
+        case let .invalidated(failure):
+            return unverifiedAction(reason: failure.rawValue)
+        }
+    }
+
+    private func finalizeAXReplaceSelection(
+        element: AXUIElement,
+        expectedRole: String?,
+        requireTextEntryRole: Bool = false,
+        snapshot: Snapshot,
+        elementIndex: Int?,
+        expected: String,
+        fullValue: String,
+        initialVerification: [String: Any],
+        hidden: Bool,
+        secureInput: SecureInputState,
+        requestProof: Bool,
+        deadline: SetValueDeadline? = nil,
+        isSameFocus: () -> Bool,
+        isWindowValid: () -> Bool
+    ) -> [String: Any] {
+        let initiallyVerified = (initialVerification["state"] as? String) == "verified"
+        let decision = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: initiallyVerified,
+            expected: expected,
+            hidden: hidden,
+            requestProof: requestProof,
+            isWindowValid: isWindowValid,
+            isSameFocus: {
+                guard isSameFocus(),
+                      let liveRole = rawStringAttribute(element, kAXRoleAttribute as String)
+                else {
+                    return false
+                }
+                if requireTextEntryRole && !MarkPin.textEntryRoles.contains(liveRole) {
+                    return false
+                }
+                if let expectedRole, liveRole != expectedRole {
+                    return false
+                }
+                return true
+            },
+            isSecret: {
+                looksLikeSecret(element)
+            },
+            isWithinDeadline: {
+                deadline.map { (try? $0.remainingMs()) != nil } ?? true
+            },
+            isCancelled: {
+                OperatorGuardHost.isStopped()
+                    || (try? RequestContext.current.requireInput()) == nil
+                    || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
+            },
+            prepareProof: {
+                guardedKeyProof(
+                    element: element,
+                    snapshot: snapshot,
+                    elementIndex: elementIndex,
+                    expectedValue: fullValue
+                )
+            }
+        )
+        let verification = Self.finalizedAXReplaceVerification(
+            initialVerification: initialVerification,
+            decision: decision
+        )
+        return withGuardedKeyProof(
+            withSecureInput(
+                actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification),
+                secureInput
+            ),
+            decision.proof
+        )
+    }
+
+    private func hasGuardedKeyParams(_ params: [String: JSONValue]) -> Bool {
+        params["expectedValueSha256"] != nil
+            || params["elementIndex"] != nil
+            || params[MarkPin.signatureKey] != nil
+    }
+
+    private func requireGuardedKeyPrecondition(params: [String: JSONValue], snapshot: Snapshot) throws -> ElementRecord {
+        guard let sha = params["expectedValueSha256"]?.string,
+              sha.count == 64,
+              sha.unicodeScalars.allSatisfy({
+                  ("0"..."9").contains($0) || ("a"..."f").contains($0)
+              }),
+              let pin = try markPin(params)
+        else {
+            throw ProviderError.coded("focus_changed", "guarded key delivery requires pinned element proof and expected value digest; no key was sent")
+        }
+        if let requestedWid = try optionalInteger(params, "windowId"), requestedWid != Int(snapshot.windowId) {
+            throw ProviderError.coded("window_stale", "guarded key delivery target window changed; no key was sent")
+        }
+        func currentVerifiedFocus() throws -> AXUIElement {
+            if params["background"]?.bool == true {
+                try requireBackgroundWindow(snapshot)
+                let actual = appFocusedElement(snapshot.app.pid)
+                try requireBackgroundFocus(actual, in: snapshot)
+                guard let actual else {
+                    throw ProviderError.coded("focus_changed", "background focus is no longer on the pinned field; no key was sent")
+                }
+                return actual
+            }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid else {
+                throw ProviderError.coded("window_not_focused", "the target app is no longer frontmost; no key was sent")
+            }
+            try requireTargetWindowFocused(snapshot, restoreWindowRequested: false)
+            let appFocus = appFocusedElement(snapshot.app.pid)
+            let sysFocus = systemWideFocusedElement()
+            guard let liveFocus = appFocus ?? sysFocus,
+                  sysFocus.map({ CFEqual($0, liveFocus) }) ?? true
+            else {
+                throw ProviderError.coded("focus_changed", "live focus is no longer on the pinned field; no key was sent")
+            }
+            return liveFocus
+        }
+
+        guard let elementIndex = try optionalInteger(params, "elementIndex") else {
+            throw ProviderError.coded("focus_changed", "guarded key delivery requires pinned element identity; no key was sent")
+        }
+        let snapshotRecord = try element(snapshot, elementIndex)
+        try requireValueWindow(snapshotRecord, in: snapshot)
+        let liveFocus = try currentVerifiedFocus()
+        guard CFEqual(liveFocus, snapshotRecord.element) else {
+            throw ProviderError.coded("focus_changed", "live focus is no longer on the pinned field; no key was sent")
+        }
+        guard let live = liveTextElementRecord(snapshotRecord.element, in: snapshot, elementIndex: elementIndex),
+              MarkPin.holds(
+                  expectedSignature: pin.signature,
+                  expectedName: pin.name,
+                  expectedContext: pin.context,
+                  expectedFrame: pin.frame,
+                  actualSignature: live.signature,
+                  actualName: live.words,
+                  actualContext: live.context,
+                  actualFrame: live.localFrame,
+                  tolerance: pin.tolerance
+              )
+        else {
+            throw ProviderError.coded("focus_changed", "pinned element moved or changed before key delivery; no key was sent")
+        }
+        let record = live
+
+        guard MarkPin.textEntryRoles.contains(record.role) else {
+            throw ProviderError.coded("focus_changed", "pinned element is not a text entry field; no key was sent")
+        }
+        guard !looksLikeSecret(record.element), !isSecretField(record.element) else {
+            throw ProviderError.coded("secure_input", "cannot submit a password or secret field; no key was sent")
+        }
+        guard let liveValue = rawStringAttribute(record.element, kAXValueAttribute as String) else {
+            throw ProviderError.coded("focus_changed", "pinned field value could not be verified live; no key was sent")
+        }
+        let digest = SHA256.hash(data: Data(liveValue.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard digest == sha else {
+            throw ProviderError.coded("focus_changed", "pinned field value changed before key delivery; no key was sent")
+        }
+
+        // Recheck stop/takeover/consent, focus, window, and element identity AFTER final AX read before OS send.
+        try RequestContext.current.askThePersonIfFirst()
+        if OperatorGuardHost.isStopped() {
+            throw ProviderError.coded("operator_stopped", "stopped by operator before key delivery; no key was sent")
+        }
+        try OperatorHandHost.sleep(nanoseconds: 0)
+        let recheckedFocus = try currentVerifiedFocus()
+        guard CFEqual(recheckedFocus, snapshotRecord.element), CFEqual(recheckedFocus, record.element) else {
+            throw ProviderError.coded("focus_changed", "focus changed during final value verification; no key was sent")
+        }
+        try requireValueWindow(record, in: snapshot)
+        guard !looksLikeSecret(record.element),
+              !isSecretField(record.element),
+              let recheckedRecord = liveTextElementRecord(record.element, in: snapshot, elementIndex: elementIndex),
+              MarkPin.holds(
+                  expectedSignature: pin.signature,
+                  expectedName: pin.name,
+                  expectedContext: pin.context,
+                  expectedFrame: pin.frame,
+                  actualSignature: recheckedRecord.signature,
+                  actualName: recheckedRecord.words,
+                  actualContext: recheckedRecord.context,
+                  actualFrame: recheckedRecord.localFrame,
+                  tolerance: pin.tolerance
+              )
+        else {
+            throw ProviderError.coded("focus_changed", "pinned element or window changed during final value verification; no key was sent")
+        }
+        return recheckedRecord
     }
 
     private func pressKey(params: [String: JSONValue]) throws -> [String: Any] {
         let snapshot = try currentKeyboardSnapshot(params: params)
         let key = try requiredString(params, "key")
+        let isGuardedKey = hasGuardedKeyParams(params)
         if snapshot.app.bundleId == PhoneTyping.mirroringBundleId {
+            if isGuardedKey {
+                throw ProviderError.coded("unsupported_capability", "guarded key delivery is unsupported on mirrored phones; no key was sent")
+            }
             return try pressOnMirroredPhone(key, snapshot: snapshot, params: params)
         }
         if params["background"]?.bool == true {
-            return try backgroundKey(key, snapshot: snapshot)
+            return try backgroundKey(key, snapshot: snapshot, params: params)
         }
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
-        // The window was raised: ask again of the focus the keys now hit.
-        let secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
+        let secureInput: SecureInputState
+        if isGuardedKey {
+            try RequestContext.current.askThePersonIfFirst()
+            try OperatorHandHost.sleep(nanoseconds: 0)
+            let record = try requireGuardedKeyPrecondition(params: params, snapshot: snapshot)
+            secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [record.element], receiver: snapshot.app.pid)
+        } else {
+            // The window was raised: ask again of the focus the keys now hit.
+            secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
+        }
         try Input.pressKey(key, pid: snapshot.app.pid)
         return withSecureInput(actionMetadata(
             path: "synthetic",
@@ -3372,32 +4057,46 @@ final class Provider {
     private func hotkey(params: [String: JSONValue], shortcut: (Snapshot) throws -> ShortcutPress?, snapshot loadSnapshot: () throws -> Snapshot) throws -> [String: Any] {
         let snapshot = try loadSnapshot()
         let key = try requiredString(params, "key")
+        let isGuardedKey = hasGuardedKeyParams(params)
+        if snapshot.app.bundleId == PhoneTyping.mirroringBundleId, isGuardedKey {
+            throw ProviderError.coded("unsupported_capability", "guarded key delivery is unsupported on mirrored phones; no key was sent")
+        }
         if params["background"]?.bool == true {
             // A shortcut that is one of the app's own menu items is that item
             // (t-125705 D4), the one this request found before any check.
-            if let item = try shortcut(snapshot) {
+            if !isGuardedKey, let item = try shortcut(snapshot) {
                 return try backgroundMenuShortcut(item, key: key, snapshot: snapshot)
             }
-            return try backgroundKey(key, snapshot: snapshot)
+            return try backgroundKey(key, snapshot: snapshot, params: params)
         }
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
         if isSelectAllHotkey(key), let focused = focusedRecord(snapshot) {
-            let context = RequestContext.current
-            let sentBefore = context.sent
-            try context.askThePersonIfFirst()
-            context.sent = true
-            if TextInput.selectAll(focused.element) {
-                return actionMetadata(
-                    path: "accessibility",
-                    actionName: "AXSelectAll",
-                    verification: TextInput.selectionVerification(focused.element)
-                )
+            if !isGuardedKey {
+                let context = RequestContext.current
+                let sentBefore = context.sent
+                try context.askThePersonIfFirst()
+                context.sent = true
+                if TextInput.selectAll(focused.element) {
+                    return actionMetadata(
+                        path: "accessibility",
+                        actionName: "AXSelectAll",
+                        verification: TextInput.selectionVerification(focused.element)
+                    )
+                }
+                context.sent = sentBefore
             }
-            context.sent = sentBefore
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
-        let secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
+        let secureInput: SecureInputState
+        if isGuardedKey {
+            try RequestContext.current.askThePersonIfFirst()
+            try OperatorHandHost.sleep(nanoseconds: 0)
+            let record = try requireGuardedKeyPrecondition(params: params, snapshot: snapshot)
+            secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [record.element], receiver: snapshot.app.pid)
+        } else {
+            secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
+        }
         try Input.pressKey(key, pid: snapshot.app.pid)
         return withSecureInput(actionMetadata(
             path: "synthetic",
@@ -3410,12 +4109,27 @@ final class Provider {
         let snapshot = try currentKeyboardSnapshot(params: params)
         let text = try requiredString(params, "text")
         if params["background"]?.bool == true {
-            return try backgroundTypeText(text, snapshot: snapshot, config: keyboardGuardConfig(params), pasting: true)
+            return try backgroundTypeText(
+                text,
+                snapshot: snapshot,
+                config: keyboardGuardConfig(params),
+                pasting: true,
+                requestProof: params["requestGuardedKeyProof"]?.bool == true,
+                deadline: try optionalKeyboardDeadline(params)
+            )
         }
-        let focused = focusedRecord(snapshot)?.element
+        let wantProof = params["requestGuardedKeyProof"]?.bool == true
+        let deadline = try optionalKeyboardDeadline(params)
+        let config = keyboardGuardConfig(params)
         _ = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        if let focused, case .applied(let verification) = try TextInput.replaceSelection(focused, with: text) {
-            return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), SecureInputState.now())
+        if let result = try replaceForegroundSelection(
+            text,
+            snapshot: snapshot,
+            config: config,
+            deadline: deadline,
+            requestProof: wantProof
+        ) {
+            return result
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
@@ -3490,8 +4204,15 @@ final class Provider {
     /// `user\tpass` never carries `pass` into a password field. Text that stays
     /// in one field is read back after the settle and judged (the core's
     /// `judge_typed`). Both need the window's keyboard table. Answers the
-    /// verification and the keyboard's secure mode.
-    private func typeWatched(_ text: String, pid: pid_t, receiver: pid_t?, config: KeyboardGuardConfig?, background: Snapshot? = nil) throws -> ([String: Any], SecureInputState) {
+    /// verification, the keyboard's secure mode, and the verified receiver.
+    private func typeWatched(
+        _ text: String,
+        pid: pid_t,
+        receiver: pid_t?,
+        config: KeyboardGuardConfig?,
+        background: Snapshot? = nil,
+        snapshot: Snapshot? = nil
+    ) throws -> ([String: Any], SecureInputState, AXUIElement?, String?) {
         func readFocus() -> AXUIElement? {
             if case .some = background { return appFocusedElement(pid) }
             return systemWideFocusedElement()
@@ -3543,10 +4264,37 @@ final class Provider {
             typed += piece.unicodeScalars.count
         }
         guard let config, let landing else {
-            return (unverifiedAction(reason: "synthetic_input"), state)
+            return (unverifiedAction(reason: "synthetic_input"), state, nil, nil)
         }
-        let (outcome, shows) = TextInput.landingFinish(landing, config: config)
-        return (TextInput.verification(outcome, expected: text, shows: shows, hidden: looksLikeSecret(landing.element)), state)
+        let (outcome, shows) = TextInput.landingFinish(landing, config: config, readFocus: readFocus)
+        let hidden = looksLikeSecret(landing.element)
+        if outcome == .verified {
+            let stillFocused = readFocus().map { CFEqual($0, landing.element) } ?? false
+            let windowOk: Bool
+            if let background {
+                windowOk = (try? self.requireBackgroundWindow(background)) != nil
+            } else if let snapshot {
+                windowOk = (try? requireTargetWindowFocused(snapshot, restoreWindowRequested: false)) != nil
+            } else {
+                windowOk = true
+            }
+            let cancelled = OperatorGuardHost.isStopped()
+                || (try? RequestContext.current.requireInput()) == nil
+                || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
+            if !windowOk {
+                return (unverifiedAction(reason: "window_changed", expected: hidden ? nil : text), state, nil, nil)
+            }
+            if !stillFocused || cancelled {
+                return (unverifiedAction(reason: "focus_changed", expected: hidden ? nil : text), state, nil, nil)
+            }
+            return (
+                TextInput.verification(outcome, expected: text, shows: shows, hidden: hidden),
+                state,
+                landing.element,
+                landing.expected
+            )
+        }
+        return (TextInput.verification(outcome, expected: text, shows: shows, hidden: hidden), state, nil, nil)
     }
 
     /// Where the focus settled after a piece that moved it: read every poll
@@ -3556,7 +4304,12 @@ final class Provider {
         var waited = 0
         var last: AXUIElement?
         while waited < config.settleMs {
-            usleep(useconds_t(config.pollMs * 1_000))
+            if OperatorGuardHost.isStopped()
+                || (try? RequestContext.current.requireInput()) == nil
+                || (try? OperatorHandHost.sleep(nanoseconds: UInt64(config.pollMs) * 1_000_000)) == nil
+            {
+                return nil
+            }
             waited += config.pollMs
             guard let now = readFocus(), !(before.map { CFEqual($0, now) } ?? false) else {
                 last = nil
@@ -3690,7 +4443,7 @@ final class Provider {
         try requireOnTop(record, in: snapshot, background: true)
     }
 
-    private func backgroundTypeText(_ text: String, snapshot: Snapshot, config: KeyboardGuardConfig?, pasting: Bool = false) throws -> [String: Any] {
+    private func backgroundTypeText(_ text: String, snapshot: Snapshot, config: KeyboardGuardConfig?, pasting: Bool = false, requestProof: Bool = false, deadline: SetValueDeadline? = nil) throws -> [String: Any] {
         try requireBackgroundWindow(snapshot)
         let focus = backgroundFocusedElement(snapshot)
         try requireBackgroundFocus(focus, in: snapshot)
@@ -3700,9 +4453,39 @@ final class Provider {
         try requireBackgroundField(focus, in: snapshot)
         if pasting || isMultiLineText(focus) || !KeyboardInputSafety.movesTheFocus(text), isSettable(focus, kAXValueAttribute as String) {
             let state = try gateSecretEntry(writesText: true, pastes: false, focused: [focus], receiver: snapshot.app.pid)
-            switch try TextInput.replaceSelection(focus, with: text) {
-            case let .applied(verification):
-                return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), state)
+            let focusRecord = snapshot.elements.values.first(where: { CFEqual($0.element, focus) })
+            let isSameBackgroundFocus: () -> Bool = {
+                appFocusedElement(snapshot.app.pid).map { CFEqual($0, focus) } == true
+            }
+            let isBackgroundWindowValid: () -> Bool = {
+                (try? self.requireBackgroundWindow(snapshot)) != nil
+                    && (try? self.requireBackgroundFocus(focus, in: snapshot)) != nil
+            }
+            switch try TextInput.replaceSelection(
+                focus,
+                with: text,
+                config: config,
+                deadlineMs: deadline?.endMs,
+                isSameFocus: isSameBackgroundFocus,
+                isWindowValid: isBackgroundWindowValid
+            ) {
+            case let .applied(verification, fullValue, hidden):
+                return finalizeAXReplaceSelection(
+                    element: focus,
+                    expectedRole: focusRecord?.role,
+                    requireTextEntryRole: true,
+                    snapshot: snapshot,
+                    elementIndex: focusRecord?.index,
+                    expected: text,
+                    fullValue: fullValue,
+                    initialVerification: verification,
+                    hidden: hidden,
+                    secureInput: state,
+                    requestProof: requestProof,
+                    deadline: deadline,
+                    isSameFocus: isSameBackgroundFocus,
+                    isWindowValid: isBackgroundWindowValid
+                )
             case .unavailable:
                 throw ProviderError.coded("value_not_settable", "background text replacement failed; no synthetic retry was attempted")
             }
@@ -3711,8 +4494,25 @@ final class Provider {
             throw ProviderError.coded("requires_foreground", "background paste with control characters requires a field-specific value writer; no keys were sent")
         }
         try requireBackgroundKeyboard(snapshot, expected: focus)
-        let (verification, state) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config, background: snapshot)
-        return withSecureInput(actionMetadata(path: "window", actionName: "typeText", verification: verification), state)
+        let (verification, state, landedElement, landedFullValue) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config, background: snapshot)
+        let proof: [String: Any]? = if requestProof,
+                                        (verification["state"] as? String) == "verified",
+                                        let landedElement,
+                                        let landedFullValue
+        {
+            guardedKeyProof(
+                element: landedElement,
+                snapshot: snapshot,
+                elementIndex: snapshot.elements.values.first(where: { CFEqual($0.element, landedElement) })?.index,
+                expectedValue: landedFullValue
+            )
+        } else {
+            nil
+        }
+        return withGuardedKeyProof(
+            withSecureInput(actionMetadata(path: "window", actionName: "typeText", verification: verification), state),
+            proof
+        )
     }
 
     private func requireBackgroundKeyboard(_ snapshot: Snapshot, expected: AXUIElement) throws {
@@ -3724,11 +4524,25 @@ final class Provider {
         }
     }
 
-    private func backgroundKey(_ key: String, snapshot: Snapshot) throws -> [String: Any] {
+    private func backgroundKey(_ key: String, snapshot: Snapshot, params: [String: JSONValue] = [:]) throws -> [String: Any] {
         guard !KeyboardInputSafety.usesClipboard(key) else {
             throw ProviderError.coded("requires_foreground", BackgroundInput.clipboardWords)
         }
         try requireBackgroundWindow(snapshot)
+        let isGuardedKey = hasGuardedKeyParams(params)
+        let writes = KeyboardInputSafety.chordWrites(key)
+        var state = SecureInputState.now()
+        if isGuardedKey {
+            let record = try requireGuardedKeyPrecondition(params: params, snapshot: snapshot)
+            state = try gateSecretEntry(writesText: writes == .character, pastes: false, focused: [record.element], receiver: snapshot.app.pid)
+            try Input.windowKey(key, snapshot: snapshot) {
+                try RequestContext.current.askThePersonIfFirst()
+                try OperatorHandHost.sleep(nanoseconds: 0)
+                let verified = try self.requireGuardedKeyPrecondition(params: params, snapshot: snapshot)
+                state = try self.gateSecretEntry(writesText: writes == .character, pastes: false, focused: [verified.element], receiver: snapshot.app.pid)
+            }
+            return withSecureInput(actionMetadata(path: "window", actionName: "pressKey", verification: unverifiedAction(reason: "synthetic_input")), state)
+        }
         let focus = backgroundFocusedElement(snapshot)
         try requireBackgroundFocus(focus, in: snapshot)
         guard let focus else { throw backgroundUnavailable() }
@@ -3739,8 +4553,6 @@ final class Provider {
             }
         }
         try requireBackgroundKeyboard(snapshot, expected: focus)
-        let writes = KeyboardInputSafety.chordWrites(key)
-        var state = SecureInputState.now()
         try Input.windowKey(key, snapshot: snapshot) {
             try self.requireBackgroundKeyboard(snapshot, expected: focus)
             state = try self.gateSecretEntry(writesText: writes == .character, pastes: false, focused: [focus], receiver: snapshot.app.pid)
@@ -3814,12 +4626,25 @@ final class Provider {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
+        if params["background"]?.bool != true && params["drive"]?.bool == true {
+            try RequestContext.current.askThePersonIfFirst()
+            try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+            try RequestContext.current.askThePersonIfFirst()
+            RequestContext.current.sent = true
+            RequestContext.current.keepPointerAtDestination = true
+            let steps = try optionalInteger(params, "steps") ?? Input.desktopDragSteps
+            let fast = params["speed"]?.string == "fast"
+            try Input.desktopDriveDrag(from: start, to: end, steps: steps, fast: fast)
+            return actionMetadata(path: "synthetic")
+        }
         try Input.drag(pid: snapshot.app.pid, from: start, to: end)
         return actionMetadata(path: "synthetic")
     }
 
     private func element(_ snapshot: Snapshot, _ index: Int) throws -> ElementRecord {
-        guard let known = try knownRecord(in: snapshot, index: index) else { throw staleElement(index) }
+        guard let known = try knownRecord(in: snapshot, index: index) else {
+            throw staleElement(index, namespace: snapshot.namespace, pid: snapshot.app.pid)
+        }
         if snapshot.elements[index] != nil { return known }
         // The table's frame is from an older look. Read the element again.
         return try liveRecord(known, windowBounds: snapshot.windowBounds)
@@ -6036,10 +6861,21 @@ private func isMultiLineText(_ element: AXUIElement) -> Bool {
 /// secret (the snapshot's own redaction words): what it shows is never
 /// repeated in an answer.
 private func looksLikeSecret(_ element: AXUIElement) -> Bool {
-    let words = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, "AXPlaceholderValue"]
-        .compactMap { rawStringAttribute(element, $0 as String) }
-        .joined(separator: " ")
-    return isSecretField(element) || SnapshotRenderHeuristics.looksLikeSecureText(words)
+    let subrole = rawStringAttribute(element, kAXSubroleAttribute as String)
+    if subrole == (kAXSecureTextFieldSubrole as String) {
+        return true
+    }
+    let words = [
+        rawStringAttribute(element, kAXRoleAttribute as String),
+        subrole,
+        rawStringAttribute(element, kAXTitleAttribute as String),
+        rawStringAttribute(element, kAXDescriptionAttribute as String),
+        rawStringAttribute(element, kAXHelpAttribute as String),
+        rawStringAttribute(element, "AXPlaceholderValue"),
+    ]
+    .compactMap { $0 }
+    .joined(separator: " ")
+    return SnapshotRenderHeuristics.looksLikeSecureText(words)
 }
 
 /// The name of the app an element belongs to — the frontmost app's when the
@@ -6491,13 +7327,20 @@ private enum ReplaceSelection {
     /// The text landed once; `verification` says whether the field still
     /// reads it back (`verified`) or holds something else (`unverified`,
     /// `value_mismatch` / `readback_unsupported` — the shared core's words). Either way a synthetic fallback would be a second copy.
-    case applied(verification: [String: Any])
+    case applied(verification: [String: Any], fullValue: String, hidden: Bool)
 }
 
 private enum TextInput {
     /// Throws when the field did not answer and the text may have landed: typing
     /// it again down another road could enter it twice.
-    static func replaceSelection(_ element: AXUIElement, with text: String) throws -> ReplaceSelection {
+    static func replaceSelection(
+        _ element: AXUIElement,
+        with text: String,
+        config: KeyboardGuardConfig? = nil,
+        deadlineMs: Int? = nil,
+        isSameFocus: () -> Bool = { true },
+        isWindowValid: () -> Bool = { true }
+    ) throws -> ReplaceSelection {
         guard isSettable(element, kAXValueAttribute as String),
               let current = rawStringAttribute(element, kAXValueAttribute as String)
         else {
@@ -6529,12 +7372,42 @@ private enum TextInput {
         if setSucceeded {
             setSelectedTextRange(element, CFRange(location: startOffset + text.utf16.count, length: 0))
         }
-        let readback = setSucceeded ? rawStringAttribute(element, kAXValueAttribute as String) : nil
-        let outcome = TextReplaceOutcome.judge(setSucceeded: setSucceeded, expected: next, readback: readback)
+        let settled = TextReplaceOutcome.settleReadback(
+            expected: next,
+            settleMs: config?.settleMs ?? 0,
+            pollMs: config?.pollMs ?? 0,
+            deadlineMs: deadlineMs,
+            readback: { rawStringAttribute(element, kAXValueAttribute as String) },
+            isSameFocus: isSameFocus,
+            isWindowValid: {
+                var probe: CFTypeRef?
+                return isWindowValid()
+                    && AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &probe) != .invalidUIElement
+            },
+            isCancelled: {
+                OperatorGuardHost.isStopped()
+                    || (try? RequestContext.current.requireInput()) == nil
+                    || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
+            },
+            sleepMs: { ms in
+                if ms > 0 { try? OperatorHandHost.sleep(nanoseconds: UInt64(ms) * 1_000_000) }
+            }
+        )
+        let outcome = TextReplaceOutcome.judge(setSucceeded: setSucceeded, expected: next, settled: settled)
         // A terminal's key sink drains the insert to the pty and clears
         // itself; an autocomplete rewrites. Anything but unavailable landed once.
         guard outcome != .unavailable else { return .unavailable }
-        return .applied(verification: verification(outcome, expected: text, shows: readback, hidden: looksLikeSecret(element)))
+        let hidden = looksLikeSecret(element)
+        return .applied(
+            verification: verification(
+                outcome,
+                expected: text,
+                shows: settled.aborted ? nil : settled.value,
+                hidden: hidden
+            ),
+            fullValue: next,
+            hidden: hidden
+        )
     }
 
     /// The verification an action reports for what a text write did: the
@@ -6570,15 +7443,35 @@ private enum TextInput {
 
     /// The field read until it shows the typed keys or the settle passes; the
     /// judgement and what it showed last.
-    static func landingFinish(_ landing: Landing, config: KeyboardGuardConfig) -> (TextReplaceOutcome, String?) {
-        var waited = 0
-        var shows = rawStringAttribute(landing.element, kAXValueAttribute as String)
-        while shows != landing.expected && waited < config.settleMs {
-            usleep(useconds_t(config.pollMs * 1_000))
-            waited += config.pollMs
-            shows = rawStringAttribute(landing.element, kAXValueAttribute as String)
-        }
-        return (TextReplaceOutcome.judgeTyped(before: landing.before, expected: landing.expected, after: shows), shows)
+    static func landingFinish(
+        _ landing: Landing,
+        config: KeyboardGuardConfig,
+        readFocus: () -> AXUIElement? = { nil }
+    ) -> (TextReplaceOutcome, String?) {
+        let settled = TextReplaceOutcome.settleReadback(
+            expected: landing.expected,
+            settleMs: config.settleMs,
+            pollMs: config.pollMs,
+            readback: { rawStringAttribute(landing.element, kAXValueAttribute as String) },
+            isSameFocus: {
+                guard let currentFocus = readFocus() else { return false }
+                return CFEqual(currentFocus, landing.element)
+            },
+            isWindowValid: {
+                var probe: CFTypeRef?
+                return AXUIElementCopyAttributeValue(landing.element, kAXRoleAttribute as CFString, &probe) != .invalidUIElement
+            },
+            isCancelled: {
+                OperatorGuardHost.isStopped()
+                    || (try? RequestContext.current.requireInput()) == nil
+                    || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
+            },
+            sleepMs: { ms in
+                if ms > 0 { try? OperatorHandHost.sleep(nanoseconds: UInt64(ms) * 1_000_000) }
+            }
+        )
+        let outcome = TextReplaceOutcome.judgeTyped(before: landing.before, expected: landing.expected, settled: settled)
+        return (outcome, settled.aborted ? nil : settled.value)
     }
 
     static func selectAll(_ element: AXUIElement) -> Bool {
@@ -8846,6 +9739,68 @@ extension Input {
         try OperatorHandHost.walk(path) { HandEvent(.pointerMove, x: $0.x, y: $0.y) }
     }
 
+    /// Smooth minimum-jerk cubic-Bezier foreground glide for `--drive` mode,
+    /// yielding with `person_pointing` if physical human pointer movement occurs.
+    @discardableResult
+    static func desktopDriveMove(to point: CGPoint, steps: Int?, fast: Bool = false) throws -> Int {
+        let start = desktopCursorPosition()
+        let origin = SmoothPointerPath.Point(x: start.x, y: start.y)
+        let target = SmoothPointerPath.Point(x: point.x, y: point.y)
+        let points = if let steps {
+            SmoothPointerPath.handPoints(
+                from: origin,
+                to: target,
+                steps: max(1, steps),
+                bow: fast ? SmoothPointerPath.fastArcShare : SmoothPointerPath.defaultDriveBow
+            )
+        } else {
+            SmoothPointerPath.waypoints(from: origin, to: target, fast: fast)
+        }
+        let startNs = OperatorHandHost.hand.nowNs()
+        let path = points.enumerated().map { index, pt in
+            PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
+        }
+        try OperatorHandHost.walk(path, beforePost: {
+            if RequestContext.current.asksThePerson {
+                try DesktopBorrowHost.refuseIfThePersonIsBusy()
+            }
+        }) { HandEvent(.pointerMove, x: $0.x, y: $0.y) }
+        return points.count
+    }
+
+    /// Smooth `--drive` drag: glides to `start`, presses down, drags smoothly
+    /// along cubic-Bezier waypoints to `end`, releases, and leaves the cursor there.
+    static func desktopDriveDrag(from start: CGPoint, to end: CGPoint, steps: Int, fast: Bool = false) throws {
+        _ = try desktopDriveMove(to: start, steps: nil, fast: fast)
+        if RequestContext.current.asksThePerson {
+            try DesktopBorrowHost.refuseIfThePersonIsBusy()
+        }
+        try desktopPost(.buttonDown(.left, clickState: 1), at: start)
+        let dragBow = (fast ? SmoothPointerPath.fastArcShare : SmoothPointerPath.defaultDriveBow) * 0.5
+        let dragPoints = SmoothPointerPath.handPoints(
+            from: .init(x: start.x, y: start.y),
+            to: .init(x: end.x, y: end.y),
+            steps: max(1, steps),
+            bow: dragBow
+        )
+        let startNs = OperatorHandHost.hand.nowNs()
+        let path = dragPoints.enumerated().map { index, pt in
+            PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
+        }
+        do {
+            try OperatorHandHost.walk(path, beforePost: {
+                if RequestContext.current.asksThePerson {
+                    try DesktopBorrowHost.refuseIfThePersonIsBusy()
+                }
+            }) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
+            try OperatorHandHost.sleep(nanoseconds: desktopStepNs)
+        } catch {
+            try? desktopPost(.buttonUp(.left, clickState: 1), at: desktopCursorPosition())
+            throw error
+        }
+        try desktopPost(.buttonUp(.left, clickState: 1), at: end)
+    }
+
     static func desktopDrag(from start: CGPoint, to end: CGPoint, steps: Int) throws {
         try desktopPost(.pointerMove, at: start)
         try desktopPost(.buttonDown(.left, clickState: 1), at: start)
@@ -9682,7 +10637,11 @@ enum OperatorHandHost {
 
     /// Post a path's waypoints as they come due — the newest one due each
     /// time, so a hand woken late skips to where it should be.
-    static func walk(_ path: [PointerWaypoint], _ make: (PointerWaypoint) -> HandEvent) throws {
+    static func walk(
+        _ path: [PointerWaypoint],
+        beforePost: (() throws -> Void)? = nil,
+        _ make: (PointerWaypoint) -> HandEvent
+    ) throws {
         let token = try current()
         var posted = -1
         while posted + 1 < path.count {
@@ -9692,6 +10651,7 @@ enum OperatorHandHost {
                 throw providerError(refusal, acquiring: false)
             }
             guard let index = PointerSchedule.due(path, after: posted, nowNs: hand.nowNs()) else { continue }
+            try beforePost?()
             try post(make(path[index]))
             posted = index
         }
@@ -10165,7 +11125,11 @@ extension Provider {
             let window: AXUIElement?
             if method == "pressKey" || method == "hotkey" {
                 let snapshot = try loadSnapshot()
-                focused = params["background"]?.bool == true ? backgroundFocusedElement(snapshot) : focusedRecord(snapshot)?.element
+                if method == "pressKey", let elementIndex = try? optionalInteger(params, "elementIndex") {
+                    focused = try? element(snapshot, elementIndex).element
+                } else {
+                    focused = params["background"]?.bool == true ? backgroundFocusedElement(snapshot) : focusedRecord(snapshot)?.element
+                }
                 window = snapshot.rootIndex.flatMap { snapshot.elements[$0]?.element }
             } else {
                 focused = systemWideFocusedElement()

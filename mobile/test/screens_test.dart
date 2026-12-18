@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/connection.dart' show PhoneException;
 import 'package:zeroide_mobile/src/app.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/phone_page.dart';
 import 'package:zeroide_mobile/src/scanner.dart';
 import 'package:zeroide_mobile/src/store.dart';
@@ -82,14 +87,14 @@ void expectSameBridge(WidgetTester tester, PhoneBridge bridge, String reason) {
   expect(bridge.isClosed, isFalse, reason: reason);
 }
 
-/// The route badge and the forget button sit inside the screen, side by side.
+/// The route badge and the only toolbar action fit side by side.
 void expectBarFits(WidgetTester tester, String reason) {
   final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
   final badge = tester.getRect(find.byKey(const Key('route-badge')));
-  final forget = tester.getRect(find.byIcon(Icons.link_off));
+  final action = tester.getRect(find.descendant(of: find.byType(AppBar), matching: find.byType(IconButton)));
   expect(badge.left, greaterThanOrEqualTo(0), reason: reason);
-  expect(badge.right, lessThanOrEqualTo(forget.left), reason: reason);
-  expect(forget.right, lessThanOrEqualTo(screen.width), reason: reason);
+  expect(badge.right, lessThanOrEqualTo(action.left), reason: reason);
+  expect(action.right, lessThanOrEqualTo(screen.width), reason: reason);
 }
 
 void main() {
@@ -144,7 +149,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.text('Offline'), findsOneWidget);
-    expect(find.textContaining('forget it and scan a new QR code'), findsOneWidget);
+    expect(find.textContaining(const Words('en')('offline.help')), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, 'Forget this PC'));
     await tester.pumpAndSettle();
     expect(find.text('Forget this PC?'), findsOneWidget);
@@ -605,4 +610,406 @@ void main() {
       }
     }
   });
+
+  // The badge's spinner never settles: a drawer or a sheet is in place
+  // within a second.
+  Future<void> slide(WidgetTester tester) async {
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+  }
+
+  DirectAssistantService phoneAssistant(FakeVault vault) => DirectAssistantService(store: OAuthCredentialStore(vault));
+
+  testWidgets('one sign-in goes from the welcome screen straight to chat with a single header', (tester) async {
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    expect(rig.controller.phase, isA<Start>());
+    expect(find.byKey(const Key('start-direct')), findsNothing);
+    expect(find.text('QR 코드 스캔'), findsOneWidget);
+    expect(find.byKey(const Key('fake-page')), findsNothing);
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('direct-key')), '  sk-test-fake-key  ');
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-test-fake-key');
+    expect(rig.vault.data.keys, [OAuthCredentialStore.key]);
+    expect(rig.controller.direct!.agent, DirectProvider.openAiApi.id);
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+    expect(find.byType(BottomSheet), findsNothing);
+
+    expect(find.byType(AppBar), findsNothing, reason: 'the page has its own header');
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    expect(find.text('연결됨 · ${DirectProvider.openAiApi.defaultModel}'), findsOneWidget);
+    Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+    await tester.pumpAndSettle();
+    bridge.receive('{"id":2,"method":"DEVICE","path":"home"}');
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Start>());
+    expect(rig.controller.direct!.available, isTrue, reason: 'leaving keeps the sign-in');
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(find.byType(BottomSheet), findsNothing, reason: 'one tap reopens a saved account');
+    expect(rig.controller.direct!.agent, DirectProvider.openAiApi.id);
+  });
+
+  testWidgets(
+    'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
+    (tester) async {
+      for (final language in Words.languages) {
+        final words = Words(language);
+        final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+        expectBarFits(tester, language);
+        expect(find.byIcon(Icons.menu), findsOneWidget, reason: 'the badge visibly opens the drawer');
+        expect(find.byIcon(Icons.link_off), findsNothing, reason: 'forget belongs in the drawer');
+        await tester.dragFrom(const Offset(4, 240), const Offset(260, 0));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: language);
+        expect(tester.takeException(), isNull, reason: language);
+        final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
+        for (final provider in DirectProvider.values) {
+          await tester.scrollUntilVisible(find.byKey(Key('direct-${provider.name}')), 80, scrollable: list);
+        }
+        final forget = find.widgetWithText(TextButton, words('forget.action'));
+        await tester.scrollUntilVisible(forget, 80, scrollable: list);
+        await tester.ensureVisible(forget);
+        await tester.pump();
+        expect(tester.getRect(forget).right, lessThanOrEqualTo(320 * 0.82), reason: language);
+        Navigator.of(tester.element(find.byKey(const Key('app-drawer')))).pop();
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: language);
+
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: '$language badge');
+        await tester.tap(find.text(words('drawer.work')));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: language);
+        expect(rig.scripts.last, contains('zeroideShow("list")'));
+
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+        await tester.tap(find.byKey(const Key('drawer-new')));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: '$language new task');
+        expect(rig.scripts.last, contains('zeroideShow("new")'));
+
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+        // The PC's card stands above the phone's own connections.
+        await tester.scrollUntilVisible(find.text(words('drawer.aiAlone')), 80, scrollable: list);
+        expect(find.byKey(const Key('drawer-pc-linked')), findsOneWidget, reason: language);
+        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), 80, scrollable: list);
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+        await slide(tester);
+        expect(tester.takeException(), isNull, reason: '$language sheet');
+        expect(find.byKey(const Key('direct-key')), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
+
+  testWidgets('with the keyboard up the bar steps aside, paired or alone, and comes back as it was, the page kept', (
+    tester,
+  ) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    tester.view.padding = const FakeViewPadding(top: 59);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pump();
+    final bridge = pageBridge(tester);
+    final page = find.byKey(const Key('fake-page'));
+    final rest = tester.getRect(page);
+    expectBarFits(tester, 'rest');
+
+    // A short inset is not a keyboard: the bar stays.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 60);
+    await tester.pump();
+    expect(find.byKey(const Key('route-badge')), findsOneWidget);
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('route-badge')), findsNothing);
+    expect(find.byIcon(Icons.link_off), findsNothing);
+    final typing = tester.getRect(page);
+    expect(typing.top, moreOrLessEquals(59), reason: 'below the status bar, not under it');
+    expect(
+      rest.top - typing.top,
+      moreOrLessEquals(kMinInteractiveDimension),
+      reason: 'the full toolbar goes to the page',
+    );
+    expect(typing.bottom, moreOrLessEquals(844 - 300));
+    expectSameBridge(tester, bridge, 'keyboard');
+
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expectBarFits(tester, 'back');
+    expect(tester.getRect(page), rectMoreOrLessEquals(rest));
+    expectSameBridge(tester, bridge, 'back');
+
+    final alone = Rig(direct: phoneAssistant);
+    await alone.controller.start();
+    await pumpApp(tester, alone);
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('direct-key')), 'sk-test-fake-key');
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    final mine = tester.getRect(page);
+    final soloBridge = pageBridge(tester);
+    expect(find.byType(AppBar), findsNothing);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    expect(find.byTooltip('Open menu'), findsNothing);
+    expect(tester.getRect(page).top, moreOrLessEquals(59));
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expect(find.byType(AppBar), findsNothing);
+    expectSameBridge(tester, soloBridge, 'typing did not recreate the single header');
+    expect(tester.getRect(page), rectMoreOrLessEquals(mine));
+  });
+
+  testWidgets('a connected sheet offers its road\'s models, an effort only where the road takes one, and saves both', (
+    tester,
+  ) async {
+    final words = Words('ko');
+    final rig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      // No live list reaches a network here: each road shows its own row.
+      direct: (vault) =>
+          DirectAssistantService(store: OAuthCredentialStore(vault), client: DirectLlmClient(allow: (_) => false)),
+    );
+    await rig.controller.start();
+    final direct = rig.controller.direct!;
+    await direct.connect(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-ant-test-fake'));
+    await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-test-fake-key'));
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    Future<void> open(DirectProvider provider) async {
+      if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+      }
+      await tester.ensureVisible(find.byKey(Key('direct-${provider.name}')));
+      await tester.pump();
+      await tester.tap(find.byKey(Key('direct-${provider.name}')));
+      await slide(tester);
+    }
+
+    await open(DirectProvider.anthropicApi);
+    for (final effort in ['auto', ...directEfforts]) {
+      expect(find.byKey(Key('direct-effort-$effort')), findsOneWidget, reason: effort);
+    }
+    await tester.tap(find.byKey(const Key('direct-model-claude-sonnet-5-5')));
+    await tester.ensureVisible(find.byKey(const Key('direct-effort-high')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-effort-high')));
+    await tester.pump();
+    expect(tester.widget<TextField>(find.byKey(const Key('direct-model'))).controller!.text, 'claude-sonnet-5-5');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+    await tester.tap(find.byKey(const Key('direct-save-options')));
+    await slide(tester);
+    final saved = direct.credentials[DirectProvider.anthropicApi]!;
+    expect([saved.model, saved.effort], ['claude-sonnet-5-5', 'high']);
+    expect(find.text('${words('direct.connected')} · claude-sonnet-5-5 · ${words('direct.effort.high')}'), findsOneWidget);
+
+    await open(DirectProvider.openAiApi);
+    expect(find.byKey(const Key('direct-model-gpt-6.2-astra')), findsOneWidget);
+    expect(find.text(words('direct.effort')), findsNothing, reason: "an OpenAI key's road takes no effort");
+    expect(find.byKey(const Key('direct-effort-auto')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the drawer names how each AI signs in, the Claude sheet says where a subscription goes, '
+      'and OpenAI shows a device code only once the person turns it on', (tester) async {
+    final words = Words('ko');
+    final flows = _DeviceFlows();
+    final rig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    final copied = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text']);
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
+    for (final provider in DirectProvider.values) {
+      final row = find.byKey(Key('direct-${provider.name}'));
+      await tester.ensureVisible(row);
+      await tester.pump();
+      expect(
+        find.descendant(of: row, matching: find.text(words('direct.via.${provider.name}'))),
+        findsOneWidget,
+        reason: provider.name,
+      );
+    }
+    expect(find.text('OAuth 원탭 로그인 (Claude·GPT·Gemini)'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await slide(tester);
+    expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    Navigator.of(tester.element(find.byKey(const Key('direct-claude-note')))).pop();
+    await slide(tester);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await slide(tester);
+    expect(find.text(words('direct.deviceRisk')), findsOneWidget);
+    expect(find.byKey(const Key('direct-device')), findsNothing, reason: 'off until the person turns it on');
+    await tester.tap(find.byKey(const Key('direct-device-on')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-device')));
+    await tester.pump();
+    expect(find.text('ABCD-1234'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('direct-device-copy')));
+    await tester.pump();
+    expect(copied, ['ABCD-1234']);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-device-cancel')));
+    await tester.tap(find.byKey(const Key('direct-device-cancel')));
+    expect(flows.cancel!.isCancelled, isTrue);
+    flows.next.completeError(const OAuthError('cancelled'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text(words('direct.cancelled')), findsOneWidget);
+    expect(find.text('ABCD-1234'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('direct-device')));
+    await tester.pump();
+    flows.next.complete(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-from-device'));
+    await slide(tester);
+    expect(tester.takeException(), isNull);
+    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-from-device');
+    expect(find.byType(BottomSheet), findsNothing);
+  });
+
+  testWidgets('Google signs in with ZeroCode\'s client on any phone and a build without its secret says so; '
+      'the person\'s own client goes with its secret; ChatGPT signs in once turned on', (tester) async {
+    final words = Words('ko');
+    final flows = _SignInFlows();
+    final rig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
+    await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await slide(tester);
+
+    await tester.tap(find.byKey(const Key('direct-google')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text(words('direct.noGoogleClient')), findsOneWidget);
+    expect(flows.asked, isEmpty);
+
+    for (final (key, text) in [
+      ('direct-client-id', '1234-abcd.apps.googleusercontent.com'),
+      ('direct-client-secret', 'own-secret-test'),
+    ]) {
+      await tester.ensureVisible(find.byKey(Key(key)));
+      await tester.pump();
+      await tester.enterText(find.byKey(Key(key)), text);
+    }
+    await tester.ensureVisible(find.byKey(const Key('direct-google')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-google')));
+    await slide(tester);
+    expect(flows.asked, [('1234-abcd.apps.googleusercontent.com', 'own-secret-test')]);
+    expect(rig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+    expect(find.byType(BottomSheet), findsNothing);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await slide(tester);
+    expect(find.byKey(const Key('direct-chatgpt')), findsNothing, reason: 'off until the person turns it on');
+    await tester.tap(find.byKey(const Key('direct-device-on')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-chatgpt')));
+    await slide(tester);
+    expect(tester.takeException(), isNull);
+    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
+    expect(find.byType(BottomSheet), findsNothing);
+  });
+
+  testWidgets('a build with no phone assistant keeps the start and paired screens as they were', (tester) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    await tester.dragFrom(const Offset(4, 400), const Offset(260, 0));
+    await slide(tester);
+    expect(find.byKey(const Key('app-drawer')), findsNothing);
+    final fresh = Rig();
+    await fresh.controller.start();
+    await pumpApp(tester, fresh);
+    expect(find.byKey(const Key('start-direct')), findsNothing);
+  });
+}
+
+/// A build without the Google secret: the built-in sign-in refuses as the real
+/// one does, while the person's own client and ChatGPT sign in at once.
+class _SignInFlows extends OAuthFlows {
+  _SignInFlows() : super(googleSecret: '');
+
+  final asked = <(String, String)>[];
+
+  @override
+  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
+    if (clientId.trim().isEmpty) return super.google(clientId: clientId, clientSecret: clientSecret);
+    asked.add((clientId, clientSecret));
+    return OAuthCredential(
+      provider: DirectProvider.googleGemini,
+      accessToken: 'ya-test',
+      refreshToken: 'rt-test',
+      expiresAtMs: 9,
+      clientId: clientId.trim(),
+      clientSecret: clientSecret,
+      scopes: googleCodeAssistScopes,
+      project: 'proj-test-1',
+    );
+  }
+
+  @override
+  Future<OAuthCredential> openAi() async => const OAuthCredential(
+    provider: DirectProvider.openAiApi,
+    accessToken: 'at-test',
+    refreshToken: 'rt-test',
+    expiresAtMs: 9,
+    accountId: 'acc-test-1',
+  );
+}
+
+/// OpenAI's device code without OpenAI: one code, and a wait the test ends.
+class _DeviceFlows extends OAuthFlows {
+  SignInCancel? cancel;
+  var next = Completer<OAuthCredential>();
+
+  @override
+  Future<DeviceCode> openAiDeviceCode() async =>
+      const DeviceCode(id: 'dev-1', userCode: 'ABCD-1234', interval: Duration(seconds: 5));
+
+  @override
+  Future<OAuthCredential> openAiDevice(DeviceCode device, SignInCancel cancel) {
+    this.cancel = cancel;
+    return (next = Completer<OAuthCredential>()).future;
+  }
 }

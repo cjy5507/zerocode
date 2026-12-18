@@ -4,13 +4,14 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
-import 'package:zeroide_mobile/src/protocol.dart' show maxPhotoBase64;
+import 'package:zeroide_mobile/src/protocol.dart' show maxAssistantTextBytes, maxPhotoBase64, maxRequestBody;
 
 import 'fakes.dart';
 
 class BridgeRig {
-  BridgeRig({this.fail = false, this.writes = true}) {
+  BridgeRig({this.fail = false, this.writes = true, LocalSend? local}) {
     bridge = PhoneBridge(
+      local: local,
       send: (method, path, body) {
         final call = Call(method, path, null, body);
         sent.add(call);
@@ -36,6 +37,54 @@ class BridgeRig {
 }
 
 void main() {
+  test('interim speech stays on the matching open listen, without completing or leaving the phone', () async {
+    final rig = BridgeRig();
+    final heard = Completer<Reply>();
+    rig.bridge.onDevice = (action, body) async =>
+        action == DeviceAction.listen ? heard.future : (status: 200, value: null);
+    rig.bridge.previewSpeech('before');
+    rig.post({'id': 1, 'method': 'DEVICE', 'path': 'listen'});
+    rig.bridge.previewSpeech('<partial>');
+    rig.post({'id': 2, 'method': 'DEVICE', 'path': 'listen'});
+    rig.bridge.previewSpeech('second');
+    expect(rig.scripts, [
+      replyScript(1, 102, {'partial': '<partial>'}),
+      replyScript(2, 409, null),
+      replyScript(1, 102, {'partial': 'second'}),
+    ]);
+    rig.post({'id': 3, 'method': 'DEVICE', 'path': 'cancel'});
+    rig.bridge.previewSpeech('after');
+    heard.complete((status: 204, value: null));
+    await settle();
+    expect(rig.scripts, hasLength(5));
+    expect(rig.scripts, contains(replyScript(1, 204, null)));
+    expect(rig.sent, isEmpty);
+  });
+
+  test('account management is local, takes no data and opens once until closed', () async {
+    final rig = BridgeRig();
+    final showing = Completer<void>();
+    var opened = 0;
+    rig.bridge.openAccounts = () {
+      opened++;
+      return showing.future;
+    };
+    void ask(int id, [Object? args]) => rig.post({'id': id, 'method': 'DEVICE', 'path': 'accounts', 'body': args});
+    ask(1, {'provider': 'outside'});
+    ask(2);
+    ask(3);
+    expect(rig.scripts, [replyScript(1, 0, null), replyScript(2, 200, null), replyScript(3, 409, null)]);
+    expect(opened, 1);
+    showing.complete();
+    await settle();
+    ask(4);
+    expect(opened, 2);
+    rig.bridge.close();
+    ask(5);
+    expect(opened, 2);
+    expect(rig.sent, isEmpty);
+  });
+
   test('device actions are local, allowlisted, and cannot reply after a pairing closes', () async {
     final rig = BridgeRig();
     final held = Completer<Reply>();
@@ -57,7 +106,39 @@ void main() {
     expect(rig.outcomes, isEmpty);
   });
 
-  test('only one bounded photo may exceed the text budget on an assistant send', () {
+  test('a request the phone answers itself skips the PC, its write gate and its route, even on a 401', () async {
+    final asked = <(String, String)>[];
+    final rig = BridgeRig(
+      writes: false,
+      local: (method, path, body) {
+        asked.add((method, path));
+        if (path != '/api/assistant') return null;
+        return Future.value(body?['action'] == 'read' ? (status: 401, value: null) : (status: 200, value: {'ok': true}));
+      },
+    );
+    rig.post({
+      'id': 1,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'send', 'key': 'k', 'text': 'hi'},
+    });
+    rig.post({
+      'id': 2,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'read', 'key': 'k'},
+    });
+    rig.post({'id': 3, 'method': 'POST', 'path': '/api/cu/stop'});
+    rig.post({'id': 4, 'method': 'POST', 'path': '/api/unknown'});
+    await settle();
+    expect(asked, [('POST', '/api/assistant'), ('POST', '/api/assistant'), ('POST', '/api/cu/stop')]);
+    expect(rig.sent, isEmpty, reason: 'the PC write gate still holds what the phone does not answer');
+    expect(rig.outcomes, isEmpty);
+    expect(rig.unauthorized, 0);
+    expect({for (final [id, status, _] in replies(rig.scripts)) id: status}, {1: 200, 2: 401, 3: 0, 4: 0});
+  });
+
+  test('only one bounded photo and one bounded text may exceed the body budget on an assistant send', () {
     final rig = BridgeRig();
     final image = 'a' * maxPhotoBase64;
     void ask(int id, String path, String action, String photo, {String text = 'Describe'}) {
@@ -73,7 +154,8 @@ void main() {
     ask(2, '/api/assistant', 'send', '${image}data');
     ask(3, '/api/assistant', 'call', image);
     ask(4, '/api/cu/instruct', 'send', image);
-    ask(5, '/api/assistant', 'send', image, text: 'a' * PhoneBridge.maxBody);
+    // A text has its own bound: past it (quotes travel twice), it is refused.
+    ask(5, '/api/assistant', 'send', 'a' * 1000, text: '"' * (maxAssistantTextBytes + 1));
     expect(rig.sent, hasLength(1));
     expect(rig.sent.single.body?['photo'], image);
     expect(rig.scripts, hasLength(4));
@@ -185,6 +267,37 @@ void main() {
     await settle();
     expect(rig.sent, isEmpty);
     expect(rig.scripts, isEmpty);
+  });
+
+  test("the longest message the phone's own assistant takes fits beside the largest photo, quotes and all", () async {
+    final rig = BridgeRig();
+    final text = '"' * maxAssistantTextBytes;
+    rig.post({
+      'id': 1,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'send', 'key': 'k', 'text': text, 'photo': 'a' * maxPhotoBase64},
+    });
+    // No other field, and no other action, borrows the text's allowance.
+    final long = 'x' * (maxRequestBody + 1);
+    rig.post({
+      'id': 2,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'send', 'key': 'k', 'text': 'hi', 'name': long},
+    });
+    rig.post({
+      'id': 3,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'rename', 'key': 'k', 'text': long},
+    });
+    await settle();
+    expect(rig.sent.single.body?['text'], text);
+    expect(replies(rig.scripts), [
+      [2, 0, null],
+      [3, 0, null],
+    ]);
   });
 
   test('an id still waiting is not sent twice, and at most eight wait at once', () async {

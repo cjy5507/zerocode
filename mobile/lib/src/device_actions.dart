@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:device_calendar_plus/device_calendar_plus.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
 import 'package:flutter_tts/flutter_tts.dart';
@@ -46,7 +47,7 @@ class _Dictation {
     if (request != null && !request.isCompleted) request.complete(words);
   }
 
-  static Future<String?> listen() async {
+  static Future<String?> listen(void Function(String)? preview) async {
     if (pending != null) return null;
     final request = pending = Completer<String?>();
     try {
@@ -60,10 +61,16 @@ class _Dictation {
       if (!ok || request.isCompleted) return null;
       await speech.listen(
         onResult: (result) {
-          if (result.finalResult && !request.isCompleted) request.complete(result.recognizedWords);
+          if (request.isCompleted || pending != request) return;
+          if (result.finalResult) {
+            request.complete(result.recognizedWords);
+          } else {
+            preview?.call(result.recognizedWords);
+          }
         },
         listenOptions: SpeechListenOptions(
           listenMode: ListenMode.dictation,
+          partialResults: true,
           cancelOnError: true,
           listenFor: maxUtterance,
         ),
@@ -88,21 +95,68 @@ class _Dictation {
 /// the contact list or calendar metadata to the PC. Sending text is a
 /// separate action through the paired bridge.
 class DeviceActions {
+  DeviceActions({this.previewSpeech});
+  final void Function(String)? previewSpeech;
+
   FlutterTts? _speaker;
+  String? _voice;
   String? _number;
   bool _disposed = false;
   bool _busy = false;
   int _generation = 0;
+  // Completes once the action in flight has let go of [_busy].
+  Future<void> _released = Future.value();
+  // The system voice being set up, shared by whoever needs it meanwhile.
+  Future<void>? _settingUp;
+  // Ends a piece read aloud when it is stopped: iOS never answers a speak it
+  // was told to stop.
+  Completer<Object?>? _silenced;
 
   static const _unavailable = (status: 503, value: null);
   static const _cancelled = (status: 204, value: null);
   static const _ok = (status: 200, value: null);
   static const _photoEdge = 1024.0;
   static const _locationSettings = LocationSettings(accuracy: LocationAccuracy.low, timeLimit: Duration(seconds: 20));
+  static const _haptics = <Object?, Future<void> Function()>{
+    'selection': HapticFeedback.selectionClick,
+    'light': HapticFeedback.lightImpact,
+  };
+
+  /// Readies the system voice before the first reply, so it starts at once.
+  /// A failure here leaves the first reply to try again.
+  Future<void> warmUpSpeech() async {
+    if (_disposed) return;
+    try {
+      await _speech();
+    } catch (_) {}
+  }
+
+  /// One system voice, set up once and again only when the phone's language
+  /// changes, never before each piece of a reply.
+  Future<FlutterTts> _speech() async {
+    final speaker = _speaker ??= FlutterTts();
+    final language = PlatformDispatcher.instance.locale.toLanguageTag();
+    while (_voice != language) {
+      await (_settingUp ??= _setUp(speaker, language));
+    }
+    return speaker;
+  }
+
+  Future<void> _setUp(FlutterTts speaker, String language) async {
+    try {
+      await speaker.awaitSpeakCompletion(true);
+      await speaker.setLanguage(language);
+      _voice = language;
+    } finally {
+      _settingUp = null;
+    }
+  }
 
   Future<void> stopAudio() async {
     await _Dictation.cancel();
     await _speaker?.stop();
+    final silenced = _silenced;
+    if (silenced != null && !silenced.isCompleted) silenced.complete();
   }
 
   Future<void> cancel() async {
@@ -120,20 +174,32 @@ class DeviceActions {
     if (_disposed) return _unavailable;
     if (action == DeviceAction.cancel) {
       await cancel();
+      // The page sends its next action as soon as it hears this one.
+      await _released;
       return _ok;
     }
     if (action == DeviceAction.finish) {
       await _Dictation.speech.stop();
       return _ok;
     }
+    // A tap's feel never waits on, nor blocks, the action it goes with.
+    if (action == DeviceAction.haptic) {
+      final feel = _haptics[body['kind']];
+      if (feel == null) return _unavailable;
+      await feel();
+      return _ok;
+    }
     if (_busy) return (status: 409, value: null);
     _busy = true;
+    final released = Completer<void>();
+    _released = released.future;
     final issued = _generation;
     try {
       final reply = await _handle(action, body, issued);
       return issued == _generation ? reply : _cancelled;
     } finally {
       _busy = false;
+      released.complete();
     }
   }
 
@@ -142,17 +208,16 @@ class DeviceActions {
       case DeviceAction.listen:
         await _speaker?.stop();
         if (issued != _generation) return _cancelled;
-        final words = (await _Dictation.listen())?.trim();
+        final words = (await _Dictation.listen(previewSpeech))?.trim();
         if (words == null || words.isEmpty) return _unavailable;
         return (status: 200, value: {'text': words});
       case DeviceAction.speak:
         final text = body['text'];
         if (text is! String || text.trim().isEmpty) return _unavailable;
-        final speaker = _speaker ??= FlutterTts();
-        await speaker.setLanguage(PlatformDispatcher.instance.locale.toLanguageTag());
-        await speaker.awaitSpeakCompletion(true);
+        final speaker = await _speech();
         if (issued != _generation) return _cancelled;
-        return await speaker.speak(text) == 1 ? _ok : _unavailable;
+        final silenced = _silenced = Completer<Object?>();
+        return await Future.any<Object?>([speaker.speak(text), silenced.future]) == 1 ? _ok : _unavailable;
       case DeviceAction.contact:
         _number = null;
         final contact = await FlutterNativeContactPicker().selectPhoneNumber();
@@ -177,7 +242,7 @@ class DeviceActions {
       case DeviceAction.dial:
         final number = _number;
         _number = null;
-        if (number == null || number != body['number']) return (status: 409, value: null);
+        if (number == null || number != body['number']) return (status: 409, value: 'number');
         final opened = await launchUrl(
           Uri(scheme: 'tel', path: number),
           mode: LaunchMode.externalApplication,
@@ -234,6 +299,7 @@ class DeviceActions {
         );
       case DeviceAction.cancel:
       case DeviceAction.finish:
+      case DeviceAction.haptic:
         return _cancelled;
     }
   }

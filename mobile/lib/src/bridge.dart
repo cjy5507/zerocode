@@ -29,9 +29,18 @@ enum DeviceAction {
   photo,
   camera,
   location,
+
+  /// A light tap the person feels: `selection` or `light`. It runs beside
+  /// whatever action is in flight.
+  haptic,
 }
 
 typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);
+
+/// The phone's own answer to an allowed request, or null to send it to the
+/// PC. A local answer asks no PC write permission and teaches the PC route
+/// nothing.
+typedef LocalSend = Future<Reply>? Function(String method, String path, Map<String, dynamic>? body);
 
 /// The page's side of the app: `ZeroIDEApp.postMessage` hands this one JSON
 /// request `{id, method, path, body}`, and the answer goes back as
@@ -48,18 +57,22 @@ class PhoneBridge {
     required void Function() onUnauthorized,
     void Function(Object? failure)? onOutcome,
     bool Function()? canWrite,
+    LocalSend? local,
   }) : _send = send,
        _run = run,
        _onUnauthorized = onUnauthorized,
        _onOutcome = onOutcome,
-       _canWrite = canWrite;
+       _canWrite = canWrite,
+       _local = local;
 
   /// Requests waiting for the PC at once; the page polls every few seconds
   /// and acts one press at a time.
   static const maxInFlight = 8;
 
-  /// The largest request message, in UTF-16 code units.
-  static const maxMessage = 32 * 1024 + maxPhotoBase64;
+  /// The largest request message, in UTF-16 code units: the largest body
+  /// [bodyFits] lets through (a photo and a long text, each JSON-escaped at
+  /// worst), with room for the envelope around it.
+  static const maxMessage = maxRequestBody + maxPhotoBase64 + maxAssistantTextWire + 1024;
 
   /// The largest body excluding an optional photo, in UTF-8 bytes.
   static const maxBody = maxRequestBody;
@@ -74,15 +87,36 @@ class PhoneBridge {
   /// [Send] threw. The page hears only status 0, never the reason.
   final void Function(Object? failure)? _onOutcome;
   final bool Function()? _canWrite;
+  final LocalSend? _local;
   final Set<int> _inFlight = {};
   bool _closed = false;
   OnDevice? onDevice;
+  int? _listening;
+
+  /// An interim transcript belongs only to the outstanding local listen.
+  /// 102 is informational. It neither completes the request nor enters a
+  /// message, a log, or a request to the PC.
+  void previewSpeech(String words) {
+    final id = _listening;
+    if (id != null && _inFlight.contains(id)) _answer(id, 102, {'partial': words});
+  }
+
+  /// Opens native account management. The page cannot choose a provider,
+  /// pass credentials or see the result of a login.
+  Future<void> Function()? openAccounts;
+
+  /// Only a standalone page can return to the start screen.
+  void Function()? onHome;
+  bool _accountsOpen = false;
 
   bool get isClosed => _closed;
 
   void close() {
     _closed = true;
     onDevice = null;
+    _listening = null;
+    openAccounts = null;
+    onHome = null;
     _inFlight.clear();
   }
 
@@ -106,6 +140,22 @@ class PhoneBridge {
         ? DeviceAction.values.where((one) => one.name == path).firstOrNull
         : null;
     final known = request.keys.every(const {'id', 'method', 'path', 'body'}.contains);
+    final localControl = known && method == 'DEVICE' && body == null;
+    if (localControl && path == 'home' && onHome != null) {
+      _answer(id, 204, null);
+      onHome!();
+      return;
+    }
+    if (localControl && path == 'accounts' && openAccounts != null) {
+      if (_accountsOpen || _inFlight.length >= maxInFlight) {
+        _answer(id, 409, null);
+        return;
+      }
+      _accountsOpen = true;
+      unawaited(Future.sync(openAccounts!).catchError((Object _) {}).whenComplete(() => _accountsOpen = false));
+      _answer(id, 200, null);
+      return;
+    }
     if (!known ||
         method is! String ||
         path is! String ||
@@ -113,28 +163,52 @@ class PhoneBridge {
         (method == 'GET' && body != null) ||
         (body != null && body is! Map<String, dynamic>) ||
         (body != null && !bodyFits((method, path), body, utf8.encode(jsonEncode(body)).length)) ||
-        (method == 'POST' && !(_canWrite?.call() ?? true)) ||
         _inFlight.length >= maxInFlight) {
       _answer(id, 0, null);
       return;
     }
-    _inFlight.add(id);
     // The PC refuses a write that is not JSON; the page sends `{}` for a
     // write with nothing to say.
     final sent = method == 'GET' ? null : (body as Map<String, dynamic>?) ?? <String, dynamic>{};
-    unawaited(_forward(id, method, path, sent, action));
+    final local = action == null ? _local?.call(method, path, sent) : null;
+    if (local == null && method == 'POST' && !(_canWrite?.call() ?? true)) {
+      _answer(id, 0, null);
+      return;
+    }
+    if (action == DeviceAction.listen) {
+      if (_listening != null) {
+        _answer(id, 409, null);
+        return;
+      }
+      _listening = id;
+    }
+    if (action == DeviceAction.cancel) _listening = null;
+    _inFlight.add(id);
+    unawaited(_forward(id, method, path, sent, action, local));
   }
 
-  Future<void> _forward(int id, String method, String path, Map<String, dynamic>? body, DeviceAction? action) async {
+  Future<void> _forward(
+    int id,
+    String method,
+    String path,
+    Map<String, dynamic>? body,
+    DeviceAction? action,
+    Future<Reply>? local,
+  ) async {
     Reply? reply;
     Object? failure;
     try {
-      reply = action == null ? await _send(method, path, body) : await onDevice!(action, body!);
+      reply = local != null
+          ? await local
+          : action == null
+          ? await _send(method, path, body)
+          : await onDevice!(action, body!);
     } catch (error) {
       failure = error;
     }
+    if (_listening == id) _listening = null;
     if (_closed || !_inFlight.remove(id)) return;
-    if (action != null) {
+    if (action != null || local != null) {
       _answer(id, reply?.status ?? 0, reply?.value);
       return;
     }
@@ -149,6 +223,13 @@ class PhoneBridge {
     } else {
       _answer(id, reply.status, reply.value);
     }
+  }
+
+  /// Shows one of the page's own places, `list` or `assistant`, as the
+  /// app's drawer asks.
+  void show(String tab) {
+    if (_closed || !const {'list', 'assistant', 'new'}.contains(tab)) return;
+    _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
   }
 
   void _answer(int id, int status, Object? value) {

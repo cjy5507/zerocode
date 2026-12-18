@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -37,12 +39,13 @@ bool isPageUrl(String? url) => url == null || url.isEmpty || url == 'about:blank
 class _PhonePageState extends State<PhonePage> {
   late final WebViewController _web;
   late final PhoneBridge _bridge;
-  final _device = DeviceActions();
+  late final DeviceActions _device;
   late final AppLifecycleListener _lifecycle;
   int _starts = 0;
   bool _loading = false;
   bool _shown = false;
   bool _stopped = false;
+  VoidCallback? _home;
 
   @override
   void initState() {
@@ -53,9 +56,13 @@ class _PhonePageState extends State<PhonePage> {
           )
         : const PlatformWebViewControllerCreationParams();
     _web = WebViewController.fromPlatformCreationParams(params, onPermissionRequest: (request) => request.deny());
-    _bridge = widget.attach(_web.runJavaScript)..onDevice = _device.run;
+    _bridge = widget.attach(_web.runJavaScript);
+    _home = _bridge.onHome;
+    _device = DeviceActions(previewSpeech: _bridge.previewSpeech);
+    _bridge.onDevice = _device.run;
     // A native contact picker can temporarily background the WebView.
     _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
+    unawaited(_device.warmUpSpeech());
   }
 
   @override
@@ -69,7 +76,9 @@ class _PhonePageState extends State<PhonePage> {
 
   Future<void> _load(Color background) async {
     try {
-      final html = await rootBundle.loadString(pageAsset);
+      // The web view keeps its own copy of the page; the bundle's string
+      // cache would hold a second one for as long as the app runs.
+      final html = await rootBundle.loadString(pageAsset, cache: false);
       await _lockDown(background);
       if (!mounted || _stopped) return;
       await _web.loadHtmlString(html);
@@ -147,6 +156,7 @@ class _PhonePageState extends State<PhonePage> {
               Text(words('page.stopped'), textAlign: TextAlign.center),
               const SizedBox(height: 16),
               OutlinedButton(onPressed: widget.onReload, child: Text(words('page.reload'))),
+              if (_home != null) TextButton(onPressed: _home, child: Text(words('standalone.close'))),
             ],
           ),
         ),

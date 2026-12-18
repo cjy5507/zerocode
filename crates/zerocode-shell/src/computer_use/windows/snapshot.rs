@@ -272,10 +272,7 @@ impl UiaTree<'_> {
         child_count: usize,
         web_area_depth: Option<usize>,
     ) -> RenderNode {
-        let text_like = matches!(
-            facts.role,
-            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-        );
+        let text_like = matches!(facts.role, "AXTextField" | "AXTextArea" | "AXComboBox");
         let mut traits = Vec::new();
         if facts.selected {
             traits.push("selected".to_string());

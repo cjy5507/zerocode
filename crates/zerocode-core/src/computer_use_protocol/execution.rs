@@ -10,6 +10,8 @@ pub const BACKGROUND: &str = "background";
 pub const REQUIRES_FOREGROUND: &str = "requires_foreground";
 /// The agent asked for the shared desktop at once.
 pub const FOREGROUND: &str = "foreground";
+/// The agent asked to drive the shared desktop smoothly with visible cursor glides.
+pub const DRIVE: &str = "drive";
 /// The person's setting lets this request borrow the shared desktop when the
 /// background road cannot go.
 pub const MAY_BORROW_DESKTOP: &str = "mayBorrowDesktop";
@@ -43,6 +45,7 @@ impl InputPolicy {
         })?;
         if params.get("restoreWindow") == Some(&Value::Bool(true))
             || params.get(FOREGROUND) == Some(&Value::Bool(true))
+            || params.get(DRIVE) == Some(&Value::Bool(true))
         {
             return Err(policy_refusal());
         }
@@ -181,7 +184,16 @@ fn prepare_shared(
         .as_object()
         .ok_or_else(|| ProviderError::invalid_argument("command parameters must be an object"))?;
     let says_so = |key: &str| params.get(key) == Some(&Value::Bool(true));
-    if says_so(FOREGROUND) || says_so("restoreWindow") || says_so(MAY_BORROW_DESKTOP) {
+    if says_so(BACKGROUND) && (says_so(FOREGROUND) || says_so(DRIVE) || says_so("restoreWindow")) {
+        return Err(ProviderError::invalid_argument(
+            "--background cannot be combined with --foreground, --drive, or --restore-window",
+        ));
+    }
+    if says_so(FOREGROUND)
+        || says_so(DRIVE)
+        || says_so("restoreWindow")
+        || says_so(MAY_BORROW_DESKTOP)
+    {
         return Ok(());
     }
     stay_in_the_background(command, takes_the_desk, shared_refusal)
@@ -380,6 +392,34 @@ pub fn require_support(supported: bool, params: &Map<String, Value>) -> Result<(
         return Err(ProviderError::new(
             error_code::UNSUPPORTED_CAPABILITY,
             "the provider has not advertised background input; update it or choose an explicit foreground workflow",
+        ));
+    }
+    Ok(())
+}
+
+/// Guarded submit key delivery binds dependent `Return`/`Enter` keys to a
+/// pinned element, live focus, and exact field value digest at keystroke delivery.
+/// An older helper that does not advertise `guardedKeyDelivery` (or an unscoped
+/// desktop key method) must fail closed rather than sending an unguarded Return.
+pub fn require_guarded_key_support(
+    supported: bool,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<(), ProviderError> {
+    let has_guard = params.contains_key("expectedValueSha256")
+        || params.contains_key(crate::computer_use_protocol::marks::PIN_SIGNATURE_KEY);
+    if has_guard && matches!(method, "key" | "holdKey") {
+        return Err(ProviderError::new(
+            error_code::UNSUPPORTED_CAPABILITY,
+            "guarded key delivery requires a scoped press-key or hotkey; no key was sent",
+        ));
+    }
+    let guarded = matches!(method, "pressKey" | "hotkey")
+        && (has_guard || params.contains_key("elementIndex"));
+    if guarded && !supported {
+        return Err(ProviderError::new(
+            error_code::UNSUPPORTED_CAPABILITY,
+            "the provider has not advertised guarded key delivery; no key was sent",
         ));
     }
     Ok(())
@@ -934,5 +974,76 @@ mod tests {
         assert!(require_support(true, params.as_object().unwrap()).is_ok());
         assert!(validate("mouseClick", &Map::new()).is_ok());
         assert!(require_support(false, &Map::new()).is_ok());
+        assert!(
+            require_guarded_key_support(
+                false,
+                "pressKey",
+                json!({"key": "Return", "expectedValueSha256": "a".repeat(64)})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            require_guarded_key_support(
+                false,
+                "pressKey",
+                json!({"key": "Return", "elementIndex": 2})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            require_guarded_key_support(
+                true,
+                "pressKey",
+                json!({"key": "Return", "expectedValueSha256": "a".repeat(64)})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            require_guarded_key_support(
+                false,
+                "pressKey",
+                json!({"key": "Return"}).as_object().unwrap()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn background_policy_refuses_drive_flag() {
+        let mut asked = command(&["click", "--app", "Safari", "--label", "Search", "--drive"]);
+        assert_eq!(
+            InputPolicy::Background
+                .prepare(&mut asked)
+                .unwrap_err()
+                .code,
+            REQUIRES_FOREGROUND
+        );
+    }
+
+    #[test]
+    fn shared_desktop_allows_drive_without_forcing_background() {
+        for words in [
+            vec!["click", "--app", "Safari", "--label", "Search", "--drive"],
+            vec!["type-text", "--app", "Safari", "--text", "hello", "--drive"],
+            vec!["walk", "--app", "Safari", "--goal", "test", "--drive"],
+        ] {
+            let mut asked = command(&words);
+            prepare_shared(&mut asked, true).unwrap();
+            assert_eq!(
+                asked.params.get(DRIVE),
+                Some(&Value::Bool(true)),
+                "{words:?}"
+            );
+            assert!(
+                asked.params.get(BACKGROUND).is_none(),
+                "drive must not insert background: {words:?}"
+            );
+        }
     }
 }

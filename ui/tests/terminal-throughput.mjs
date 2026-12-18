@@ -45,6 +45,7 @@ import { installTerminalWaits } from "./terminal-grid-selection.mjs";
 import { BUILD_LOG_LINES_PER_ROUND, REAL_PANE, terminalFrameFixtureSource } from "./terminal-frames.mjs";
 import { onHostedRunner } from "./machine-load.mjs";
 import { nodeCounterSource } from "./node-count.mjs";
+import { encodePulledFramesSource } from "./term-pull-wire.mjs";
 
 /* 한 프레임이 나르는 것을 사람이 읽는 한 줄로. */
 const say = (name, stat) =>
@@ -58,7 +59,7 @@ const say = (name, stat) =>
 
 export async function testTerminalThroughput(page, ok) {
   await installTerminalWaits(page);
-  const measured = await page.evaluate(async ({ fixtureSource, counterSource, pane, linesPerRound }) => {
+  const measured = await page.evaluate(async ({ fixtureSource, counterSource, encoderSource, pane, linesPerRound }) => {
     const priorAnswers = { ...window.__ANSWER__ };
     // 되돌릴 것들. 어느 갈래로 빠져나가든 원래 창을 돌려준다 — 이 수트 뒤에
     // 오는 수트가 계수기가 매달린 DOM API 를 쓰면 그 수트의 숫자가 거짓이 된다.
@@ -126,6 +127,20 @@ export async function testTerminalThroughput(page, ok) {
       restore.push(() => {
         window.applyTermFrames = applyAsShipped;
       });
+      /* The cell objects the paint path really makes: what every `expandPackedRow` call returns inside the pour.
+       * It used to be the fixture's own text length, a number no change to the painter could move. */
+      let cellsMade = 0;
+      const expandAsShipped = window.expandPackedRow;
+      if (typeof expandAsShipped === "function") {
+        window.expandPackedRow = (row) => {
+          const cells = expandAsShipped(row);
+          if (applying.inside) cellsMade += cells.length;
+          return cells;
+        };
+        restore.push(() => {
+          window.expandPackedRow = expandAsShipped;
+        });
+      }
 
       /* 계수기. `paintRow` 가 레이아웃을 읽지 않는다는 것은 이 저장소의 주장이고
        * (shell-term.js 의 "the paint path reads no layout"), 주장은 세어서
@@ -194,15 +209,13 @@ export async function testTerminalThroughput(page, ok) {
         readsBy = {};
         applying.times = [];
         let bytes = 0;
-        let cellObjects = 0;
+        const cellsBefore = cellsMade;
         const before = view.pre.querySelectorAll("span").length;
         for (let n = 0; n < frames; n += 1) {
           const delta = makeDelta(n);
           // 백엔드가 실제로 보내는 바이트. JSON.stringify 는 serde_json 이
           // 쓰는 것과 같은 표현이라 이 숫자는 그대로 와이어의 숫자다.
           bytes += JSON.stringify(delta).length;
-          // `expandPackedRow` 가 만드는 객체 수 — 행마다 열 수만큼.
-          cellObjects += delta.rows.reduce((sum, row) => sum + row.text.length, 0);
           // eslint-disable-next-line no-await-in-loop
           await feed(delta);
         }
@@ -220,7 +233,7 @@ export async function testTerminalThroughput(page, ok) {
           readsBy: Object.fromEntries(
             Object.entries(readsBy).map(([key, count]) => [key, round(count / frames)]),
           ),
-          cellObjects: Math.round(cellObjects / frames),
+          cellObjects: Math.round((cellsMade - cellsBefore) / frames),
           spansBefore: before,
           spansAfter: after,
         };
@@ -354,6 +367,32 @@ export async function testTerminalThroughput(page, ok) {
       }));
       await new Promise((done) => requestAnimationFrame(done));
 
+      /* What the dense screen's pull answer costs to READ, before anything is painted: the bytes `term_pull`
+       * answers, decoded the way the window decodes them (`pullTermFrames`). Outside `applyTermFrames`, so the
+       * scenes above never saw it. */
+      const denseAnswer = {
+        screens: [{ term, frames: [base({ rows: Array.from({ length: ROWS }, (u, i) => denseRow(i, i, { runs: true, boxy: false })) })] }],
+        missing: [],
+      };
+      const decodeCost = (bytes, read) => {
+        const times = [];
+        for (let n = 0; n < FRAMES; n += 1) {
+          const at = performance.now();
+          read(bytes);
+          times.push(performance.now() - at);
+        }
+        times.sort((a, b) => a - b);
+        return { bytes: bytes.byteLength, p50: round(percentile(times, 0.5)), p95: round(percentile(times, 0.95)) };
+      };
+      const decode = {
+        json: decodeCost(new TextEncoder().encode(JSON.stringify(denseAnswer)), (bytes) => JSON.parse(new TextDecoder().decode(bytes))),
+      };
+      // And in the compact wire the engine answers now (`zerocode_pty::wire`), through the window's own reader.
+      if (typeof window.decodePulledFrames === "function") {
+        const encode = new Function(`return (${encoderSource})`)();
+        decode.compact = decodeCost(encode(denseAnswer), window.decodePulledFrames);
+      }
+
       /* **글리프 아틀라스 페인터를 지을 값이 있는가.**
        *
        * 위에서 나온 답은 「촘촘한 화면의 87%가 apply 바깥」이었다. 그 87%는
@@ -449,7 +488,7 @@ export async function testTerminalThroughput(page, ok) {
       }
 
       return {
-        scroll, flood, page, redraw, full, denseApply,
+        scroll, flood, page, redraw, full, denseApply, decode,
         canvasSparse, canvasDense,
         idle, pacedFlood, pacedRedraw, dense,
         rows: ROWS, cols: COLS, frames: FRAMES,
@@ -458,7 +497,7 @@ export async function testTerminalThroughput(page, ok) {
       for (const undo of restore.reverse()) undo();
       Object.assign(window.__ANSWER__, priorAnswers);
     }
-  }, { fixtureSource: terminalFrameFixtureSource, counterSource: nodeCounterSource, pane: REAL_PANE, linesPerRound: BUILD_LOG_LINES_PER_ROUND });
+  }, { fixtureSource: terminalFrameFixtureSource, counterSource: nodeCounterSource, encoderSource: encodePulledFramesSource, pane: REAL_PANE, linesPerRound: BUILD_LOG_LINES_PER_ROUND });
 
   const { scroll, flood, redraw, full, idle, pacedFlood, pacedRedraw, dense } = measured;
 
@@ -466,6 +505,10 @@ export async function testTerminalThroughput(page, ok) {
   // 다음 사람이 전후를 비교할 수 있다.
   for (const stat of [scroll, flood, measured.page, redraw, full, measured.denseApply]) {
     ok(`terminal-throughput ${stat.name} 측정`, true, say(stat.name, stat));
+  }
+  for (const [wire, stat] of Object.entries(measured.decode)) {
+    ok(`terminal-throughput decode-${wire} 측정`, true,
+      `decode-${wire}: 촘촘한 화면의 당김 답 ${stat.bytes}B · 읽기 p50 ${stat.p50}ms p95 ${stat.p95}ms`);
   }
   for (const stat of [idle, pacedFlood, pacedRedraw, measured.canvasSparse, measured.canvasDense,
     ...Object.values(dense)]) {
@@ -504,6 +547,16 @@ export async function testTerminalThroughput(page, ok) {
     worstLayout < 1,
     `프레임당 레이아웃 읽기 최대 ${worstLayout} (scroll ${scroll.layoutReads}, flood ${flood.layoutReads},`
     + ` redraw ${redraw.layoutReads}, dense ${measured.denseApply.layoutReads}) — 장면당 한 번은 판이 자리 잡는 값`,
+  );
+
+  /* 하나 반: 그리는 길은 칸 객체를 만들지 않는다 (t-193402). 와이어의 행을
+   * 칸 하나에 객체 하나로 펼치던 것이 60×220 한 프레임에 13,200개였고,
+   * `runsOf` 는 그것을 곧바로 다시 run 으로 접었다. 셈이라 엔진이 달라도 같다. */
+  const paintScenes = [scroll, flood, measured.page, redraw, full, measured.denseApply];
+  ok(
+    "terminal-throughput: 흐르는 프레임은 칸 객체를 만들지 않는다",
+    paintScenes.every((stat) => stat.cellObjects === 0),
+    paintScenes.map((stat) => `${stat.name} ${stat.cellObjects}`).join(", "),
   );
 
   /* 둘: 화면이 프레임을 따라온다.

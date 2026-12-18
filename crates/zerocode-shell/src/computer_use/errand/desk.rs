@@ -569,6 +569,9 @@ pub struct GoalWorld<'a, Road> {
     pixels: bool,
     pixel_baseline: Option<Option<bool>>,
     background: bool,
+    drive: bool,
+    speed: Option<String>,
+    drive_activated: bool,
     background_interrupted: bool,
     /// The person's setting lets a step borrow the desktop, so the app in front
     /// changing during an act stops nothing.
@@ -645,6 +648,9 @@ impl<'a, Road> GoalWorld<'a, Road> {
             pixels: false,
             pixel_baseline: None,
             background: false,
+            drive: false,
+            speed: None,
+            drive_activated: false,
             background_interrupted: false,
             may_borrow_desktop: false,
             missed: None,
@@ -653,7 +659,22 @@ impl<'a, Road> GoalWorld<'a, Road> {
 
     #[must_use]
     pub fn background(mut self, requested: bool) -> Self {
-        self.background = requested && matches!(self.aim, Aim::App { .. });
+        self.background = requested && !self.drive && matches!(self.aim, Aim::App { .. });
+        self
+    }
+
+    #[must_use]
+    pub fn drive(mut self, requested: bool) -> Self {
+        self.drive = requested && matches!(self.aim, Aim::App { .. });
+        if self.drive {
+            self.background = false;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn speed(mut self, speed: Option<String>) -> Self {
+        self.speed = speed.filter(|word| !word.trim().is_empty());
         self
     }
 
@@ -671,6 +692,41 @@ impl<'a, Road> GoalWorld<'a, Road> {
         if self.background {
             argv.push("--background".into());
         }
+    }
+
+    fn drive_argv(&self, argv: &mut Vec<String>, accepts_speed: bool) {
+        if self.drive && matches!(self.aim, Aim::App { .. }) {
+            argv.push("--drive".into());
+            if accepts_speed && let Some(speed) = &self.speed {
+                argv.push("--speed".into());
+                argv.push(speed.clone());
+            }
+        }
+    }
+
+    fn ensure_drive_activated(&mut self)
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        if !self.drive || self.drive_activated {
+            return;
+        }
+        let Aim::App { name } = &self.aim else {
+            return;
+        };
+        let argv = vec![
+            "activate".into(),
+            "--app".into(),
+            name.clone(),
+            "--foreground".into(),
+            JSON_FLAG.into(),
+        ];
+        let left = self.left_ms();
+        if left == 0 || left < recipe_line_holds_ms(RecipeTool::Computer, &argv) {
+            return;
+        }
+        let _ = (self.road)(RecipeTool::Computer, &argv, &argv);
+        self.drive_activated = true;
     }
 
     fn workspace_argv(&self, tool: RecipeTool, argv: &mut Vec<String>) {
@@ -749,7 +805,9 @@ impl<'a, Road> GoalWorld<'a, Road> {
         if self.background_interrupted {
             return false;
         }
+        self.ensure_drive_activated();
         self.background_argv(&mut argv);
+        self.drive_argv(&mut argv, true);
         if let (Aim::Phone { .. }, Some(until)) = (&self.aim, &self.until) {
             argv.extend(["--text".to_string(), until.clone()]);
         }
@@ -854,24 +912,45 @@ where
             return Some(screen);
         }
         self.seen = None;
-        let mut argv = self.aim.look_argv();
-        self.background_argv(&mut argv);
-        if self.pixels {
-            argv.push("--ocr".into());
-        }
-        let answer = read_unjudged(self.road, self.aim.tool(), &argv);
-        let Some(said) = answer_value(&answer) else {
-            self.missed = Some(missed_of(&answer));
-            return None;
-        };
-        self.pixels |=
-            said.pointer("/marks/perception").and_then(Value::as_str) == Some("accessibility+ocr");
-        // A CLI answer is `{ ok, result }` when it went through the door's
-        // envelope and the bare answer when it did not; both are read here so
-        // the walk is not one envelope's prisoner.
-        let Some((mut screen, look)) = screen_of(&self.aim, &said) else {
-            self.missed = Some(unnumbered(&said));
-            return None;
+        let (said, mut screen, look) = loop {
+            let mut argv = self.aim.look_argv();
+            self.background_argv(&mut argv);
+            if self.pixels {
+                argv.push("--ocr".into());
+            }
+            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
+            let Some(said) = answer_value(&answer) else {
+                let missed = missed_of(&answer);
+                if self.drive
+                    && !self.pixels
+                    && matches!(self.aim, Aim::App { .. })
+                    && missed.reason == walk_words::EMPTY_TREE
+                {
+                    self.pixels = true;
+                    continue;
+                }
+                self.missed = Some(missed);
+                return None;
+            };
+            self.pixels |= said.pointer("/marks/perception").and_then(Value::as_str)
+                == Some("accessibility+ocr");
+            // A CLI answer is `{ ok, result }` when it went through the door's
+            // envelope and the bare answer when it did not; both are read here so
+            // the walk is not one envelope's prisoner.
+            let Some((screen, look)) = screen_of(&self.aim, &said) else {
+                let missed = unnumbered(&said);
+                if self.drive
+                    && !self.pixels
+                    && matches!(self.aim, Aim::App { .. })
+                    && missed.reason == walk_words::EMPTY_TREE
+                {
+                    self.pixels = true;
+                    continue;
+                }
+                self.missed = Some(missed);
+                return None;
+            };
+            break (said, screen, look);
         };
         self.scroll_window = (|| {
             let window = said.pointer("/tree/window")?;
@@ -889,6 +968,7 @@ where
             screen.at = self.page.clone();
         }
         if said.pointer("/tree/text").and_then(Value::as_str).is_none()
+            && screen.shows.is_empty()
             && let Some(mut argv) = self.aim.shows_argv()
         {
             self.background_argv(&mut argv);
@@ -1053,6 +1133,7 @@ where
         };
         if action != Navigation::Wait {
             self.background_argv(&mut argv);
+            self.drive_argv(&mut argv, false);
         }
         self.workspace_argv(tool, &mut argv);
         let left = self.left_ms();
@@ -1186,6 +1267,9 @@ where
         // press — and typed at once, by the look's own selector for it: a
         // press that settles before it answers, since the typing follows it.
         let chars = value.chars().count();
+        if matches!(self.aim, Aim::App { .. }) {
+            self.ensure_drive_activated();
+        }
         let (tool, mut argv) = match &self.aim {
             Aim::Pane { label } => {
                 let pane = label.clone();
@@ -1219,6 +1303,7 @@ where
             Aim::Phone { .. } => return Typed::Refused(NO_TYPING.to_string()),
         };
         self.background_argv(&mut argv);
+        self.drive_argv(&mut argv, true);
         self.workspace_argv(tool, &mut argv);
         let logged = crate::run_evidence::redacted(tool.as_str(), &argv);
         let holds = recipe_line_holds_ms(tool, &argv);
