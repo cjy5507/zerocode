@@ -317,8 +317,8 @@ pub async fn run_teammate(
 }
 
 /// The interactive front's `show_thinking`: the flag when it was given,
-/// else the person's `showThinking` setting, else
-/// [`thinking::SHOW_BY_DEFAULT`]. The pipe front keeps the flag's own
+/// else the person's `showThinking` setting. Only sessions started in
+/// full view use [`thinking::SHOW_BY_DEFAULT`]. The pipe front keeps the flag's own
 /// default — `codex exec` runs with reasoning summaries off, and its golden
 /// bytes say so. The same read of the settings fixes the screen's look
 /// ([`super::style::init`]) before the first frame.
@@ -328,8 +328,10 @@ fn thinking_flags(flags: RenderFlags) -> RenderFlags {
     super::theme::init(&preferences);
     super::ground::init(&preferences);
     RenderFlags {
-        show_thinking: flags.show_thinking
-            || preferences.show_thinking.unwrap_or(thinking::SHOW_BY_DEFAULT),
+        // Expanding the tools mid-turn must not enable thinking by itself.
+        show_thinking: flags.show_thinking || preferences.show_thinking.unwrap_or(
+            thinking::SHOW_BY_DEFAULT && super::style::current().view == super::style::ConversationView::Full
+        ),
         ..flags
     }
 }
@@ -632,6 +634,18 @@ enum HistoryTail {
     Other,
 }
 
+enum Redraw {
+    View,
+    Theme(SystemLevel, String),
+}
+
+/// Positions belong to the record that drew the row. A redraw can use
+/// a shorter history than Ctrl+T, omitting local commands and reasoning.
+struct LinkedCalls {
+    positions: Vec<usize>,
+    replay: Option<Arc<Vec<transcript::Entry>>>,
+}
+
 // Its booleans are separate facts about the session — work was done, the
 // usage is known, fast mode is on, thinking is one row — not states of one
 // machine.
@@ -782,12 +796,9 @@ struct Ui {
     session_scan: Option<tokio::sync::mpsc::Receiver<SessionScanResult>>,
     session_scan_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     session_page: usize,
-    /// A theme chosen over the one the conversation's rows were drawn in, on
-    /// a screen that draws it, and the line that says so: the rows written
-    /// keep their colours, so [`App`] draws the conversation again in the new
-    /// theme and sets this line under it ([`App::redraw_in_chosen_theme`]).
-    theme_redraw: Option<(SystemLevel, String)>,
-    /// What was said while [`Ui::theme_redraw`] waited — why the turn ended,
+    /// Saved turns can be redrawn once the current turn releases the session.
+    pending_redraw: Option<Redraw>,
+    /// What was said while [`Ui::pending_redraw`] waited — why the turn ended,
     /// that it was interrupted, what `/compact` did — said again under the
     /// conversation drawn again: the redraw clears the screen and draws only
     /// the saved turns, so a line said just before it was gone the moment it
@@ -802,6 +813,7 @@ struct Ui {
     /// 그런데 트랜스크립트가 가장 필요한 때가 바로 그때다. `/resume` 은
     /// 재생하면서 같은 자리들을 지나가므로 이어붙기도 저절로 맞는다.
     transcript_items: Arc<Vec<transcript::Entry>>,
+    tool_details: HashMap<String, LinkedCalls>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
     /// In-flight reasoning text accumulated for `Ctrl+T` even when `Turns` view hides it on scrollback.
@@ -1473,8 +1485,15 @@ fn turn_separator(
             .map(|checks| format!("{} {}", super::strings::VERIFIED_BY, checks.join(", "))),
         outcomes,
         roles: tally.roles.clone(),
-        // A refused turn has no work to find, diff or rewind.
-        actions: if not_run > 0 && not_run == tally.calls { Box::default() } else { actions.into() },
+        // Keep search available after an answer, and show edit shortcuts
+        // only alongside a change in compact view.
+        actions: if not_run > 0 && not_run == tally.calls {
+            Box::default()
+        } else if full_view_checks.is_none() && tally.added == 0 && tally.removed == 0 {
+            actions.iter().copied().filter(|word| *word == "/find").collect()
+        } else {
+            actions.into()
+        },
         compact: full_view_checks.is_none(),
     };
     let mut row = end.render(width);
@@ -1952,19 +1971,15 @@ impl Ui {
         self.say_stream(&out);
     }
 
-    /// `ctrl+o` during a turn does what it does between turns, in two steps
-    /// (t-165470): the view turns now, the live area with it, and the line
-    /// that says so is said now; the conversation is drawn again in that view
-    /// once the turn has ended, the way a theme chosen during a turn is
-    /// ([`App::redraw_in_chosen_theme`]). The saved setting stays as it is,
-    /// as it does between turns.
+    /// Switch the live view now. The footer already shows which view is
+    /// active. Only the saved rows need to be replayed at the turn boundary.
     fn turn_view_during_turn(&mut self) {
         self.view = self.view.other();
         if self.flags.show_thinking {
             self.carry_thinking_over();
         }
-        let word = super::strings::conversation_view_note(self.view);
-        self.ask_redraw(SystemLevel::Info, word);
+        self.clear_hidden_thinking();
+        self.pending_redraw.get_or_insert(Redraw::View);
     }
 
     /// A thinking block still being written when the view turns goes on
@@ -2000,7 +2015,7 @@ impl Ui {
             if !out.is_empty() {
                 #[cfg(test)]
                 TEST_STREAM_PUSHES.with(|cell| cell.set(cell.get() + 1));
-                stream.push(&out);
+                stream.push(out);
             }
         }
     }
@@ -2122,6 +2137,23 @@ impl Ui {
         self.refresh_status_details();
     }
 
+    /// The compact default leaves the clock and step count in place.
+    /// Explicit thinking and the full view retain the live preview.
+    fn show_live_thinking(&self) -> bool {
+        self.flags.show_thinking || !self.compact_turns()
+    }
+
+    fn clear_hidden_thinking(&mut self) {
+        if self.show_live_thinking() { return; }
+        if self.thinking_said.is_empty() && self.reasoning_scan.is_none() && self.reasoning_about.is_none() {
+            return;
+        }
+        self.end_thinking_tail();
+        self.reasoning_about = None;
+        self.reasoning_scan = None;
+        if let Some(status) = self.status.as_mut() { status.set_header(None); }
+    }
+
     /// The turn's clock moved on: the working row's ([`Status::set_elapsed`]),
     /// and words waiting for the row under it take that row once its
     /// sentence has stood its dwell ([`thinking::HeldRow`]) — a model that
@@ -2139,14 +2171,19 @@ impl Ui {
     /// so it answers at once, mid-turn or idle; the block already open keeps
     /// the setting it started with.
     fn toggle_thinking(&mut self) {
-        // Three steps: one row, the whole block, none.
-        let (shown, one_row, word) = match (self.flags.show_thinking, self.thinking_line) {
-            (true, true) => (true, false, super::strings::THINKING_WHOLE),
-            (true, false) => (false, false, super::strings::THINKING_HIDDEN),
-            (false, _) => (true, true, super::strings::THINKING_ONE_LINE),
+        let (shown, one_row, word) = if self.compact_turns() {
+            let show = !self.show_live_thinking();
+            (show, false, if show { super::strings::THINKING_LIVE } else { super::strings::THINKING_HIDDEN })
+        } else {
+            match (self.flags.show_thinking, self.thinking_line) {
+                (true, true) => (true, false, super::strings::THINKING_WHOLE),
+                (true, false) => (false, false, super::strings::THINKING_HIDDEN),
+                (false, _) => (true, true, super::strings::THINKING_ONE_LINE),
+            }
         };
         self.flags.show_thinking = shown;
         self.thinking_line = one_row;
+        self.clear_hidden_thinking();
         self.note(SystemLevel::Info, word);
     }
 
@@ -2377,6 +2414,7 @@ impl Ui {
             self.overlay = None;
         }
         self.transcript_items = Arc::default();
+        self.tool_details.clear();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
         self.transcript_answer.clear();
@@ -2404,6 +2442,7 @@ impl Ui {
         self.cancel_theme_picker();
         self.overlay = None;
         self.transcript_items = Arc::default();
+        self.tool_details.clear();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
         self.redraw_takes_the_record = false;
@@ -2481,7 +2520,10 @@ impl Ui {
         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
         if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
-                let rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
+                let mut rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
+                if !cell.is_active() && run_links_drawn() {
+                    cell.link_summary(&mut rows);
+                }
                 return (Cow::Owned(rows), None);
             }
         }
@@ -3010,6 +3052,12 @@ impl Ui {
         };
         if lines.is_empty() { return; }
         if compact {
+            if run_links_drawn() {
+                group.link_summary(&mut lines);
+                if let Some((id, positions)) = group.disclosure() {
+                    self.tool_details.insert(id.to_owned(), LinkedCalls { positions, replay: None });
+                }
+            }
             if self.history_tail == HistoryTail::Other {
                 self.history(&[Line::empty()]);
             }
@@ -3072,21 +3120,21 @@ impl Ui {
     /// times it does anyway. The first bytes of a cell are held until they
     /// are longer than the label or stop matching it — at most nineteen
     /// characters, a fraction of a frame — so nothing is drawn twice.
-    fn absorb_passport_label(&mut self, delta: &str, done: bool) -> String {
+    fn absorb_passport_label<'a>(&mut self, delta: &'a str, done: bool) -> Cow<'a, str> {
         let label = runtime::REASONING_PASSPORT_LABEL;
         let held = match &mut self.passport_gate {
             PassportGate::Passed => {
                 if done {
                     self.passport_gate = PassportGate::default();
                 }
-                return delta.to_string();
+                return Cow::Borrowed(delta);
             }
             PassportGate::Holding(held) => {
                 held.push_str(delta);
                 let undecided =
                     !done && held.len() < label.len() && label.starts_with(held.as_str());
                 if undecided {
-                    return String::new();
+                    return Cow::Borrowed("");
                 }
                 std::mem::take(held)
             }
@@ -3096,7 +3144,8 @@ impl Ui {
         } else {
             PassportGate::Passed
         };
-        runtime::strip_reasoning_passport_label(&held).to_string()
+        let stripped = runtime::strip_reasoning_passport_label(&held);
+        Cow::Owned(if stripped.len() == held.len() { held } else { stripped.to_owned() })
     }
 
     fn flush_history(&mut self) -> bool {
@@ -3133,7 +3182,7 @@ impl Ui {
         }
         self.words_newest = None;
         self.warnings.record(level, text);
-        if self.theme_redraw.is_some() {
+        if self.pending_redraw.is_some() {
             self.said_while_redraw_waits.push((level, text.to_string()));
         }
         let width = self.width();
@@ -3142,13 +3191,13 @@ impl Ui {
     }
 
     /// Says `text` now and asks [`App`] to draw the conversation again with
-    /// it under it ([`App::redraw_in_chosen_theme`]), in place of a redraw
+    /// it under it ([`App::redraw_conversation`]), in place of a redraw
     /// already asked for. It is the redraw's own line, not one said while the
     /// redraw waits: said with those again, it stood twice.
     fn ask_redraw(&mut self, level: SystemLevel, text: String) {
-        self.theme_redraw = None;
+        self.pending_redraw = None;
         self.note(level, &text);
-        self.theme_redraw = Some((level, text));
+        self.pending_redraw = Some(Redraw::Theme(level, text));
     }
 
     /// A note said before the start page's first frame: recorded as any note
@@ -3179,7 +3228,7 @@ impl Ui {
         let cell = if compact {
             // A band one row high, under a plain gap row between turns.
             if !first { self.history(&[Line::empty()]); }
-            cells::user_words(text, width, cells::user_message_style())
+            cells::compact_question(text, width)
         } else {
             cells::user_cell(text, width)
         };
@@ -3927,12 +3976,37 @@ impl Ui {
         ))));
     }
 
+    fn linked_tool_items(&self, id: &str) -> Option<Vec<transcript::Entry>> {
+        let live;
+        let (source, positions) = if let Some(row) = self.tool_details.get(id) {
+            (row.replay.as_ref().unwrap_or(&self.transcript_items), &row.positions)
+        } else {
+            let (key, positions) = self.tool_cell.as_ref()?.disclosure()?;
+            if key != id { return None; }
+            live = positions;
+            (&self.transcript_items, &live)
+        };
+        positions.iter().map(|&at| match source.get(at)? {
+            call @ transcript::Entry::Replay(ReplayItem::ToolCall { .. }) => Some(call.clone()),
+            _ => None,
+        }).collect()
+    }
+
     /// Alt+A's list opened straight on row `id`'s page, as Enter opens it
     /// (t-167212: the window's click on that row of the run list). Nothing
     /// moves when a box or another page is in front, or when the list no
     /// longer holds `id` — a row that ended, or one another session drew.
     fn open_run(&mut self, progress: Vec<SubagentProgress>, id: &str) {
-        if self.parked.is_some() || self.overlay.is_some() {
+        if self.parked.is_some() { return; }
+        if self.transcript().is_some_and(|view| view.shows_details(id)) {
+            self.overlay = None;
+            return;
+        }
+        if self.overlay.is_some() { return; }
+        if id.starts_with(super::tools::STEP_LINK_PREFIX) {
+            let Some(items) = self.linked_tool_items(id) else { return };
+            let view = transcript::Transcript::tool_details(items, self.width(), id);
+            self.set_overlay(ViewportOverlay::Transcript(view));
             return;
         }
         self.open_agents(progress);
@@ -6011,9 +6085,9 @@ impl Ui {
                     // Not said again under a conversation drawn again as the
                     // turn ends: the breakdown stands there by then
                     // (t-167273).
-                    let waits = self.theme_redraw.take();
+                    let waits = self.pending_redraw.take();
                     self.note(SystemLevel::Info, &pending);
-                    self.theme_redraw = waits;
+                    self.pending_redraw = waits;
                 }
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
@@ -6162,8 +6236,9 @@ impl Ui {
         if repeats_call_row {
             return;
         }
+        let changes_steps = matches!(block, RenderBlock::ToolCall { .. } | RenderBlock::ToolResult { .. } | RenderBlock::AgentResult { .. });
         self.take_block(block);
-        self.count_steps();
+        if changes_steps { self.count_steps(); }
     }
 
     /// Count completed calls and the announced calls still waiting for a result.
@@ -6238,13 +6313,11 @@ impl Ui {
             RenderBlock::Reasoning { id, text, done, .. } => {
                 self.words_newest = None;
                 self.note_stream_content();
-                // The shimmer word is updated first and unconditionally: the
-                // heading is the answer to "what is it doing", and hiding the
-                // thinking body must not also hide that.
-                self.absorb_reasoning_heading(id.0, &text, done);
-                self.absorb_thinking_tail(&text, done);
-                // The compact view shows live thinking under the status row.
-                // Its full text is still recorded for the live Ctrl+T transcript.
+                if self.show_live_thinking() {
+                    self.absorb_reasoning_heading(id.0, &text, done);
+                    self.absorb_thinking_tail(&text, done);
+                }
+                // Ctrl+T retains the text even when the status omits it.
                 if !self.flags.show_thinking || self.compact_turns() {
                     if self
                         .transcript_reasoning
@@ -6436,13 +6509,17 @@ impl Ui {
                 } else {
                     ToolOutcomeKind::from_body(is_error, &body, &raw)
                 };
+                let transcript_at = self.transcript_items.len();
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
                         .as_ref()
                         .map_or_else(|| "tool".to_string(), |pending| pending.name.clone()),
                     input: announced
                         .as_ref()
-                        .map_or_else(String::new, |pending| pending.detail.clone()),
+                        .map_or_else(String::new, |pending| match &pending.kind {
+                            ToolKind::Command { command, .. } => command.clone(),
+                            _ => pending.detail.clone(),
+                        }),
                     // 셀이 접기 전의 원문 — 색도 잘라내기도 얹기 전.
                     output: Some(raw),
                     is_error: verdict != ToolOutcomeKind::Succeeded, outcome: Some(verdict),
@@ -6509,7 +6586,7 @@ impl Ui {
                     self.turn_tally.mode_hint_shown = true;
                     self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
                 }
-                write_tool_profile(format_args!(
+                write_tool_profile(|file| writeln!(file,
                     "session=ui block=Outcome id={} ok={} change={}",
                     tool_call_id.0,
                     outcome.ok,
@@ -6530,6 +6607,7 @@ impl Ui {
                     announced.as_ref(),
                     result_kind,
                     retried,
+                    transcript_at,
                 );
             }
             RenderBlock::AgentResult {
@@ -6710,8 +6788,12 @@ impl Ui {
         // 이므로 답변 행이 그 앞을 지나가면 순서가 뒤집힌다. 아직 도는 셀은
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
-        self.segment =
-            Segment::Text(id, MarkdownStream::answer(self.width()));
+        let stream = if self.compact_turns() {
+            MarkdownStream::compact_answer(self.width())
+        } else {
+            MarkdownStream::answer(self.width())
+        };
+        self.segment = Segment::Text(id, stream);
         self.segment_drawn = 0;
     }
 
@@ -6865,16 +6947,20 @@ impl Ui {
         announced: Option<&PendingTool>,
         result_kind: Option<ToolKind>,
         retried: bool,
+        transcript_at: usize,
     ) {
         if self.compact_turns() {
             if let Some(waiting) = self.unseated.iter_mut().find(|call| call.id == id && call.done.is_none()) {
+                waiting.transcript_at = Some(transcript_at);
                 waiting.complete(outcome, result_kind, retried);
                 self.seat_waiting_tools();
                 return;
             }
         }
         if let Some(cell) = self.tool_cell.as_mut().filter(|cell| cell.contains_call(id)) {
-            cell.complete_as(id, outcome, result_kind, retried);
+            if let Some(call) = cell.complete_as(id, outcome, result_kind, retried) {
+                call.transcript_at = Some(transcript_at);
+            }
         } else {
             if announced.is_none() && self.committed_tool_calls.contains(id) { return; }
             // The open cell is only retired when nothing in it is still
@@ -6895,8 +6981,7 @@ impl Ui {
             self.seat_waiting_tools();
             return;
         }
-        // Only an uninterrupted successful read/search needs its finished
-        // row to remain mutable for the next announcement.
+        // A successful run stays mutable until the next announcement.
         let close = self.tool_cell.as_ref().is_some_and(|cell| {
             if self.compact_turns() {
                 !cell.is_active() && !cell.can_extend_count()
@@ -6957,7 +7042,9 @@ impl Ui {
         }
         self.committed_tool_calls
             .extend(cell.call_ids().map(str::to_string));
+        let separate = if self.compact_turns() { cell.take_separate_result() } else { None };
         self.commit_group(&cell);
+        if let Some(last) = separate { self.commit_group(&last); }
     }
 
     /// Account for announced calls that were never seated and never received a
@@ -7102,7 +7189,7 @@ impl Ui {
                 status,
                 ..
             } => {
-                write_tool_profile(format_args!(
+                write_tool_profile(|file| writeln!(file,
                     "session={session_id} block=ToolCall id={} name={name} status={status:?} announced={}",
                     tool_call_id.0,
                     self.tools.contains_key(&tool_call_id.0),
@@ -7114,7 +7201,7 @@ impl Ui {
                 body,
                 ..
             } => {
-                write_tool_profile(format_args!(
+                write_tool_profile(|file| writeln!(file,
                     "session={session_id} block=ToolResult id={} is_error={is_error} body={} announced={}",
                     tool_call_id.0,
                     tool_result_profile(body),
@@ -7126,7 +7213,8 @@ impl Ui {
     }
 }
 
-fn write_tool_profile(args: std::fmt::Arguments<'_>) {
+/// Defer formatting a tool result until the opt-in profile has a writer.
+fn write_tool_profile(write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) {
     let Some(file) = PROFILE_TOOL_RESULTS
         .get_or_init(|| {
             let path = std::env::var_os(PROFILE_TOOL_RESULTS_ENV)?;
@@ -7144,7 +7232,7 @@ fn write_tool_profile(args: std::fmt::Arguments<'_>) {
     let Ok(mut file) = file.lock() else {
         return;
     };
-    let _ = writeln!(file, "{args}");
+    let _ = write(&mut file);
 }
 
 fn tool_result_profile(body: &ToolResultBody) -> String {
@@ -7279,11 +7367,12 @@ impl App {
             session_scan: None,
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
-                theme_redraw: None,
+                pending_redraw: None,
                 said_while_redraw_waits: Vec::new(),
                 overlay: None,
                 warnings: warnings::Retained::default(),
                 transcript_items: Arc::default(),
+                tool_details: HashMap::new(),
                 transcript_answer: String::new(),
                 transcript_reasoning: None,
                 transcript_bytes: 0,
@@ -7369,7 +7458,7 @@ impl App {
     /// The window's click on a run list row while idle (t-167212), read
     /// against the same on-demand scan as Alt+A.
     fn open_run(&mut self, id: &str) {
-        let progress = self.scanned_agents();
+        let progress = if id.starts_with(super::tools::STEP_LINK_PREFIX) { Vec::new() } else { self.scanned_agents() };
         self.ui.open_run(progress, id);
     }
 
@@ -7933,16 +8022,13 @@ impl App {
     /// draws them; nothing of the session itself changes.
     fn turn_view(&mut self) {
         self.ui.view = self.ui.view.other();
-        let word = super::strings::conversation_view_note(self.ui.view);
+        self.ui.clear_hidden_thinking();
         if self.ui.start.is_some() {
-            // An empty conversation has nothing to redraw; the page stays.
-            self.ui.hold_start_note(SystemLevel::Info, &word);
             return;
         }
         self.ui.flush_history();
         self.ui.painter.clear_terminal();
         self.draw_saved_turns_again();
-        self.ui.note(SystemLevel::Info, &word);
     }
 
     /// A theme chosen over the one the conversation was drawn in
@@ -7959,8 +8045,8 @@ impl App {
     /// drawn again the same way. What was said while it waited is said again
     /// under that line, in the order it was said
     /// ([`Ui::said_while_redraw_waits`]).
-    fn redraw_in_chosen_theme(&mut self) {
-        let Some((level, text)) = self.ui.theme_redraw.take() else {
+    fn redraw_conversation(&mut self) {
+        let Some(redraw) = self.ui.pending_redraw.take() else {
             return;
         };
         let said = std::mem::take(&mut self.ui.said_while_redraw_waits);
@@ -7970,14 +8056,14 @@ impl App {
         self.ui.flush_history();
         self.ui.painter.clear_terminal();
         self.draw_saved_turns_again();
-        self.ui.note(level, &text);
+        if let Redraw::Theme(level, text) = redraw { self.ui.note(level, &text); }
         for (level, text) in said {
             self.ui.note(level, &text);
         }
     }
 
     /// The session card and the saved turns drawn again on a cleared screen,
-    /// for [`Self::turn_view`] and [`Self::redraw_in_chosen_theme`]. The
+    /// for [`Self::turn_view`] and [`Self::redraw_conversation`]. The
     /// Ctrl+T record stays as it was (t-167039): the saved turns hold no
     /// thinking, so the record a replay rebuilds had lost every thought, and
     /// the session is the same one. The first redraw after `/rewind turn`
@@ -7992,6 +8078,11 @@ impl App {
         self.replay_history();
         if std::mem::take(&mut self.ui.redraw_takes_the_record) {
             return;
+        }
+        // Keep one shared replay for the links just drawn. The next redraw
+        // or session change drops it along with those links.
+        for row in self.ui.tool_details.values_mut() {
+            row.replay = Some(Arc::clone(&self.ui.transcript_items));
         }
         self.ui.transcript_items = record;
         self.ui.transcript_bytes = bytes;
@@ -9072,10 +9163,10 @@ impl App {
     /// armed this returns at once and the 10-second idle draw contract stays.
     /// What the idle loop does once it has handled a person's event: the
     /// autonomy that may start a turn, then a theme chosen meanwhile drawn
-    /// over the conversation ([`Self::redraw_in_chosen_theme`]).
+    /// over the conversation ([`Self::redraw_conversation`]).
     async fn after_idle_event(&mut self, events: &mut AppEvents) {
         self.drive_autonomy(events).await;
-        self.redraw_in_chosen_theme();
+        self.redraw_conversation();
     }
 
     async fn drive_autonomy(&mut self, events: &mut AppEvents) {
@@ -9466,7 +9557,7 @@ impl App {
             // has ended, whatever started it — not at the next key (t-166830)
             // — and before what the turn put off: drawn after it, the redraw
             // wiped what that wrote, `/context`'s breakdown (t-167273).
-            self.redraw_in_chosen_theme();
+            self.redraw_conversation();
             self.drain_deferred(events);
         }
         let (summary, error) = TurnAborted::into_parts(outcome);
@@ -9616,7 +9707,7 @@ impl App {
         }
         if !lost_session {
             // As a turn ends: the redraw first (t-167273).
-            self.redraw_in_chosen_theme();
+            self.redraw_conversation();
             self.drain_deferred(events);
         }
         self.ui.draw_with_queue(|| block_rx.len());
@@ -9663,7 +9754,6 @@ impl Ui {
     fn block_deferred_text_delta(&mut self, id: u64, text: &str) {
         self.displayed_mode_notice = None;
         self.take_text_delta(id, text, false, false);
-        self.count_steps();
     }
 
     fn flush_deferred_text_let_out(&mut self, deferred: &mut bool) {
@@ -10548,17 +10638,12 @@ fn process_turn_block_batch(
                 active_text_id = Some(id.0);
             }
         } else {
-            let check_closed_first_text = matches!(
-                &block,
-                RenderBlock::TextDelta { id, done: true, .. }
-                    if ui.segment_drawn == 0
-                        || !matches!(&ui.segment, Segment::Text(open, _) if *open == id.0)
-            );
+            // After the final delta there may be no next wake until the
+            // session finishes its bookkeeping. Flush newly committed rows now.
+            let closes_text = matches!(&block, RenderBlock::TextDelta { done: true, .. });
             let history_before = ui.pending_history.len();
             ui.block(block);
-            if check_closed_first_text && ui.pending_history.len() > history_before {
-                first_visible_text = true;
-            }
+            urgent |= closes_text && ui.pending_history.len() > history_before;
         }
         ui.tag_parked(published);
         if ctx.autonomous_writes && (is_permission || is_question) {
@@ -10934,10 +11019,11 @@ fn test_ui() -> Ui {
             session_scan: None,
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
-        theme_redraw: None,
+        pending_redraw: None,
         said_while_redraw_waits: Vec::new(),
         warnings: warnings::Retained::default(),
         transcript_items: Arc::default(),
+        tool_details: HashMap::new(),
         transcript_answer: String::new(),
         transcript_reasoning: None,
         last_answer: String::new(),
@@ -12223,10 +12309,20 @@ mod tests {
         frames
     }
 
-    /// Every painted call keeps its row through its result and subsequent prose.
+    /// One live row per group. A failure makes the preceding successful read
+    /// and the command two adjacent rows. Neither moves again after that.
     fn assert_call_rows_stand_still(frames: &[Vec<String>], preamble: bool) {
         let final_frame = frames.last().expect("turn end");
-        for marker in ["src/parser.rs", "cargo test parser", "fn parse", "Fixed."] {
+        let (read_frame, read_at) = rows_of(frames, "src/parser.rs")[0];
+        let (run_frame, run_at) = rows_of(frames, "cargo test parser")[0];
+        assert_eq!(read_at, run_at, "keep the same slot while work is pending");
+        assert!(frames[read_frame..run_frame].iter().all(|rows| rows[read_at - 1].contains("src/parser.rs")));
+        assert_eq!(frames[run_frame].len(), frames[run_frame - 1].len());
+        for rows in &frames[run_frame + 1..] {
+            assert!(rows[read_at - 1].contains("src/parser.rs"), "read after failure: {rows:#?}");
+            assert!(rows[read_at].contains("cargo test parser") && rows[read_at].contains("failed"), "failure: {rows:#?}");
+        }
+        for marker in ["fn parse", "Fixed."] {
             let (first, at) = rows_of(frames, marker)[0];
             for rows in &frames[first..] {
                 assert!(rows[at - 1].contains(marker), "{marker} moved from row {at}: {rows:#?}");
@@ -12454,15 +12550,24 @@ mod tests {
         });
 
         let live = work_screen(&ui, 98);
-        assert!(live.iter().any(|row| row == "  ✓ Read 2 files  controlled/types.go · server/controlled.go"), "{live:#?}");
-        assert!(
-            live.iter().any(|row| row.contains("Run(docker compose exec -T runner sh -c 'python3 -c \" …)  +2 lines") && row.starts_with("  ")),
-            "{live:#?}"
-        );
-        assert!(
-            !live.iter().any(|row| row.starts_with("⏺ Read(")),
-            "0-col tool marker collision must not appear in turns view: {live:#?}"
-        );
+        assert!(live.iter().any(|row| row.contains("Running command")), "{live:#?}");
+        assert!(!live.iter().any(|row| row.contains("docker") || row.contains("python3 -c")), "{live:#?}");
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(), tool_call_id: ToolCallId("b1".into()), is_error: false,
+            body: ToolResultBody::Bash(runtime::message_stream::BashResult {
+                backgrounded: false,
+                exit_code: 0, stdout: "ok".into(), stderr: String::new(), truncated: false,
+            }),
+        });
+        let done = work_screen(&ui, 98);
+        assert_eq!(live.len(), done.len(), "one row from the pending command through completion");
+        assert_eq!(done.last().unwrap(), "  ▸ 3 tool calls · 1 command, 2 reads");
+        assert_eq!(ui.turn_tally.calls, 4);
+        ui.open_transcript();
+        let detail = ui.transcript_mut().unwrap().lines(120, 80).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        for word in ["controlled/types.go", "server/controlled.go", "import sys"] {
+            assert!(detail.contains(word), "{word}: {detail}");
+        }
     }
 
     #[test]
@@ -12625,6 +12730,131 @@ mod tests {
     }
 
     #[test]
+    fn compact_commands_fold_only_adjacent_clean_exits_and_keep_the_evidence() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let ok = json!({"stdout":"test passed\n","stderr":"","exitCode":0});
+        let fail = json!({"stdout":"","stderr":"bad input","exitCode":3});
+        shell_step(&mut ui, &ids, "one", "cargo check", &ok);
+        shell_step(&mut ui, &ids, "two", "cargo test", &ok);
+        let before = work_screen(&ui, 80);
+        assert_eq!(before.iter().filter(|row| row.contains("Ran 2 commands")).count(), 1, "{before:?}");
+        assert!(!before.iter().any(|row| row.contains("Run(cargo")));
+        shell_step(&mut ui, &ids, "failure", "cargo fmt", &fail);
+        says(&mut ui, &ids, "First result.");
+        shell_step(&mut ui, &ids, "retry", "cargo fmt", &ok);
+        ui.retire_tool_cell();
+        let rows = history(&ui);
+        let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}: {rows:?}"));
+        assert!(at("Ran 2 commands") < at("bad input"));
+        assert!(at("exit 3") < at("First result."));
+        assert!(at("First result.") < at("retried"));
+        assert_eq!(ui.turn_tally.calls, 4);
+        assert_eq!(ui.transcript_items.iter().filter(|item| matches!(item,
+            transcript::Entry::Replay(ReplayItem::ToolCall { output: Some(_), .. }))).count(), 4);
+        ui.open_transcript();
+        let transcript = ui.transcript_mut().unwrap().lines(100, 30);
+        for needle in ["cargo check", "cargo test", "test passed", "bad input"] {
+            assert!(transcript.iter().any(|row| row.plain().contains(needle)), "{needle}");
+        }
+    }
+
+    #[test]
+    fn compact_tools_keep_paths_and_shell_source_in_details() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let command = "WT=/Users/dev/workspaces/example/project\nprintf '%s' \"$WT\"";
+        shell_step(&mut ui, &ids, "check", command, &json!({"stdout":"checked","stderr":"","exitCode":0}));
+        let group = ui.tool_cell.as_ref().unwrap();
+        let mut row = group.turns_live_rows(240, Duration::ZERO, false);
+        assert_eq!(row[0].plain(), "  ▸ Ran 1 command");
+        group.link_summary(&mut row);
+        let key = group.disclosure().unwrap().0.to_string();
+        assert!(row[0].spans.iter().any(|span| span.link.is_some()));
+        ui.open_run(Vec::new(), &key);
+        let page = ui.transcript_mut().unwrap().lines(140, 24);
+        assert!(page.iter().any(|line| line.plain().contains("WT=/Users/dev/workspaces/example/project")));
+        assert!(page.iter().any(|line| line.plain().contains("checked")));
+        ui.open_run(Vec::new(), &key);
+        says(&mut ui, &ids, "Now reading the file.");
+        let path = "/Users/dev/workspaces/example/project/notes/checks.md";
+        ui.block(tool_call(&ids, "read", "read_file", &json!({"path":path})));
+        ui.block(review_result(&ids, "read", false, "a line"));
+        let group = ui.tool_cell.as_ref().unwrap();
+        let mut row = group.turns_live_rows(240, Duration::ZERO, false);
+        group.link_summary(&mut row);
+        assert_eq!(row[0].plain(), "  ▸ Read notes/checks.md");
+        assert!(row[0].spans.iter().filter_map(|s| s.link.as_ref()).any(|l| l.as_str().ends_with(path)));
+        assert!(row[0].spans.iter().filter_map(|s| s.link.as_ref()).any(|l| l.as_str().starts_with("zo-task://steps-")));
+    }
+
+    #[test]
+    fn mixed_successes_fold_until_prose_or_a_failure_and_keep_order() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let ok = json!({"stdout":"checked","stderr":"","exitCode":0});
+        shell_step(&mut ui, &ids, "cmd", "git status; git log --oneline", &ok);
+        for (id, name, input) in [
+            ("recall", "session_recall", json!({"query":"earlier"})),
+            ("read", "read_file", json!({"path":"notes/saved.md"})),
+            ("search", "Grep", json!({"pattern":"needle", "path":"notes"})),
+        ] {
+            ui.block(tool_call(&ids, id, name, &input));
+            ui.block(review_result(&ids, id, false, &format!("evidence-{id}")));
+        }
+        let group = ui.tool_cell.as_ref().unwrap();
+        for width in [20, 40, 80, 200] {
+            let rows = group.turns_live_rows(width, Duration::ZERO, false);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].plain().starts_with("  ▸ 4 tool calls") && rows[0].width() <= width, "{rows:?}");
+        }
+        let mut rows = group.turns_live_rows(200, Duration::ZERO, false);
+        group.link_summary(&mut rows);
+        let key = group.disclosure().unwrap().0.to_string();
+        let items = ui.linked_tool_items(&key).unwrap();
+        assert_eq!(items.len(), 4);
+        for (item, name) in items.iter().zip(["bash", "session_recall", "read_file", "Grep"]) {
+            assert!(matches!(item, transcript::Entry::Replay(ReplayItem::ToolCall { name: got, .. }) if got == name), "{item:?}");
+        }
+        says(&mut ui, &ids, "Next step.");
+        shell_step(&mut ui, &ids, "bad", "cargo test", &json!({"stdout":"","stderr":"test broke","exitCode":3}));
+        let shown = history(&ui).join("\n");
+        assert!(shown.find("4 tool calls").unwrap() < shown.find("Next step.").unwrap());
+        assert!(shown.contains("exit 3") && shown.contains("test broke"), "{shown}");
+        assert!(!shown.contains("session_recall") && !shown.contains("git log"));
+        assert_eq!(ui.turn_tally.calls, 5);
+    }
+
+    #[test]
+    fn a_click_follows_announcement_order_and_cannot_reopen_a_previous_session() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        for id in ["alpha", "beta"] {
+            ui.block(tool_call(&ids, id, "read_file", &json!({ "path": format!("{id}.rs") })));
+        }
+        for id in ["beta", "alpha"] {
+            ui.block(review_result(&ids, id, false, &format!("body-{id}")));
+        }
+        let group = ui.tool_cell.as_ref().expect("counted reads");
+        let mut rows = group.turns_live_rows(80, Duration::ZERO, false);
+        group.link_summary(&mut rows);
+        let key = group.disclosure().unwrap().0.to_string();
+        ui.open_run(Vec::new(), &key);
+        let page = ui.transcript_mut().unwrap().lines(80, 24);
+        let position = |needle: &str| page.iter().position(|line| line.plain().contains(needle)).unwrap();
+        assert!(position("body-alpha") < position("body-beta"));
+        ui.open_run(Vec::new(), &key);
+        assert!(ui.overlay.is_none());
+        ui.reset_conversation();
+        ui.open_run(Vec::new(), &key);
+        assert!(ui.overlay.is_none());
+    }
+
+    #[test]
     fn compact_command_folds_only_a_confirmed_success_and_keeps_the_transcript() {
         use runtime::message_stream::{BashResult, ToolResultBody};
 
@@ -12642,15 +12872,19 @@ mod tests {
             ui.block(RenderBlock::ToolResult {
                 id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: error,
                 body: ToolResultBody::Bash(BashResult {
+                    backgrounded: false,
                     exit_code, stdout: stdout.into(), stderr: String::new(), truncated: false,
                 }),
             });
+            let visible = work_screen(&ui, 80);
+            ui.flush_tool_cell();
             let rows = history(&ui);
+            assert_eq!(visible, rows, "committing a finished row should not move it");
             let at = before.iter().position(|row| row.contains("cargo test")).unwrap();
             assert!(rows[at].contains("cargo test"), "{rows:?}");
             if exit_code == 0 && !error {
                 assert_eq!(rows.len(), at + 1, "{rows:?}");
-                assert!(rows[at].contains('✓') && rows[at].contains("2 lines"), "{rows:?}");
+                assert_eq!(rows[at], "  ▸ Ran cargo test");
             } else {
                 assert!(!rows[at].contains('✓'), "{rows:?}");
                 assert_eq!(rows[at + 1..], before[at + 1..]);
@@ -12933,35 +13167,35 @@ mod tests {
     }
 
     #[test]
-    fn plain_thinking_appears_once_in_the_marks_status() {
-        let mut ui = test_ui();
+    fn compact_thinking_is_transcript_only_unless_explicitly_enabled() {
+        let mut ui = marks_turn();
         ui.view = super::super::style::ConversationView::Turns;
-        ui.status = Some(super::Status::working(Duration::from_secs(3)));
+        ui.flags.show_thinking = false;
+        ui.thinking_line = true;
         let ids = BlockIdGen::default();
         let thought = "Checking the leap year rule";
-        let text = format!("{thought}. ");
-        ui.block(RenderBlock::Reasoning {
-            id: ids.next(),
-            text: text.clone(),
-            signature: None,
-            done: false,
-        });
-
-        let status = ui.status.as_ref().expect("the turn is active");
+        let reason = |ui: &mut super::Ui, id, text: &str, done| {
+            ui.block(RenderBlock::Reasoning { id, text: text.into(), signature: None, done });
+        };
+        let id = ids.next();
+        reason(&mut ui, id, thought, false);
+        let status = ui.status.as_ref().unwrap();
+        assert_eq!(status.header, super::Status::DEFAULT_HEADER);
+        assert!(status.detail_lines(100).is_empty() && ui.thinking_said.is_empty());
+        reason(&mut ui, id, ".", true);
+        assert!(ui.transcript_items.iter().any(|e| matches!(e,
+            transcript::Entry::Reasoning(s) if s == "Checking the leap year rule.")));
+        ui.toggle_thinking();
+        reason(&mut ui, ids.next(), "Checking the next rule. ", false);
+        let status = ui.status.as_ref().unwrap();
         assert_eq!(status.header, super::super::strings::THINKING);
         let details = status.detail_lines(80);
         assert_eq!(details.len(), 1);
-        assert!(details[0].plain().contains(thought));
-
-        ui.flags.show_thinking = false;
-        ui.block(RenderBlock::Reasoning {
-            id: ids.next(),
-            text,
-            signature: None,
-            done: false,
-        });
-        let status = ui.status.as_ref().expect("the turn is active");
-        assert_eq!(status.header, thought);
+        assert!(details[0].plain().contains("Checking the next rule"));
+        ui.toggle_thinking();
+        let status = ui.status.as_ref().unwrap();
+        assert!(status.detail_lines(80).is_empty());
+        assert_eq!(status.header, super::Status::DEFAULT_HEADER);
     }
 
     /// The row under the working row is one row while the model thinks, at
@@ -13326,14 +13560,14 @@ mod tests {
         assert_eq!(toggle, Some(Action::ToggleView));
         assert!(ui.apply_turn_shortcut(toggle));
         let expanded = painted(&mut ui, &mut screen);
-        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files.", "full view"] {
+        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files."] {
             assert!(expanded.iter().any(|row| row.contains(word)), "{word}: {expanded:#?}");
         }
         assert_eq!(screen.scrollback.len(), scrollback);
         assert_eq!(ui.view, ConversationView::Full);
         assert!(ui.apply_turn_shortcut(toggle));
         let folded = painted(&mut ui, &mut screen);
-        for word in ["Read 2 files", "ctrl+o details", "turns view"] {
+        for word in ["Read 2 files", "ctrl+o details"] {
             assert!(folded.iter().any(|row| row.contains(word)), "{word}: {folded:#?}");
         }
         assert_eq!(ui.view, ConversationView::Turns);
@@ -13943,7 +14177,7 @@ mod tests {
     }
 
     #[test]
-    fn first_visible_text_exempts_last_draw_gate_only_until_first_draw() {
+    fn first_and_last_visible_text_draw_immediately_and_middle_deltas_coalesce() {
         let ids = BlockIdGen::default();
         let label = runtime::REASONING_PASSPORT_LABEL;
         let t0 = std::time::Instant::now();
@@ -14005,8 +14239,12 @@ mod tests {
         assert!(!fixture.run_batch_at(&mut rx, false, t0, t0).should_draw);
         tx.try_send(RenderBlock::TextDelta { id, text: " 대기".into(), done: false }).unwrap();
         assert!(!fixture.run_batch_at(&mut rx, false, t0, before_gate).should_draw);
-        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        tx.try_send(RenderBlock::TextDelta { id, text: " 중간".into(), done: false }).unwrap();
         assert!(fixture.run_batch_at(&mut rx, false, t0, at_gate).should_draw);
+        fixture.painted();
+        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        assert!(fixture.run_batch_at(&mut rx, false, at_gate, at_gate).should_draw);
+        assert!(fixture.full_rows().iter().any(|row| row.contains("중간 끝")));
 
         // Single-chunk done:true answer also bypasses 16ms gate on first visible text.
         let mut single = StreamFixture::new(test_ui());
@@ -19226,6 +19464,7 @@ mod tests {
             let content = "a\nb\nc\nd\ne\n".to_string();
             let body = if confirmed {
                 ToolResultBody::Bash(runtime::message_stream::BashResult {
+                    backgrounded: false,
                     exit_code: 0, stdout: content, stderr: String::new(), truncated: false,
                 })
             } else {
@@ -19260,7 +19499,7 @@ mod tests {
         for (cols, rows) in [(80, 24), (100, 30), (140, 40)] {
             let frames = leap_year_turn_frames(cols, rows, true, "All checks passed.");
             for prefix in ["I will", "February", "All chec"] {
-                let marked = format!("{}{prefix}", super::super::style::glyphs().answer);
+                let marked = format!("• {prefix}");
                 let (first, row) = rows_of(&frames, &marked)[0];
                 for (offset, frame) in frames[first..].iter().enumerate() {
                     let copies = frame.iter().filter(|line| line.trim_start().starts_with(&marked)).count();
@@ -19349,7 +19588,7 @@ mod tests {
             "the second answer's first sentence was drawn on row {row} and stood on {second:?}: {:#?}",
             frames[last]
         );
-        let ordered = ["Read(dates.py)", "1. First 1 holds", "Run(python3 test_dates.py)", "1. Second"];
+        let ordered = ["▸ Read dates.py", "1. First 1 holds", "Run(python3 test_dates.py)", "1. Second"];
         let positions: Vec<_> = ordered.iter().map(|s| frames[last].iter().position(|row| row.contains(s)).expect("recorded")).collect();
         assert!(positions.windows(2).all(|p| p[0] < p[1]), "{:#?}", frames[last]);
 
@@ -21230,6 +21469,7 @@ mod tests {
             tool_call_id: ToolCallId("fg-1".to_string()),
             is_error: false,
             body: ToolResultBody::Bash(BashResult {
+                backgrounded: false,
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: format!("{}\n", stack.join("\n")),
@@ -21939,6 +22179,7 @@ mod tests {
                 tool_call_id: ToolCallId(id.into()),
                 is_error: false,
                 body: ToolResultBody::Bash(BashResult {
+                    backgrounded: false,
                     exit_code,
                     stdout: if exit_code == 0 { "ok".into() } else { String::new() },
                     stderr: if exit_code == 0 { String::new() } else { "err".into() },
@@ -22169,27 +22410,21 @@ mod tests {
         assert!(end.contains("· 3 steps") && end.contains("· 1 retried") && !end.contains("failed"), "{end}");
     }
 
-    /// Ctrl+O during a turn turns the view as it does between turns: the
-    /// view flips for this session (the saved setting is not touched), the
-    /// line that says so is said at once, and the conversation is drawn again
-    /// in that view once the turn has ended — the road a theme chosen during
-    /// a turn already takes (t-165470).
     #[test]
-    fn ctrl_o_during_a_turn_turns_the_view_says_so_and_redraws_after_the_turn() {
+    fn toggling_the_view_leaves_no_notices_and_keeps_a_pending_theme() {
         use super::super::style::ConversationView;
-        use crate::tui::test_screen::TestScreen;
-        let mut ui = test_ui();
+        let mut ui = marks_turn();
         ui.view = ConversationView::Turns;
-        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
-        let mut screen = TestScreen::new(80, 24);
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
         assert_eq!(ui.view, ConversationView::Full);
-        let shown = painted(&mut ui, &mut screen);
-        assert!(shown.iter().any(|row| row.contains("full view")), "the line that says the view: {shown:#?}");
-        let word = super::super::strings::conversation_view_note(ConversationView::Full);
-        assert_eq!(ui.theme_redraw, Some((super::SystemLevel::Info, word)), "drawn again once the turn has ended");
+        assert!(matches!(ui.pending_redraw, Some(super::Redraw::View)));
+        assert!(ui.pending_history.is_empty());
+        ui.ask_redraw(super::SystemLevel::Info, "Theme applied".into());
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
-        assert_eq!(ui.view, ConversationView::Turns, "and back");
+        assert_eq!(ui.view, ConversationView::Turns);
+        assert!(matches!(ui.pending_redraw, Some(super::Redraw::Theme(_, ref word)) if word == "Theme applied"));
+        assert_eq!(history(&ui).iter().filter(|s| s.contains("Theme applied")).count(), 1);
+        assert!(!history(&ui).iter().any(|s| s.contains("view ·")));
     }
 
     /// A thinking block still being written when the view turns is one entry
@@ -22316,6 +22551,7 @@ mod tests {
         let statuses = [
             ("refused", "Agent", ToolResultBody::Declined { reason: "Keep this task inline".into() }, ToolOutcomeKind::NotRun, format!("{result_prefix}not run Keep this task inline")),
             ("failed", "Bash", ToolResultBody::Bash(BashResult {
+                backgrounded: false,
                 exit_code: 7, stdout: "Permission audit: this is subprocess output".into(), stderr: String::new(), truncated: false,
             }), ToolOutcomeKind::Failed, format!("{result_prefix}error Permission audit:")),
         ];
@@ -22353,6 +22589,7 @@ mod tests {
             tool_call_id: ToolCallId("bash-fail".into()),
             is_error: false,
             body: ToolResultBody::Bash(BashResult {
+                backgrounded: false,
                 exit_code: 101,
                 stdout: String::new(),
                 stderr: "test parser ... FAILED\n".into(),
@@ -22465,6 +22702,7 @@ mod tests {
             tool_call_id: ToolCallId("b1".into()),
             is_error: true,
             body: ToolResultBody::Bash(BashResult {
+                backgrounded: false,
                 exit_code: 101,
                 stdout: String::new(),
                 stderr: "test failed".into(),
@@ -22477,6 +22715,7 @@ mod tests {
             tool_call_id: ToolCallId("b2".into()),
             is_error: false,
             body: ToolResultBody::Bash(BashResult {
+                backgrounded: false,
                 exit_code: 0,
                 stdout: "ok".into(),
                 stderr: String::new(),

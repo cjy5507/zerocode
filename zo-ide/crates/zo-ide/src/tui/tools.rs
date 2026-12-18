@@ -9,8 +9,7 @@
 //! 결과는 마지막 열에서 끝난다. 끝난 호출의 대상은 줄에서 잘리지 않는다 — 줄에
 //! 못 들어간 나머지는 줄 아래 네 칸 들여 걸린다. 출력의 글과 diff 가 시작하는
 //! 그 열이라, 어느 동사 아래든 걸린 줄이 한 열에 선다. 명령의 나머지는 출력과
-//! 같은 다섯 행 예산을 지키고(앞 행들과 남은 행 수), 접기 표지가 켜진 터미널의
-//! 커밋된 셀만 접힌 본문에 전부 둔다.
+//! 같은 다섯 행 예산을 지킨다. 전체 내용은 Ctrl+T에서 확인할 수 있다.
 //!
 //! | zo 도구 | 줄 |
 //! |---|---|
@@ -48,13 +47,15 @@ use runtime::message_stream::{
     ToolResultBody,
 };
 
-use super::ansi::{Color, Line, Span, Style};
+use super::ansi::{Color, Hyperlink, Line, Span, Style};
 use super::cells::{prefixed, Prefix};
 use super::palette;
 use super::wrap::wrap_line;
 
 /// 한 셀에 묶는 도구 호출 수 상한 — codex `exec_cell/model.rs::MAX_GROUPED_COMMANDS`.
 pub(super) const MAX_GROUPED_CALLS: usize = 32;
+/// Local disclosure links share the window's read-only run-row channel.
+pub(super) const STEP_LINK_PREFIX: &str = "steps-";
 pub(super) const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 /// 도구 출력 미리보기가 차지할 수 있는 화면 행 수.
 ///
@@ -64,6 +65,7 @@ pub(super) const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 /// 보는 것은 행이므로 여기서는 한 단으로 접는다 — 머리 절반·중간 생략·꼬리
 /// 절반이라는 원본의 모양과 "생략 수는 논리 줄로 센다"는 원본의 계약은 그대로다.
 pub(super) const OUTPUT_MAX_ROWS: usize = 5;
+const COMPACT_TARGET_COLUMNS: usize = 40;
 const ADVISOR_COMPACT_PREVIEW_LINES: usize = 2;
 const MARKDOWN_RULE_MIN_MARKS: usize = 3;
 /// An upstream formatter only reports that it omitted *some* source output.
@@ -166,6 +168,18 @@ impl ToolKind {
 
     const fn is_spawn(&self) -> bool {
         matches!(self, Self::Spawn { .. })
+    }
+
+    /// Only ordinary foreground work can share one disclosure. A write,
+    /// approval, background job or unknown tool always keeps its own row.
+    fn compact_kind(&self) -> Option<super::turns::StepKind> {
+        use super::turns::StepKind;
+        match self {
+            Self::Command { background: false, .. } => Some(StepKind::Run),
+            Self::Explore(items) if items.len() == 1 => Some(explored_kind(&items[0])),
+            Self::Call { name, .. } if name == "session_recall" => Some(StepKind::Other),
+            _ => None,
+        }
     }
 
     /// The unit counted by a consecutive run in the compact view. A
@@ -512,6 +526,27 @@ fn turns_command_target(command: &str) -> (String, Option<String>) {
         first.to_string()
     };
     (target, Some(super::strings::command_more_lines(extra)))
+}
+
+/// Never fill a wide terminal with shell setup, pipelines or a script.
+/// The transcript keeps the original, including the directory change.
+fn brief_command(command: &str) -> &str {
+    let text = super::activity::command_word_source(command);
+    if text.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '.' | '_' | '-'))
+        && super::ansi::str_width(text) <= COMPACT_TARGET_COLUMNS {
+        text
+    } else {
+        ""
+    }
+}
+
+fn brief_path(path: &str) -> String {
+    if path.starts_with(['/', '\\', '~']) || path.as_bytes().get(1) == Some(&b':')
+        || super::ansi::str_width(path) > COMPACT_TARGET_COLUMNS {
+        super::paths::center_truncate_path(&super::activity::path_tail(path), COMPACT_TARGET_COLUMNS)
+    } else {
+        path.to_string()
+    }
 }
 
 /// The reason a write or edit was refused, without the words the row already
@@ -1166,7 +1201,7 @@ impl Outcome {
             stderr,
             change,
             exit_code: match body {
-                ToolResultBody::Bash(result) => Some(result.exit_code),
+                ToolResultBody::Bash(result) if !result.backgrounded => Some(result.exit_code),
                 _ => None,
             },
         }
@@ -1179,6 +1214,8 @@ pub struct ToolCall {
     pub id: String,
     pub kind: ToolKind,
     counted_at_start: Option<(super::turns::StepKind, usize)>,
+    /// Slot in the live transcript. Parallel calls can finish out of order.
+    pub(super) transcript_at: Option<usize>,
     pub started: Instant,
     pub done: Option<Outcome>,
     /// How long the call ran, from its announce to its result.
@@ -1249,6 +1286,7 @@ impl ToolCall {
         Self {
             id,
             counted_at_start: kind.counted_exploration(),
+            transcript_at: None,
             kind,
             started: Instant::now(),
             done: None,
@@ -1304,9 +1342,32 @@ impl ToolCall {
         self.done.as_ref().is_some_and(|done| done.ok)
     }
 
+    fn clean_activity(&self) -> bool {
+        // Without a record the row is the only evidence of this call.
+        self.transcript_at.is_some() && !self.retried && self.kind.compact_kind().is_some()
+            && self.done.as_ref().is_some_and(|done| done.ok
+                && (!matches!(self.kind, ToolKind::Command { .. }) || done.exit_code == Some(0)))
+    }
+
     fn failed(&self) -> bool {
         self.done.as_ref().is_some_and(|done| !done.ok)
     }
+}
+
+/// Describe the work without parsing or highlighting any command arguments.
+fn activity_counts(calls: &[ToolCall]) -> String {
+    use super::turns::{counted, StepKind};
+    let units = [
+        (StepKind::Run, "command", "commands"),
+        (StepKind::Read, "read", "reads"),
+        (StepKind::Search, "search", "searches"),
+        (StepKind::List, "listing", "listings"),
+        (StepKind::Other, "history lookup", "history lookups"),
+    ];
+    units.into_iter().filter_map(|(kind, one, many)| {
+        let n = calls.iter().filter(|call| call.kind.compact_kind() == Some(kind)).count();
+        (n > 0).then(|| counted(n, one, many))
+    }).collect::<Vec<_>>().join(", ")
 }
 
 /// Facts shared by a row of consecutive reads or searches. Cached between
@@ -1333,6 +1394,8 @@ pub struct ToolGroup {
     diff_cache: RefCell<Vec<(String, usize, Vec<Line>)>>,
     counted_row: super::turns::KeptRow,
     count: OnceCell<Option<ExplorationCount>>,
+    /// One opaque, non-executable link for this occurrence of the group.
+    disclosure: OnceCell<(String, Hyperlink)>,
 }
 
 impl ToolGroup {
@@ -1350,6 +1413,31 @@ impl ToolGroup {
     #[must_use]
     pub fn call_count(&self) -> usize {
         self.calls.len()
+    }
+
+    /// Link just the completed row. Existing file destinations take priority.
+    pub(super) fn link_summary(&self, rows: &mut [Line]) {
+        let [row] = rows else { return };
+        let counted = self.calls.len() > 1 && self.is_exploring();
+        if !self.calls.iter().all(|call| call.clean_activity() || (counted && call.transcript_at.is_some())) {
+            return;
+        }
+        let (_, link) = self.disclosure.get_or_init(|| {
+            let id = format!("{STEP_LINK_PREFIX}{:016x}", rand::random::<u64>());
+            let link = Hyperlink::run_row(&id).expect("a hexadecimal row id");
+            (id, link)
+        });
+        for span in &mut row.spans {
+            if span.link.is_none() && !span.text.trim().is_empty() {
+                span.link = Some(link.clone());
+            }
+        }
+    }
+
+    pub(super) fn disclosure(&self) -> Option<(&str, Vec<usize>)> {
+        let (id, _) = self.disclosure.get()?;
+        let positions = self.calls.iter().filter_map(|call| call.transcript_at).collect();
+        Some((id, positions))
     }
 
     /// Stable call ids represented by this cell.
@@ -1402,37 +1490,108 @@ impl ToolGroup {
     /// layout while live instead of switching to full-width `tool_row` grammar.
     #[must_use]
     pub(super) fn uses_turns_live_rows(&self) -> bool {
-        // Only reads of the same kind or parallel spawns share a compact
-        // cell; specialized cards therefore never mix with ordinary calls.
+        // Specialized cards never mix with ordinary calls.
         self.calls.first().is_some_and(|call| !matches!(call.kind,
             ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. }))
     }
 
     pub(super) fn running_command(&self) -> bool {
-        matches!(self.calls.as_slice(), [ToolCall { kind: ToolKind::Command { .. }, done: None, .. }])
+        matches!(self.calls.last(), Some(ToolCall { kind: ToolKind::Command { .. }, done: None, .. }))
     }
 
-    /// Join adjacent reads or searches at announcement. Once a failure is
-    /// visible, the next call gets a new row, including a retry of that call.
+    /// Parallel reads/searches can count in place. Mixed work joins only
+    /// after the earlier calls have finished successfully.
     pub(super) fn accepts_turn_call(&self, kind: &ToolKind) -> bool {
         if self.calls.first().is_some_and(|call| call.kind.is_spawn()) {
             return self.accepts(kind);
         }
-        self.exploration_count().is_some_and(|count| count.first_failure.is_none()
+        if self.calls.len() >= MAX_GROUPED_CALLS { return false; }
+        if kind.compact_kind().is_some() && self.can_extend_count() {
+            return true;
+        }
+        self.exploration_count().is_some_and(|count| count.first_failure.is_none() && count.retried == 0
             && kind.counted_exploration().is_some_and(|(next, _)| next == count.kind))
     }
 
     pub(super) fn can_extend_count(&self) -> bool {
-        self.exploration_count().is_some_and(|count| count.first_failure.is_none())
+        !self.calls.is_empty() && self.calls.len() < MAX_GROUPED_CALLS && self.calls.iter().all(ToolCall::clean_activity)
+    }
+
+    /// One row between messages. A single call is just as inspectable as
+    /// a group, even if its command or file name cannot fit on the row.
+    fn activity_row(&self, width: usize) -> Line {
+        let mut spans = vec![Span::dim("  ▸ ")];
+        if let [call] = self.calls.as_slice() {
+            match &call.kind {
+                ToolKind::Command { command, .. } => {
+                    let brief = brief_command(command);
+                    spans.push(Span::dim(if brief.is_empty() { "Ran 1 command".to_owned() } else { format!("Ran {brief}") }));
+                }
+                ToolKind::Explore(items) => match &items[0] {
+                    Explored::Read { name } => {
+                        spans.push(Span::dim("Read "));
+                        spans.push(file_name(path_span(brief_path(name), name)));
+                    }
+                    Explored::List { path } => spans.push(Span::dim(format!("Listed {}", brief_path(path)))),
+                    Explored::Search { query, .. } => {
+                        let query = Line::from_text(super::strings::quoted(query)).truncated(COMPACT_TARGET_COLUMNS).plain();
+                        let verb = if call.done.as_ref().is_some_and(|done| done.output.trim().is_empty()) {
+                            "No matches for"
+                        } else {
+                            "Searched for"
+                        };
+                        spans.push(Span::dim(format!("{verb} {query}")));
+                    }
+                },
+                _ => spans.push(Span::dim("Checked session history")),
+            }
+        } else {
+            let n = self.calls.len();
+            if self.calls.iter().all(|c| matches!(c.kind, ToolKind::Command { .. })) {
+                spans.push(Span::dim(format!("Ran {n} commands")));
+            } else {
+                let label = format!("{n} tool calls");
+                let full = format!("{label} · {}", activity_counts(&self.calls));
+                spans.push(Span::dim(if super::ansi::str_width(&full) + 4 <= width { full } else { label }));
+            }
+        }
+        let mut row = Line::new(spans).truncated(width);
+        row.fill = true;
+        row.keeps_lead = true;
+        row
+    }
+
+    /// A failed or interrupted last call should not unfold a whole run of
+    /// successes. It gets a separate row with its target and diagnostic.
+    pub(super) fn take_separate_result(&mut self) -> Option<Self> {
+        let (last, prior) = self.calls.split_last()?;
+        if prior.is_empty() || last.clean_activity() || !prior.iter().all(ToolCall::clean_activity) {
+            return None;
+        }
+        let separate = self.calls.pop().map(Self::new);
+        self.invalidate_rows();
+        separate
     }
 
     pub(super) fn turns_live_rows(&self, width: usize, elapsed: Duration, hangs: bool) -> Vec<Line> {
         if let Some(row) = self.counted_row(width, elapsed, hangs) {
             return vec![row];
         }
+        if !self.calls.is_empty() && self.calls.iter().all(ToolCall::clean_activity) {
+            let key = (width, "", super::theme::revision(), super::ground::current());
+            return vec![super::turns::cached_row(&self.counted_row, key, None, || self.activity_row(width))];
+        }
+        // Reuse the group's row while the next call runs. Failures and
+        // retries get a separate row when the group retires.
+        let calls = match self.calls.split_last() {
+            Some((last, prior)) if last.done.is_none() && prior.iter().all(ToolCall::clean_activity) => {
+                std::slice::from_ref(last)
+            }
+            _ => &self.calls,
+        };
         let mut rows = Vec::new();
         let glyphs = super::style::glyphs();
-        for call in &self.calls {
+        for call in calls {
             if call.done.is_some() {
                 let mut kept = call.kept.borrow_mut();
                 let steps = kept.steps.get_or_insert_with(|| {
@@ -1494,18 +1653,28 @@ impl ToolGroup {
         kept.running.resize_with(count, super::turns::KeptRow::default);
         for (at, cache) in kept.running.iter().enumerate() {
             rows.push(cached_row(cache, key, Some(&spinner), || {
-                let (verb, target, kind, note) = match &call.kind {
+                let (verb, target, kind) = match &call.kind {
                     ToolKind::Command { command, .. } => {
-                        let (target, note) = turns_command_target(command);
-                        (super::strings::TOOL_RUN, Span::raw(target), StepKind::Run, note)
+                        let first = command.lines().next().unwrap_or_default();
+                        if first.contains(['/', '=']) || first.contains(":\\") || first.starts_with("\\\\")
+                            || super::ansi::str_width(first) > COMPACT_TARGET_COLUMNS {
+                            ("Running command", Span::raw(""), StepKind::Run)
+                        } else {
+                            let (target, note) = turns_command_target(command);
+                            if note.is_some() {
+                                return running_step_row(spinner.clone(), super::strings::TOOL_RUN, &Span::raw(target), StepKind::Run, note.as_deref(), width);
+                            }
+                            (super::strings::TOOL_RUN, Span::raw(target), StepKind::Run)
+                        }
                     }
                     ToolKind::Explore(items) => {
                         let (verb, target) = compact_target(&items[at]);
-                        (verb, target, explored_kind(&items[at]), None)
+                        (verb, target, explored_kind(&items[at]))
                     }
-                    ToolKind::Edit { path, .. } => (super::strings::TOOL_EDIT, path_span(shown_path(path), path), StepKind::Edit, None),
-                    ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, Span::raw(plain_text(&web_search_target(detail))), StepKind::Search, None),
-                    ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, Span::raw(super::strings::address_shown(url)), StepKind::Fetch, None),
+                    ToolKind::Edit { path, .. } => (super::strings::TOOL_EDIT, path_span(brief_path(path), path), StepKind::Edit),
+                    ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, Span::raw(plain_text(&web_search_target(detail))), StepKind::Search),
+                    ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, Span::raw(super::strings::address_shown(url)), StepKind::Fetch),
+                    ToolKind::Call { name, .. } if name == "session_recall" => ("Checking session history", Span::raw(""), StepKind::Other),
                     ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), &Span::raw(detail), StepKind::Other, None, width),
                     ToolKind::Advisor { model } => {
                         let verb = core_types::tool_names::ADVISOR;
@@ -1516,6 +1685,9 @@ impl ToolGroup {
                     }
                     ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
                 };
+                let prior = &self.calls[..self.calls.len() - 1];
+                let note = (!prior.is_empty() && prior.iter().all(ToolCall::clean_activity))
+                    .then(|| activity_counts(prior));
                 running_step_row(spinner.clone(), verb, &target, kind, note.as_deref(), width)
             }));
         }
@@ -1554,9 +1726,10 @@ impl ToolGroup {
             };
             let mut spans = match spinner.as_ref() {
                 Some(spinner) => super::turns::marked_lead(spinner.clone()),
+                None if count.first_failure.is_none() && count.retried == 0 => vec![Span::dim("  ▸ ")],
                 None => super::turns::completed_lead(lead, count.first_failure.is_none()),
             };
-            spans.push(if spinner.is_some() { super::turns::live_verb(verb) } else { Span::bold(verb) });
+            spans.push(if spinner.is_some() { super::turns::live_verb(verb) } else { Span::dim(verb) });
             if let Some(failed) = count.first_failure.map(|at| &self.calls[at]) {
                 if let Some(step) = Self::call_steps(failed).first() {
                     let outcome = step.failure.as_deref().unwrap_or(super::strings::TOOL_FAILED_RESULT);
@@ -1589,11 +1762,11 @@ impl ToolGroup {
             if count.kind == super::turns::StepKind::Read && count.first_failure.is_none() {
                 let mut room = width.saturating_sub(spans.iter().map(Span::width).sum());
                 let mut gap = super::turns::RESULT_GAP;
-                'files: for call in &self.calls {
+                'files: for call in self.calls.iter().take(3) {
                     let ToolKind::Explore(items) = &call.kind else { break };
                     for item in items {
                         let Explored::Read { name } = item else { break 'files };
-                        let shown = shown_path(name);
+                        let shown = brief_path(name);
                         let needed = super::ansi::str_width(gap) + super::ansi::str_width(&shown);
                         if needed > room { break 'files; }
                         spans.push(Span::dim(gap));
@@ -1659,7 +1832,7 @@ impl ToolGroup {
                     "Deleted" => TOOL_DELETE,
                     _ => TOOL_EDIT,
                 });
-                let mut target = change.map_or_else(|| shown_path(path), Change::display_path);
+                let mut target = change.map_or_else(|| brief_path(path), |c| brief_path(&c.display_path()));
                 if let Some(line) = change.and_then(|change| super::diff::first_change(&change.view)) {
                     target.push(':');
                     target.push_str(&line.to_string());
@@ -1734,9 +1907,7 @@ impl ToolGroup {
     /// 번째 announce 가 아직 도는 첫 셀을 실패로 닫아 버린다 — PTY 실측에서
     /// `• Ran ls -la` + `└ (no output)` 가 먼저 떨어지고 뒤늦게 온 결과가
     /// `• Called bash(ls -la)` 라는 고아 셀로 또 나왔다. 그래서 여기서는
-    /// "끝났고 성공" 대신 **"실패하지 않았다"** 로 읽는다. 접히는 개수는
-    /// 그대로 앞에서부터 성공한 것만 세므로(`Self::compact_group_lines`)
-    /// 커밋된 모양은 codex 캡처의 `• Ran 2 commands` 와 같다.
+    /// "끝났고 성공" 대신 **"실패하지 않았다"** 로 읽는다.
     #[must_use]
     pub fn accepts(&self, kind: &ToolKind) -> bool {
         if self.calls.is_empty() {
@@ -1861,13 +2032,14 @@ impl ToolGroup {
 
     pub fn push(&mut self, call: ToolCall) {
         self.calls.push(call);
+        let _ = self.disclosure.take();
         self.invalidate_rows();
     }
 
     /// 결과를 붙인다. 그 id 의 호출이 없으면 거짓 — codex 도
     /// `complete_call` 의 거짓을 "라우팅 불일치" 신호로 쓴다.
     pub fn complete(&mut self, id: &str, outcome: Outcome) -> bool {
-        self.complete_as(id, outcome, None, false)
+        self.complete_as(id, outcome, None, false).is_some()
     }
 
     /// Remove a completed transient call after its transcript entry is stored.
@@ -1881,17 +2053,16 @@ impl ToolGroup {
     }
 
     pub fn complete_with_kind(&mut self, id: &str, outcome: Outcome, kind: ToolKind) -> bool {
-        self.complete_as(id, outcome, Some(kind), false)
+        self.complete_as(id, outcome, Some(kind), false).is_some()
     }
 
     /// Complete the newest announcement and preserve its effective kind and retry outcome.
-    pub(super) fn complete_as(&mut self, id: &str, outcome: Outcome, kind: Option<ToolKind>, retried: bool) -> bool {
-        let Some(call) = self.calls.iter_mut().rev().find(|call| call.id == id) else {
-            return false;
-        };
-        call.complete(outcome, kind, retried);
+    pub(super) fn complete_as(&mut self, id: &str, outcome: Outcome, kind: Option<ToolKind>, retried: bool) -> Option<&mut ToolCall> {
+        let at = self.calls.iter().rposition(|call| call.id == id)?;
         self.invalidate_rows();
-        true
+        let call = &mut self.calls[at];
+        call.complete(outcome, kind, retried);
+        Some(call)
     }
 
     /// 아직 안 끝난 호출을 실패로 닫는다(턴 취소·패닉) — codex `mark_failed`.
@@ -1948,30 +2119,23 @@ impl ToolGroup {
     /// 낱말이 나온다(codex `HistoryCell for ExecCell::display_lines`).
     #[must_use]
     pub fn lines(&self, width: usize, elapsed: Duration) -> Vec<Line> {
-        self.lines_in(width, elapsed)
-    }
-
-    fn lines_in(&self, width: usize, elapsed: Duration) -> Vec<Line> {
         self.calls
             .iter()
-            .flat_map(|call| self.call_lines(call, width, elapsed, false))
+            .flat_map(|call| self.call_lines(call, width, elapsed))
             .collect()
     }
 
-    /// 한 호출의 줄들 — 종류마다 다른 문법. `whole` 은 끝난 명령의 글을
-    /// 예산 없이 전부 그린다 — 사람이 펼치는 접기 본문 안에서만.
     fn call_lines(
         &self,
         call: &ToolCall,
         width: usize,
         elapsed: Duration,
-        whole: bool,
     ) -> Vec<Line> {
         match &call.kind {
             ToolKind::Command {
                 command,
                 background,
-            } => self.command_row(call, command, *background, width, elapsed, whole),
+            } => self.command_row(call, command, *background, width, elapsed),
             ToolKind::Explore(items) => items
                 .iter()
                 .enumerate()
@@ -2048,7 +2212,7 @@ impl ToolGroup {
     /// `✓ Run <cmd>      3 lines` and the output under it; while the
     /// command runs, the tail of what it has printed so far. What a finished
     /// command's row cannot show hangs under it within the output's budget
-    /// ([`command_text_rows`]) — all of it when `whole`.
+    /// ([`command_text_rows`]).
     fn command_row(
         &self,
         call: &ToolCall,
@@ -2056,7 +2220,6 @@ impl ToolGroup {
         background: bool,
         width: usize,
         elapsed: Duration,
-        whole: bool,
     ) -> Vec<Line> {
         let mut result = call.done.as_ref().map(command_result).unwrap_or_default();
         // How long a command took, once that is a second or more:
@@ -2088,8 +2251,7 @@ impl ToolGroup {
             result,
             width,
         )];
-        let hanging = hung(&rest, width);
-        out.extend(if whole { hanging } else { command_text_rows(hanging) });
+        out.extend(command_text_rows(hung(&rest, width)));
         match call.done.as_ref() {
             Some(done) => out.extend(output_block(&done.output, width)),
             None => out.extend(live_tail(&call.id, width)),
@@ -2472,7 +2634,7 @@ impl ToolGroup {
         }
         let mut out = vec![Line::empty()];
         for call in &self.calls {
-            out.extend(self.call_lines(call, width, Duration::ZERO, false));
+            out.extend(self.call_lines(call, width, Duration::ZERO));
         }
         out
     }
@@ -2485,10 +2647,6 @@ impl ToolGroup {
     }
 }
 
-/// The one line a folded cell shows under its header: `  └ … +N lines`,
-/// `N` being the body rows the fold hides. Same grammar as the in-body
-/// elision marker, so a person reads one vocabulary whether the cell is
-/// folded or its preview was capped.
 /// `✓ Check <command>      passed after the last edit` — a check the
 /// harness saw pass after the turn's last edit, shaped like a call's row.
 #[must_use]
@@ -2733,11 +2891,18 @@ fn explored_kind(item: &Explored) -> super::turns::StepKind {
 }
 
 fn compact_target(item: &Explored) -> (&'static str, Span) {
-    let (verb, mut target) = explored_target(item);
-    if target.len() == 1 {
-        return (verb, target.swap_remove(0));
+    match item {
+        Explored::Read { name } => (super::strings::TOOL_READ, file_name(path_span(brief_path(name), name))),
+        Explored::List { path } => (super::strings::TOOL_LIST, Span::raw(brief_path(path))),
+        Explored::Search { query, path } => {
+            let mut target = super::strings::quoted(query);
+            if let Some(path) = path {
+                target.push_str(" in ");
+                target.push_str(&brief_path(path));
+            }
+            (super::strings::TOOL_SEARCH, Span::raw(target))
+        }
     }
-    (verb, Span::raw(plain_text(&target)))
 }
 
 fn explored_target(item: &Explored) -> (&'static str, Vec<Span>) {
@@ -3017,9 +3182,8 @@ fn completed_preview(output: &str) -> Option<Line> {
 }
 
 /// A finished spawn's body: the `Completed - <message>` row and, when the
-/// helper wrote one, the line naming its report file (t-69472). The body is a
-/// fold's, and a terminal that does not know the fold markers shows it open,
-/// so the two together keep to [`OUTPUT_MAX_ROWS`] rows: the message gives up
+/// helper wrote one, the line naming its report file (t-69472). The two
+/// together keep to [`OUTPUT_MAX_ROWS`] rows: the message gives up
 /// rows to the file, and a file that needs more than the message leaves it
 /// at least two is not named at that width.
 fn completed_body(preview: Line, report: Option<&str>, width: usize) -> Vec<Line> {
@@ -3175,6 +3339,7 @@ pub(crate) fn background_command_cell(
         AgentResultStatus::Failed => 1,
     });
     let result = BashResult {
+        backgrounded: false,
         exit_code,
         stdout: log.output,
         stderr: String::new(),
@@ -4722,9 +4887,7 @@ mod tests {
 
     /// A long command's text does not fill the screen (t-51389, 「출력부분도」):
     /// under its row it keeps the output's budget — its first rows and a
-    /// count of the rest — in the live cell and in a committed one on a bare
-    /// terminal, while with fold markers the committed cell keeps every row
-    /// inside the fold the person opens.
+    /// count of the rest — both live and in history.
     #[test]
     fn a_long_heredoc_keeps_to_the_output_budget_under_its_row() {
         let prints = (1..=40).map(|n| format!("print({n})")).collect::<Vec<_>>();
@@ -4879,6 +5042,7 @@ mod tests {
     #[test]
     fn a_bash_result_reads_its_exit_code() {
         let body = ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 1,
             stdout: String::new(),
             stderr: "boom".to_string(),
@@ -4978,6 +5142,7 @@ mod tests {
     #[test]
     fn a_source_truncated_preview_uses_one_codex_elision_row() {
         let body = ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 0,
             stdout: (1..=8)
                 .map(|line| format!("line{line}"))
@@ -5028,6 +5193,7 @@ mod row_tests {
         let read = tools::dedicated_read_for(command).expect("a plain grep is a dedicated read");
         let json = r#"{"mode":"content","numFiles":1,"filenames":["src/parser.rs"],"content":"15:            continue;","numLines":1}"#;
         let body = ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 0,
             stdout: format!("{}\n{json}", tools::redirect_note(&read, command)),
             stderr: String::new(),
@@ -5047,6 +5213,7 @@ mod row_tests {
     #[test]
     fn a_shell_output_without_the_note_stays_a_command() {
         let body = ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 0,
             stdout: "[zo] built\n{}".to_string(),
             stderr: String::new(),
@@ -5143,6 +5310,7 @@ mod row_tests {
     fn a_failed_command_uses_the_failure_mark_and_names_its_exit_code() {
         let mut group = ToolGroup::new(command("a", "cargo test"));
         let body = ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 101,
             stdout: String::new(),
             stderr: "error: test failed".to_string(),

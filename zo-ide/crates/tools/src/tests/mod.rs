@@ -86,8 +86,8 @@ pub(crate) fn env_lock() -> &'static Mutex<()> {
         let home = std::env::temp_dir().join(format!("zo-tools-test-home-{}", std::process::id()));
         let _ = fs::create_dir_all(&home);
         std::env::set_var(core_types::paths::ZO_CONFIG_HOME_ENV, &home);
-        // A sub-agent turn a test runs roots its traces (`.zo/turns`,
-        // `.zo/dream`) at `ZO_TRACE_ROOT`, else at the process cwd — the
+        // A sub-agent turn a test runs roots its traces (`.zo/turns`) at
+        // `ZO_TRACE_ROOT`, else at the process cwd — the
         // crate's folder, where `.gitignore` hides them (244 session logs by
         // 2026-10-28, t-78045). No test here reads a trace back.
         std::env::set_var(
@@ -103,6 +103,14 @@ pub(crate) fn env_lock() -> &'static Mutex<()> {
 /// before the code under test reads any of them.
 pub(crate) fn env_ready() {
     let _ = env_lock();
+}
+
+/// Keep a synthetic cooldown out of the user's account and out of any
+/// sibling test that drives a provider. Hold this for the whole scenario.
+pub(crate) fn isolated_quota() -> std::sync::MutexGuard<'static, ()> {
+    let guard = api::quota::rate_limit_test_guard();
+    api::quota::isolate_rate_limit_state_for_tests();
+    guard
 }
 
 /// One environment variable given a value, or taken out, for as long as this

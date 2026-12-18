@@ -671,7 +671,11 @@ function applyWorkflowSettingsSnapshot(snapshot, first) {
       paintComputerConfirm();
     }
   }
-  if (hasSetting(snapshot, "emulator.realPhoneConsent") || hasSetting(snapshot, "emulator.realPhoneUnattended")) {
+  if (
+    !settingsView.hidden
+    && settingsPane === "computer-use"
+    && (hasSetting(snapshot, "emulator.realPhoneConsent") || hasSetting(snapshot, "emulator.realPhoneUnattended"))
+  ) {
     void paintRealPhone();
   }
   if (hasSetting(snapshot, "computer_live_reflex")) {
@@ -1153,7 +1157,10 @@ function showSettingsPane(pane) {
   if (pane === "remote-link") pane = "permissions";
   if (pane === "macos-permissions") pane = "permissions";
   const arriving = settingsView.hidden || pane !== settingsPane;
-  if (pane !== settingsPane) settingsFrame.scrollTop = 0;
+  if (pane !== settingsPane) {
+    invalidateRealPhonePaint();
+    settingsFrame.scrollTop = 0;
+  }
   settingsPane = pane;
   const query = el("settings-search").value.trim();
   const showing = settingsPaneAvailable(pane) && paneMatches(pane, query.toLowerCase());
@@ -1209,8 +1216,8 @@ function showSettingsPane(pane) {
   // decision 4) and paint from the same settings answer the model pane reads.
   if (pane === "orchestration" && arriving) void refreshTypeSafe();
   if (pane === "computer-use" && arriving) {
+    void paintRealPhone({ restore: true });
     void refreshComputerUse();
-    void refreshPhoneAwakeRows();
   }
   // 프로필은 다른 창이 만든 것도 이 목록의 것이라, 올 때마다 파일을 다시
   // 읽는다 — 읽기 하나 값이고 이 페이지는 자주 열리지 않는다.
@@ -3891,15 +3898,47 @@ window.addEventListener("focus", () => {
  * the window what the seals say (검수 t-91811 P3-5), never whether a value stands
  * in the file. On takes the card; here it can only go off, or be removed. */
 let realPhonePaint = 0;
-async function paintRealPhone() {
+let realPhoneRestoreTurn = null;
+let realPhoneDeferredSync = false;
+let phoneAwakeRefresh = 0;
+function invalidateRealPhonePaint() {
+  ++realPhonePaint;
+  realPhoneRestoreTurn = null;
+  realPhoneDeferredSync = false;
+  ++phoneAwakeRefresh;
+}
+async function paintRealPhone({ restore = false } = {}) {
+  if (!restore && realPhoneRestoreTurn !== null) {
+    realPhoneDeferredSync = true;
+    return;
+  }
   const turn = ++realPhonePaint;
+  if (restore) {
+    realPhoneRestoreTurn = turn;
+    realPhoneDeferredSync = false;
+  }
   let said = { allowedPhones: 0, unattended: false };
   try {
-    said = (await invoke("emulator_real_phone_said")) ?? said;
+    said = (await invoke("emulator_real_phone_said", { restore: restore === true })) ?? said;
   } catch {
     // Unread is painted off: a switch never shows on without a seal behind it.
   }
-  if (turn !== realPhonePaint) return;
+  if (turn !== realPhonePaint || settingsView.hidden || settingsPane !== "computer-use") {
+    if (realPhoneRestoreTurn === turn) {
+      realPhoneRestoreTurn = null;
+      realPhoneDeferredSync = false;
+    }
+    return;
+  }
+  const drainDeferred = realPhoneRestoreTurn === turn && realPhoneDeferredSync;
+  if (realPhoneRestoreTurn === turn) {
+    realPhoneRestoreTurn = null;
+    realPhoneDeferredSync = false;
+  }
+  if (drainDeferred) {
+    void paintRealPhone();
+    return;
+  }
   const allowed = el("real-phone-allowed");
   const unattended = el("real-phone-unattended");
   const on = said.allowedPhones > 0;
@@ -3910,7 +3949,7 @@ async function paintRealPhone() {
   unattended.checked = on && said.unattended === true;
   unattended.disabled = !on;
   // The phones to keep awake are asked of adb: only while this card is on screen, not on every settings answer.
-  if (!settingsView.hidden && settingsPane === "computer-use") void refreshPhoneAwakeRows();
+  void refreshPhoneAwakeRows();
 }
 
 /* ---- keeping an Android phone awake (T7, 2026-11-09) ----
@@ -4007,11 +4046,15 @@ function holdPhoneAwakeSessions(sessions) {
 }
 
 async function refreshPhoneAwakeRows() {
+  const turn = ++phoneAwakeRefresh;
+  let phones = [];
   try {
-    phoneAwake.phones = (await invoke("phone_awake_phones")) ?? [];
+    phones = (await invoke("phone_awake_phones")) ?? [];
   } catch {
-    phoneAwake.phones = [];
+    phones = [];
   }
+  if (turn !== phoneAwakeRefresh || settingsView.hidden || settingsPane !== "computer-use") return;
+  phoneAwake.phones = phones;
   paintPhoneAwakeRows();
 }
 
@@ -12235,6 +12278,7 @@ function setSettingsOpen(on, focus = null) {
     maybePollAntigravityLogin();
   }
   if (!on) {
+    invalidateRealPhonePaint();
     leaveDesignPage();
     // Release dynamic shortcut & router-model table DOM while Settings is closed.
     el("settings-keys")?.replaceChildren();
