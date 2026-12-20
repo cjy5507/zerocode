@@ -10464,9 +10464,11 @@ fn an_agent_that_left_its_shell_behind_stops_being_drawn_as_running() {
          tested function — an inline rule is one only a text gate can \
          keep:\n{holding}"
     );
-    // 그리고 두 사실이 각각 제 출처에서 모아진다.
+    // 그리고 두 사실이 각각 제 출처에서 모아진다. 명부의 절반은 **아직 도는**
+    // 헬퍼다: 끝난 행은 사람이 열어 보라고 명부에 남고, 남은 행을 세면 헬퍼가
+    // 한 번이라도 끝난 판의 Done이 턴마다 세워졌다 풀린다.
     assert!(
-        holding.contains(".is_some_and(|rows| !rows.is_empty())")
+        holding.contains(".is_some_and(|rows| hooks::any_helper_running(rows))")
             && holding.contains("zerocode_core::hook::payload_names_live_background_work(payload)"),
         "a half of the done gate stopped being gathered:\n{holding}"
     );
@@ -23289,7 +23291,8 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "worker.stackOpen",
         "worker.stackClose",
         "composer.placeholder",
-        "composer.placeholderShort",
+        "composer.queue.short",
+        "worker.workSummary",
         // The T3 Code chat view (2026-11-08): a settled turn's one line, the
         // person's words' own line, the quote button and the conversation's own
         // panel in the right column.
@@ -23459,8 +23462,8 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ),
         ("function paintChatActivity() {", vec!["chatPanel.empty"]),
         (
-            "function turnFoldWords(span, kinds, calls) {",
-            vec!["worker.turnWorked", "worker.stepRun", "worker.stepMore"],
+            "function turnFoldWords(span, calls) {",
+            vec!["worker.turnWorked", "worker.workSummary"],
         ),
         ("function personFootNode(turn) {", vec!["worker.copyPrompt"]),
         // The head's 「보기」 (2026-11-10): the four readings, where a new answer
@@ -23493,7 +23496,7 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ),
         // An answer's card of what its turn changed (2026-11-10).
         (
-            "function answerResultNode(list, row, { head: headed = true } = {}) {",
+            "function answerResultNode(list, row, { head: headed = true, facts = answerResultFacts(list, row.__turn) } = {}) {",
             vec![
                 "worker.resultCard",
                 "worker.resultFiles",
@@ -23523,7 +23526,11 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ("function chatCiteNode() {", vec!["worker.cite"]),
         (
             "function workerComposerNode(run, owner = null) {",
-            vec!["composer.placeholder", "composer.placeholderShort"],
+            vec!["composer.placeholder", "worker.say"],
+        ),
+        (
+            "function paintComposerSend(form, run, standing = standingAskOf(run)) {",
+            vec!["composer.queue.short", "composer.queue.add", "worker.stop"],
         ),
         (
             "function updateHelperPageRole(badge, run) {",
@@ -31007,6 +31014,51 @@ mod walk_answer_words {
         assert_eq!(
             goal_text(&answered(0, false, json!([said]))),
             "press Continue: not reached after 0 press(es) — seat_recording"
+        );
+    }
+
+    /// A walk whose judge was rate-limited says so in words: that the walk
+    /// waited and how long, and the wait the judge asks of whoever goes on
+    /// (t-198466). A walk whose judge never said it reads as ever.
+    #[test]
+    fn a_walk_whose_judge_was_rate_limited_says_so_and_what_it_asks() {
+        use crate::computer_use::errand::{RATE_LIMIT, RateLimit};
+        let said = |limit: Option<RateLimit>| {
+            let mut said = answered(0, false, json!([{ "outcome": "rate_limited" }]));
+            if let Some(limit) = limit {
+                said[RATE_LIMIT] = limit.said();
+            }
+            goal_text(&said)
+        };
+        let ever = "press Continue: not reached after 0 press(es)";
+        assert_eq!(said(None), ever);
+        assert_eq!(
+            said(Some(RateLimit {
+                retry_after_ms: None,
+                waited_ms: Some(3_004),
+            })),
+            format!("{ever} — the judge was rate-limited; the walk waited 3004 ms")
+        );
+        assert_eq!(
+            said(Some(RateLimit {
+                retry_after_ms: Some(60_000),
+                waited_ms: None,
+            })),
+            format!("{ever} — the judge was rate-limited; it asks 60000 ms before another try")
+        );
+        assert_eq!(
+            said(Some(RateLimit {
+                retry_after_ms: Some(5_000),
+                waited_ms: Some(3_000),
+            })),
+            format!(
+                "{ever} — the judge was rate-limited; the walk waited 3000 ms; \
+                 it asks 5000 ms before another try"
+            )
+        );
+        assert_eq!(
+            said(Some(RateLimit::default())),
+            format!("{ever} — the judge was rate-limited")
         );
     }
 
@@ -41480,6 +41532,88 @@ mod bot_turns {
         }
     }
 
+    #[test]
+    fn research_roster_hints_show_compatible_searchers_without_account_values() {
+        use crate::cmd::bots::compact_member_roster;
+        use zerocode_core::bots::{BotRegistry, MAX_COMPACT_ROSTER_BYTES};
+        let config = tempfile::tempdir().unwrap();
+        let mut registry = BotRegistry::default();
+        let mut ids = Vec::new();
+        for (id, provider) in [
+            ("bot-first", BotProvider::Claude),
+            ("bot-second", BotProvider::Claude),
+            ("bot-third", BotProvider::Codex),
+            ("bot-off", BotProvider::Codex),
+            ("bot-backup", BotProvider::Claude),
+            ("bot-bound", BotProvider::Codex),
+        ] {
+            let mut member = bot(
+                id,
+                provider,
+                (id == "bot-bound").then_some("profile-unselected"),
+                None,
+            );
+            member.binding.yolo = id != "bot-off";
+            if id == "bot-backup" {
+                member
+                    .binding
+                    .backup_account_ids
+                    .push("profile-reserve".into());
+            }
+            ensure_bot_docs(config.path(), &member, None).unwrap();
+            ids.push(id.to_string());
+            registry.add_bot(member).unwrap();
+        }
+        for public_input in [true, false] {
+            let roster = compact_member_roster(config.path(), &registry, &ids, public_input);
+            assert!(roster.len() <= MAX_COMPACT_ROSTER_BYTES);
+            assert!(
+                !roster.contains("profile-")
+                    && !roster.contains("Claude")
+                    && !roster.contains("Codex")
+            );
+            for (id, hint) in ids
+                .iter()
+                .zip(["web:A", "web:A", "web:B", "no-web", "web:solo", "no-web"])
+            {
+                let expected = if public_input { hint } else { "no-web" };
+                assert!(
+                    roster.contains(&format!("{id} (Bot {id}): [{expected}]")),
+                    "{roster}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn research_never_inherits_write_access_or_silently_enables_search() {
+        for provider in [BotProvider::Claude, BotProvider::Codex] {
+            let mut binding = bot("bot-research", provider, None, None).binding;
+            for automatic in [false, true] {
+                binding.yolo = automatic;
+                let (_, args) = crate::cmd::bots::research_argv(&binding).unwrap();
+                let has = |word: &str| args.iter().any(|s| s == word);
+                let pair = |a: &str, b: &str| args.windows(2).any(|w| w == [a, b]);
+                assert!(!has("--dangerously-skip-permissions") && !has("workspace-write"));
+                if provider == BotProvider::Claude {
+                    assert!(has("--strict-mcp-config") && has("--safe-mode"));
+                    assert!(pair("--permission-mode", "dontAsk"));
+                    assert!(pair("--tools", if automatic { "WebSearch" } else { "" }));
+                    assert_eq!(has("--allowedTools"), automatic);
+                } else {
+                    assert!(pair("--sandbox", "read-only") && has("--ephemeral"));
+                    assert!(has("--ignore-user-config") && has("--no-subagents"));
+                    assert!(has("features.shell_tool=false") && has("features.unified_exec=false"));
+                    assert_eq!(has("web_search=\"live\""), automatic);
+                    assert_eq!(has("web_search=\"disabled\""), !automatic);
+                    assert_eq!(args.last().unwrap(), "-");
+                }
+            }
+            binding.model = "--bad-flag".into();
+            assert!(crate::cmd::bots::research_argv(&binding).is_err());
+        }
+    }
+
     fn assert_full_peer_history(reply_to_seq: Option<u64>) {
         let root = tempfile::tempdir().unwrap();
         crate::bots_store::create_room(
@@ -42752,7 +42886,8 @@ mod bot_turns {
             triage_false.discussion.expect("chair triage opens").mode,
             RoomMode::Auto
         );
-        let compact = crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members);
+        let compact =
+            crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members, true);
         assert!(compact.len() <= zerocode_core::bots::MAX_COMPACT_ROSTER_BYTES);
         let triage_prompt =
             zerocode_core::bots::chair_triage_input(triage_run.topic.as_deref(), &compact, "하이");

@@ -15,7 +15,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "1.1.228"
+version = "1.1.229"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -48,6 +48,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # Markdown — CommonMark, as the renderer draws an answer and the recall seat
 # reads one (what it quotes, what it shows as code).
 pulldown-cmark = "0.13"
+
+shlex = "1.3"
+url = "2.5"
 
 # Test harness
 tempfile = "3"
