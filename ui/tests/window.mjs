@@ -93,6 +93,7 @@ import { testFlowConsole } from "./flow-console.mjs";
 import { testWorktreeEvidence } from "./worktree-evidence.mjs";
 import { testAgentConversation } from "./agent-conversation.mjs";
 import { testConversationAfter, testConversationWeb, testConversationArchive, testConversationComposerNext, testConversationRecovery, testConversationReviewTests, testConversationReviewUndo, testConversationT3, testConversationBehindTab } from "./conversation-after.mjs";
+import { testConversationMedia } from "./conversation-media.mjs";
 import { testConversationBudget } from "./conversation-budget.mjs";
 import {
   testConversationCliNotes, testConversationCode, testConversationFailedFold, testConversationFirstAsk, testConversationLongOutput,
@@ -152,6 +153,7 @@ import { testRightColumnGeist } from "./right-column-geist.mjs";
 import { testDialogShellsGeist } from "./dialog-shells-geist.mjs";
 import { testPhoneAwake } from "./phone-awake.mjs";
 import { testChatList, testChatListKeyed, testNewChat, testNewChatStart } from "./chat-list.mjs";
+import { testConversationSurfaces } from "./conversation-surfaces.mjs";
 import { testSelfAct } from "./self-act.mjs";
 import { testComputerShare } from "./computer-share.mjs";
 import { testExplain } from "./explain.mjs";
@@ -749,6 +751,8 @@ suite("chat-list", ({ browser, origin, ok }) => testChatList(browser, origin, ok
 suite("chat-list-keyed", ({ browser, origin, ok }) => testChatListKeyed(browser, origin, ok));
 suite("new-chat", ({ browser, origin, ok }) => testNewChat(browser, origin, ok));
 suite("new-chat-start", ({ browser, origin, ok }) => testNewChatStart(browser, origin, ok));
+// One ground, one box and one send wherever a person talks to an agent: the start page, the conversation, a helper's page (2026-12-21).
+suite("conversation-surfaces", ({ browser, origin, ok }) => testConversationSurfaces(browser, origin, ok));
 /* IDE design pass 2 B at five widths, in dark and light. */
 suite("pass2-b-fit", ({ browser, origin, ok }) => testPassTwoBFit(browser, origin, ok));
 /* ZeroCode's own window as a Computer Use target: the page's half (t-73906). */
@@ -1092,6 +1096,7 @@ suite("conversation-b-wide", ({ browser, origin, ok }) => testConversationWideBl
 /* 대화 안 찾기 ⌘F — 대화가 앞에 서면 대화에서, 알약 안 일치는 펼침, 400턴 한 프레임 (시안 C8, t-82196). */
 suite("conversation-find", ({ browser, origin, ok }) => testConversationFind(browser, origin, ok));
 suite("conversation-find-pane", ({ browser, origin, ok }) => testConversationFindPane(browser, origin, ok));
+suite("conversation-media", ({ browser, origin, ok }) => testConversationMedia(browser, origin, ok));
 suite("conversation-web", ({ browser, origin, ok }) => testConversationWeb(browser, origin, ok));
 suite("conversation-after", ({ browser, origin, ok }) => testConversationAfter(browser, origin, ok));
 // The T3 Code chat view (2026-11-08): bubble, settled-turn folds, prose, composer, head, panel, quote, 「결과만」.
@@ -38466,10 +38471,10 @@ const helperGrammar = await page.evaluate(async () => {
   seen.listRendered = prose?.querySelectorAll("li").length === 2;
   seen.noAgentLabel = !turns[1]?.querySelector(".helper-who");
   seen.proseFont = prose ? !/mono/i.test(getComputedStyle(prose).fontFamily) : false;
-  const probe = (name, property = "color") => {
+  const probe = (name, property = "color", host = document.body) => {
     const span = document.createElement("span");
     span.style[property] = `var(${name})`;
-    document.body.appendChild(span);
+    host.appendChild(span);
     const value = getComputedStyle(span)[property];
     span.remove();
     return value;
@@ -38502,7 +38507,10 @@ const helperGrammar = await page.evaluate(async () => {
   seen.metaHolds = Boolean(meta?.querySelector(".worker-elapsed")) &&
     Boolean(meta?.querySelector(".worker-uses")) && Boolean(meta?.querySelector(".worker-state"));
   seen.headNoRule = head ? getComputedStyle(head).borderBottomWidth === "0px" : false;
-  seen.ground = getComputedStyle(face).backgroundColor === probe("--chat-ground", "backgroundColor");
+  // The terminal owns the root --chat-ground. A helper inherits the conversation page's ground.
+  const pageGround = probe("--chat-page-ground", "backgroundColor");
+  seen.ground = getComputedStyle(face).backgroundColor === pageGround &&
+    probe("--chat-ground", "backgroundColor", face) === pageGround;
   // Two tool rows under their kind's word, closed by the answer after them:
   // the dot quiet — no result came back to say how they went — and not on the
   // accent (t-22100: a dot where the mark stood), the target in mono beside

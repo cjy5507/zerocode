@@ -77,6 +77,7 @@ const BACKEND_PARTS: &[(&str, &str)] = &[
     ("cmd/fs.rs", include_str!("cmd/fs.rs")),
     ("cmd/onboarding.rs", include_str!("cmd/onboarding.rs")),
     ("cmd/agent_launch.rs", include_str!("cmd/agent_launch.rs")),
+    ("cmd/answer_media.rs", include_str!("cmd/answer_media.rs")),
     ("cmd/board.rs", include_str!("cmd/board.rs")),
     ("cmd/build_buttons.rs", include_str!("cmd/build_buttons.rs")),
     ("cmd/build_order.rs", include_str!("cmd/build_order.rs")),
@@ -1126,6 +1127,55 @@ fn a_root_with_no_repository_contributes_nothing() {
         said.ends_with(":;"),
         "an empty root said something about checkouts: {said}"
     );
+}
+
+mod answer_media {
+    use crate::cmd::answer_media::{project_pdf, save_in};
+
+    const DOC: &[u8] = b"%PDF-1.7\n%%EOF";
+
+    #[test]
+    fn only_bounded_project_pdfs_are_returned() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("example.PDF"), DOC).unwrap();
+        assert_eq!(project_pdf(&root, "example.PDF").unwrap(), DOC);
+        std::fs::write(folder.path().join("outside.pdf"), DOC).unwrap();
+        assert_eq!(project_pdf(&root, "../outside.pdf"), Err("unavailable"));
+        std::fs::write(root.join("other.txt"), DOC).unwrap();
+        assert_eq!(project_pdf(&root, "other.txt"), Err("format"));
+        let bad = root.join("bad.pdf");
+        std::fs::write(&bad, b"not a document").unwrap();
+        assert_eq!(project_pdf(&root, "bad.pdf"), Err("format"));
+        std::fs::File::create(bad)
+            .unwrap()
+            .set_len(12 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(project_pdf(&root, "bad.pdf"), Err("limit"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(folder.path().join("outside.pdf"), root.join("alias.pdf"))
+                .unwrap();
+            assert_eq!(project_pdf(&root, "alias.pdf"), Err("unavailable"));
+        }
+    }
+
+    #[test]
+    fn the_format_chooses_the_extension_and_a_repeat_never_clobbers() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let first = save_in(root, "pdf", DOC).unwrap();
+        let second = save_in(root, "pdf", b"%PDF-new").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), DOC);
+        assert_eq!(save_in(root, "png", DOC), Err("format"));
+        assert_eq!(save_in(root, "../trash", DOC), Err("format"));
+        assert_eq!(save_in(root, "csv", b""), Err("limit"));
+        assert_eq!(save_in(root, "csv", b"\xff"), Err("format"));
+        assert_eq!(save_in(root, "html", b"<script>"), Err("format"));
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    }
 }
 
 #[test]
@@ -23660,7 +23710,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "list-pad-top",
         "list-pad-bottom",
         "person-pad-top",
-        "person-pad-bottom",
         "status-h",
         "status-in",
         // A step is one line (t-15682): the row, the column of its dot and its
@@ -23673,7 +23722,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "actions-h",
         "actions-gap",
         "copy-size",
-        "copy-pad",
         "composer-pad-y",
         "composer-pad-x",
         "composer-max-h",
@@ -23693,10 +23741,8 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "diff-leading",
         "user-clip-h",
         "user-clip-fade",
-        // The approved conversation (t-22100): its flat panels, the person's
-        // measure, the turn rail, the head's running dot, a shell step's lines,
-        // the stack's box.
-        "panel-radius",
+        // The approved conversation (t-22100): the person's measure, the turn
+        // rail, the head's running dot, a shell step's lines, the stack's box.
         "said-max",
         "turn-rail-w",
         "turn-tick-w",
@@ -23977,7 +24023,6 @@ fn the_conversation_wears_the_extensions_own_measures() {
         ("chat-gutter", rule("timelineMessage", "padding-left")),
         ("chat-rail-dot-x", rule("timelineMessage:before", "left")),
         ("chat-dot", rule("timelineMessage:before", "width")),
-        ("chat-rail-x", rule("timelineMessage:after", "left")),
         ("chat-row-pad", rule("message", "--message-padding-top")),
         ("chat-radius-bubble", var("--corner-radius-medium")),
         ("chat-bubble-pad-y", nth(rule("userMessage", "padding"), 0)),
@@ -23999,10 +24044,6 @@ fn the_conversation_wears_the_extensions_own_measures() {
         (
             "chat-person-pad-top",
             rule("message.stickyHeader", "padding-top"),
-        ),
-        (
-            "chat-person-pad-bottom",
-            rule("message.stickyHeader", "padding-bottom"),
         ),
         ("chat-send-size", rule("sendButton", "width")),
         ("chat-radius-send", rule("sendButton", "border-radius")),
@@ -24028,10 +24069,6 @@ fn the_conversation_wears_the_extensions_own_measures() {
         (
             "chat-copy-size",
             rule("assistantActions copyResponseButton", "width"),
-        ),
-        (
-            "chat-copy-pad",
-            rule("assistantActions copyResponseButton", "padding"),
         ),
         ("chat-radius-small", var("--corner-radius-small")),
         ("chat-radius-composer", var("--corner-radius-large")),
@@ -24096,7 +24133,7 @@ fn the_conversation_wears_the_extensions_own_measures() {
         ),
         ("agent-accent-claude", var("--app-claude-orange")),
         ("agent-send-claude", var("--app-claude-clay-button-orange")),
-        ("chat-send-ink", var("--app-claude-ivory")),
+        ("agent-send-ink-claude", var("--app-claude-ivory")),
     ];
     // A token may name a scale step (`var(--radius-xl)`); it is read at the
     // step's own value, one hop.
