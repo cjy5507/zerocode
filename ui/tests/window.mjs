@@ -196,6 +196,8 @@ import { testLandCheckLetter } from "./land-check-letter.mjs";
 import { testLandBatch } from "./land-batch.mjs";
 import { testConversationAgents, testConversationChipDoors, testConversationFolds, testConversationFont, testConversationKeys, testConversationLinkLookup, testConversationOutsideLinks, testConversationPaths, testConversationScroll, testConversationFoot, testConversationStatus, testConversationTodos, testConversationImages, testConversationCopies, testConversationShelf, testConversationRelease, testConversationSteps, testConversationCodeColours, testConversationStreamWork, testConversationTypingWork } from "./conversation-parity.mjs";
 import { testConversationDiffColours, testConversationSendFace } from "./conversation-diff-colours.mjs";
+import { testConversationCodeNames } from "./conversation-code-names.mjs";
+import { testConversationOutColours } from "./conversation-out-colours.mjs";
 import { measureConversation, standingPids } from "./conversation-perf.mjs";
 import { testConversationRedesign } from "./conversation-redesign.mjs";
 import { testConversationB, testConversationBTail, testConversationWideBlocks } from "./conversation-b.mjs";
@@ -1088,6 +1090,12 @@ suite("conversation-typing-work", ({ browser, origin, ok }) => testConversationT
  * 4.5:1 이상, 단어 강조는 다크에서도 테를 지키고, 줄바꿈의 이어지는 줄은 기호 열 아래로 들지 않는다
  * (t-83721, t-84460). */
 suite("conversation-diff-colours", ({ browser, origin, ok }) => testConversationDiffColours(browser, origin, ok));
+/* 펼친 결과의 코드 색 — 파일을 읽은 결과와 `경로:줄` 검색 결과, diff가 답의 코드와 같은 색을 입고, 프로그램이 찍은
+ * 것은 그대로 한 색으로 선다. 줄 번호 · 두 끝 · 찾기 표시 · 선택은 전과 같다 (2026-12-23). */
+suite("conversation-out-colours", ({ browser, origin, ok }) => testConversationOutColours(browser, origin, ok));
+/* 이름의 색 — 표의 모든 언어에서 부르고 선언한 이름은 함수색, 형식의 이름은 형식색을 입고, 둘레의 글로 알 수 없는
+ * 이름은 흰 채로 남는다. */
+suite("conversation-code-names", ({ browser, origin, ok }) => testConversationCodeNames(browser, origin, ok));
 /* 보내기 단추의 얼굴 — 허가 카드 곁에서는 「먼저 위 질문에 답하세요」로 눌리지 않고, 「확인 후 입력칸 다시 사용」은
  * 단추를 다시 그린다 (t-84460 ①②). */
 suite("conversation-send-face", ({ browser, origin, ok }) => testConversationSendFace(browser, origin, ok));
@@ -14893,6 +14901,29 @@ ok(
       : menuBarIcon.initial.hidden && menuBarIcon.afterToggle.writes.length === 0
   ),
   JSON.stringify(menuBarIcon),
+);
+const quitOnClose = await page.evaluate(async () => {
+  const row = document.getElementById("quit-on-close-row");
+  const field = document.getElementById("quit-on-close");
+  const mac = usesCommandModifier;
+  showSettingsPane("appearance");
+  const initial = { hidden: row.hidden, checked: field.checked };
+  if (mac) field.click();
+  await new Promise((done) => setTimeout(done, 60));
+  return {
+    mac,
+    initial,
+    checked: field.checked,
+    writes: structuredClone(window.__QUIT_ON_CLOSE_WRITES__),
+  };
+});
+ok(
+  "quit-on-close is macOS-only, starts off, and patches immediately",
+  quitOnClose.mac
+    ? !quitOnClose.initial.hidden && !quitOnClose.initial.checked && quitOnClose.checked &&
+      JSON.stringify(quitOnClose.writes) === JSON.stringify([{ enabled: true }])
+    : quitOnClose.initial.hidden && quitOnClose.writes.length === 0,
+  JSON.stringify(quitOnClose),
 );
 await page.evaluate(() => setSettingsOpen(false));
 await page.waitForTimeout(150);
@@ -43848,7 +43879,7 @@ ok("the pop-out raised no errors", popoutFaults.length === 0, popoutFaults.join(
 const bareMachineFaults = [];
 const bareMachinePage = await openPlainWindowPage(browser, origin, {
   viewport: { width: 1280, height: 860 }, faults: bareMachineFaults,
-  prepare: (page) => standBackend(page, { ...BOOT, zo: null, serve: "down", lanes: [] }),
+  prepare: (page) => standBackend(page, { ...BOOT, zo: null, lanes: [] }),
   // `github_status`는 boot 꼬리(ensureGithubStatus)도 부른다 — zo 문이 `return`으로
   // 돌아가면 여기 못 온다. project_catalog은 boot 밖 호출자가 있어 신호가 아니다.
   ready: (page) => page.waitForFunction(() => (window.__COUNTS__?.github_status ?? 0) > 0, null, { timeout: 15000 }),

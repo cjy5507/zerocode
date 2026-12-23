@@ -174,7 +174,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "emulator", setting: "emulatorAction", modes: "off shadow on auto" }),
   Object.freeze({ id: "cover", setting: "jevCover", modes: "off shadow on auto" }),
   Object.freeze({ id: "stall", setting: "stallCause", modes: "off shadow on auto" }),
-  Object.freeze({ id: "loop_verdict", setting: "jevLoopVerdict", modes: "off shadow" }),
   Object.freeze({ id: "placement", setting: "workerPlacement", modes: "off shadow on auto" }),
   Object.freeze({ id: "summon", setting: "summonChoice", modes: "off shadow on auto" }),
   Object.freeze({ id: "summon_difficulty", setting: "summonDifficulty", modes: "off shadow on auto" }),
@@ -186,12 +185,9 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on" }),
   Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on" }),
   Object.freeze({ id: "notify", setting: "jevNotify", modes: "off shadow on auto" }),
-  Object.freeze({ id: "mention_rerank", setting: "jevMentionRerank", modes: "off shadow on auto" }),
   Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
   Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
-  Object.freeze({ id: "patch_review", setting: "jevPatchReview", modes: "off shadow on auto" }),
   Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),
-  Object.freeze({ id: "vault_pairs", setting: "jevVaultPairs", modes: "off shadow on" }),
   Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto" }),
   Object.freeze({ id: "command_guard", setting: "jevCommandGuard", modes: "off shadow on auto" }),
   Object.freeze({ id: "tool_text_guard", setting: "jevToolTextGuard", modes: "off shadow on auto" }),
@@ -312,6 +308,7 @@ const RUST_DEFAULT_DOCUMENT_JSON = String.raw`{
   "source_control_view_mode": "list",
   "show_titlebar_app_name": true,
   "show_menu_bar_icon": true,
+  "quit_on_close": false,
   "minimize_to_tray_on_close": false,
   "compact_worktree_cards": false,
   "second_brain_weekly_review": false,
@@ -652,7 +649,6 @@ const BOOT_BASE = Object.freeze({
   lanes: [],
   worktrees: [],
   recent_projects: [],
-  serve: "down",
   system_locale: "ko",
   window_blur_active: false,
   onboarding: {
@@ -877,7 +873,7 @@ const IDE_THEME_CATALOG = Object.freeze({
 });
 
 const SETTINGS_MUTATION_COMMANDS = new Set([
-  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy",
+  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_quit_on_close", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy",
   "patch_terminal_prefs", "patch_editing_prefs", "patch_update_prefs", "apply_ghostty_import", "set_panel_width",
   "set_notification_preference", "set_finish_notification_mode", "set_browser_home_page", "set_browser_search_engine",
   "patch_browser_link_routing", "patch_browser_user_agents", "set_browser_restore_tabs", "set_browser_default_zoom", "set_browser_open_tabs",
@@ -1431,6 +1427,10 @@ class StatefulBackend {
       case "set_show_menu_bar_icon":
         this.settings.show_menu_bar_icon = args.visible !== false;
         keys = ["show_menu_bar_icon"];
+        break;
+      case "set_quit_on_close":
+        this.settings.quit_on_close = args.enabled === true;
+        keys = ["quit_on_close"];
         break;
       case "set_minimize_to_tray_on_close":
         this.settings.minimize_to_tray_on_close = args.enabled === true;
@@ -4229,7 +4229,7 @@ class StatefulBackend {
       id: seat.id,
       setting: seat.setting,
       registered: !!smart.builtinDecisions?.[seat.id] && !smart.builtinDecisions[seat.id].deleted,
-      registerable: !["custom", "loop_verdict"].includes(seat.id),
+      registerable: seat.id !== "custom",
       mode: seat.id === "custom" || smart.builtinDecisions?.[seat.id]
         ? mode(seat, wordOf(seat)) : "off",
       modes: clone(jevSeatModes(seat)),
@@ -4718,6 +4718,7 @@ const controlValue = async (page, kind) => page.evaluate((name) => {
     chat_list_sidebar: () => document.getElementById("chat-list-sidebar")?.checked,
     titlebar_app_name: () => document.getElementById("show-titlebar-app-name")?.checked,
     menu_bar_icon: () => document.getElementById("show-menu-bar-icon")?.checked,
+    quit_on_close: () => document.getElementById("quit-on-close")?.checked,
     minimize_to_tray: () => document.getElementById("minimize-to-tray-on-close")?.checked,
     workspace_card_layout: () => document.documentElement.dataset.worktreeCardLayout,
     show_git_ignored_files: () => document.getElementById("show-git-ignored-files")?.checked,
@@ -4809,6 +4810,13 @@ const chooseControl = async (page, kind, value) => {
     );
     case "menu_bar_icon": return page.$eval(
       "#show-menu-bar-icon",
+      (field, checked) => {
+        if (field.checked !== checked) field.click();
+      },
+      value,
+    );
+    case "quit_on_close": return page.$eval(
+      "#quit-on-close",
       (field, checked) => {
         if (field.checked !== checked) field.click();
       },
@@ -10849,7 +10857,7 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
         numbers("summon_difficulty", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(12, 53), week: { ...tally(12), applied: 5 } }),
         numbers("notify", { week: refusedForConsent, today: refusedForConsent }),
         // Unregistered: summary rows exist, but unregistered features are omitted.
-        numbers("patch_review", { week: tally(2) }),
+        numbers("command_guard", { week: tally(2) }),
       ],
     };
     const summaryAt = backend.count("A", "jev_summary");
@@ -15203,6 +15211,7 @@ await test("non-default writes become canonical state before the second window b
     ["chat_list_sidebar", "set_chat_list_sidebar", false, "appearance"],
     ["titlebar_app_name", "set_show_titlebar_app_name", false, "appearance"],
     ["menu_bar_icon", "set_show_menu_bar_icon", false, "appearance"],
+    ["quit_on_close", "set_quit_on_close", true, "appearance"],
     ["minimize_to_tray", "set_minimize_to_tray_on_close", true, "appearance"],
     ["workspace_card_layout", "set_compact_worktree_cards", "compact", "appearance"],
     ["show_git_ignored_files", "set_show_git_ignored_files", false, "appearance"],
