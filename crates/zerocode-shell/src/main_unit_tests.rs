@@ -7533,6 +7533,8 @@ fn browser_marks_number_only_what_a_person_could_hit_in_document_order() {
         width: 24.0,
         height: 24.0,
         hit,
+        near: String::new(),
+        near_up: 0,
     };
     // Document order, with an obscured control between two hittable ones.
     let faces = vec![
@@ -7594,6 +7596,8 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         y: 34.0,
         width: 80.0,
         height: 28.0,
+        near: String::new(),
+        near_up: 0,
     };
     let same = BrowserRemeasure {
         found: true,
@@ -7604,6 +7608,7 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         y: 34.0,
         width: 80.0,
         height: 28.0,
+        near: String::new(),
     };
     assert!(
         mark_still_holds(&mark, &same).is_ok(),
@@ -7664,6 +7669,8 @@ fn a_marked_screenshot_badges_the_last_marks_answer() {
         y: 20.0,
         width: 100.0,
         height: 40.0,
+        near: String::new(),
+        near_up: 0,
     }];
     cmd::browser::paint_browser_marks(&mut image, &marks, 1.0);
     let pixel = |x: u32, y: u32| {
@@ -8186,6 +8193,9 @@ fn the_backend_keybinding_registry_matches_the_renderer_defaults() {
         // everywhere else on a file that never changed.
         let spelling = match (*action_id, default) {
             ("terminal.newAgentTab", _) => "chord: darwinOnly(\"mod+alt+t\")".to_string(),
+            ("worktree.jump", _) => {
+                "chord: usesCommandModifier ? \"mod+j\" : \"mod+shift+j\"".to_string()
+            }
             (_, []) => "chord: null".to_string(),
             (_, [chord]) => format!("chord: \"{chord}\""),
             (_, many) => format!(
@@ -14630,94 +14640,82 @@ fn an_env_line_is_parsed_at_the_door_and_refuses_what_it_cannot_read() {
         "a line past the cap was accepted"
     );
 }
-/// Only a logged-OUT verdict marks a row, and only the row it ran as.
+/// Only a reading that says the login is GONE marks its account's row, in
+/// both lists and on every beat.
 ///
-/// A scan that merely failed says nothing about anybody's credentials,
-/// and a snapshot with no owner on it belongs to no row — marking on
-/// either would put "로그인이 만료되었습니다" under an account that is
-/// perfectly fine (1-g15).
+/// A read that merely failed says nothing about anybody's credentials —
+/// marking on it would put "로그인이 만료되었습니다" under an account that is
+/// perfectly fine (1-g15). And the mark is each account's own: read off the
+/// bar's one snapshot it could name only the account in use, while an account
+/// nobody is using, whose CLI could not renew it, looked healthy in the list and
+/// in the bots window.
 #[test]
-fn only_a_logged_out_scan_marks_the_account_it_ran_as() {
-    let snapshot = |status: &str, account: Option<&str>| usage::ProviderUsage {
-        provider: "claude".to_string(),
-        session: None,
-        weekly: None,
-        fable_weekly: None,
-        monthly: None,
-        buckets: None,
-        updated_at: 0,
-        error: None,
-        status: status.to_string(),
-        failure_kind: None,
-        retry_at_ms: None,
-        plan_type: None,
-        reset_credits: None,
-        account: account.map(str::to_string),
-    };
-    let out = snapshot(usage::SIGNED_OUT_STATUS, Some("a2"));
-    assert_eq!(signed_out_account(Some(&out)), Some("a2"));
-    let broke = snapshot("error", Some("a2"));
-    assert_eq!(signed_out_account(Some(&broke)), None);
-    let ok = snapshot("ok", Some("a2"));
-    assert_eq!(signed_out_account(Some(&ok)), None);
-    let nameless = snapshot(usage::SIGNED_OUT_STATUS, None);
-    assert_eq!(signed_out_account(Some(&nameless)), None);
-    assert_eq!(signed_out_account(None), None);
-    // And the row is fed from it rather than from a literal.
-    let reporting = block_after(shipped_backend(), "fn accounts_report(");
-    assert!(
-        reporting.contains("signed_out_account(")
-            && reporting.contains("login_expired: expired.as_deref()"),
-        "the account rows stopped reading the scan's verdict:\n{reporting}"
-    );
+fn only_a_reading_that_says_the_login_is_gone_marks_its_account() {
+    for (status, gone) in [
+        (usage::SIGNED_OUT_STATUS, true),
+        (ACCOUNT_LOGIN_EXPIRED, true),
+        (ACCOUNT_LOGIN_REFUSED, false),
+        (ACCOUNT_READING_INVALID, false),
+        ("error", false),
+        ("ok", false),
+    ] {
+        let reading = claude_reading_failed(status, String::new(), None, None, None);
+        assert_eq!(says_login_is_gone(&reading), gone, "{status}");
+    }
+    for rows in [
+        "fn accounts_report(",
+        "fn codex_accounts_report(",
+        "fn antigravity_accounts_report(",
+        "fn claude_account_usage(",
+        "fn account_usage_report(",
+    ] {
+        assert!(
+            block_after(shipped_backend(), rows).contains(".is_some_and(says_login_is_gone)"),
+            "{rows} marks a login by a rule of its own"
+        );
+    }
 }
 
-/// A pushed account switch reaches every live zo pane exactly once, and
-/// reaches nothing else. A Claude or Codex pane has no such method on its
-/// wire; a session this window is no longer holding a channel for has no
-/// address to reach.
+/// A pushed account switch reaches every live zo exactly once — a lane too,
+/// and a pane whose `/new` moved it on from the session its channel was opened
+/// with — and reaches nothing else. A Claude or Codex pane has no such method
+/// on its wire; a session this window is no longer holding a channel for has
+/// no address to reach.
 #[test]
 fn an_account_switch_reaches_each_live_zo_pane_once_and_no_other_pane() {
-    let session = |id: &str| zerocode_core::ProviderSession {
-        key: zerocode_core::SessionKey::SessionId,
-        id: id.to_string(),
-        transcript_path: None,
-    };
     let kept =
         |addr: &str, bearer: &str| zo_channel_entry(addr.to_string(), Some(bearer.to_string()));
     let channels = HashMap::from([
-        ("zo-one".to_string(), kept("127.0.0.1:41001", "bearer-one")),
-        ("zo-two".to_string(), kept("127.0.0.1:41002", "bearer-two")),
+        ("zo-lane".to_string(), kept("127.0.0.1:41001", "bearer-one")),
+        ("zo-pane".to_string(), kept("127.0.0.1:41002", "bearer-two")),
         (
             "a-claude-pane".to_string(),
             kept("127.0.0.1:41003", "bearer-three"),
         ),
     ]);
-    let pane_sessions: HashMap<TermId, zerocode_core::ProviderSession> = HashMap::from([
-        (1, session("zo-one")),
-        (2, session("zo-two")),
-        // The same pane, reported twice — a restored pane and its
-        // adoption both land here, and the switch must still go out once.
-        (3, session("zo-two")),
-        (4, session("a-claude-pane")),
+    let owners = HashMap::from([
+        (
+            "zo-lane".to_string(),
+            ZoChannelOwner::Lane(LaneId::random()),
+        ),
+        ("zo-pane".to_string(), ZoChannelOwner::Term(2)),
+        ("a-claude-pane".to_string(), ZoChannelOwner::Term(4)),
         // A zo pane whose channel this window no longer holds.
-        (5, session("zo-detached")),
+        ("zo-detached".to_string(), ZoChannelOwner::Term(5)),
     ]);
     let agent_terms: HashMap<TermId, &'static str> = HashMap::from([
-        (1, AgentKind::Zo.slug()),
         (2, AgentKind::Zo.slug()),
-        (3, AgentKind::Zo.slug()),
         (4, AgentKind::Claude.slug()),
         (5, AgentKind::Zo.slug()),
     ]);
 
-    let targets = zo_channel_targets(&channels, &pane_sessions, &agent_terms, None);
+    let targets = zo_channel_targets(&channels, &owners, &agent_terms, None);
 
     assert_eq!(
         targets,
         vec![
-            ("zo-one".to_string(), kept("127.0.0.1:41001", "bearer-one")),
-            ("zo-two".to_string(), kept("127.0.0.1:41002", "bearer-two")),
+            ("zo-lane".to_string(), kept("127.0.0.1:41001", "bearer-one")),
+            ("zo-pane".to_string(), kept("127.0.0.1:41002", "bearer-two")),
         ],
         "the switch went to the wrong panes, or without their own bearers"
     );
@@ -15001,13 +14999,9 @@ mod zo_channel_bearer {
             "session-typed-into-a-shell".to_string(),
             zo_channel_entry(addr, Some(OWN.to_string())),
         )]);
-        let pane_sessions: HashMap<TermId, zerocode_core::ProviderSession> = HashMap::from([(
-            7,
-            zerocode_core::ProviderSession {
-                key: zerocode_core::SessionKey::SessionId,
-                id: "session-typed-into-a-shell".to_string(),
-                transcript_path: None,
-            },
+        let owners = HashMap::from([(
+            "session-typed-into-a-shell".to_string(),
+            ZoChannelOwner::Term(7),
         )]);
         let agent_terms: HashMap<TermId, &'static str> = HashMap::from([(7, AgentKind::Zo.slug())]);
         let window = window();
@@ -15018,7 +15012,7 @@ mod zo_channel_bearer {
             Some(Path::new("/data/runtime/codex")),
         );
 
-        let targets = zo_channel_targets(&channels, &pane_sessions, &agent_terms, Some(&window));
+        let targets = zo_channel_targets(&channels, &owners, &agent_terms, Some(&window));
         let taken = broadcast_auth_reload(&targets, &params, reload_on);
 
         assert_eq!(taken, 1, "the zo typed into a shell refused the switch");
@@ -17112,10 +17106,16 @@ fn a_restored_zo_pane_reopens_its_private_channel() {
     );
     // A Cmd+N lane is a zo launch like any other: it takes the launch env
     // through the one door, or the routers connected in settings are keyless
-    // there while the same model works in a launcher-opened zo tab.
+    // there while the same model works in a launcher-opened zo tab. The chosen
+    // accounts come through theirs, or it runs as the machine's own login.
     assert!(
         lane.contains("hooks::agent_launch_env("),
         "a zo lane opened with Cmd+N gets no router keys (and no agent launch env):\n{lane}"
+    );
+    assert!(
+        lane.contains("account_env_for(") && lane.contains("nothing_chosen("),
+        "a zo lane opened with Cmd+N does not run as the chosen account, or opens signed out \
+         where nobody has chosen one:\n{lane}"
     );
 
     // The socket-pane road is the row's answer (t-3994): the door asks
@@ -24551,6 +24551,13 @@ fn update_prefs_row_defaults_patches_and_normalizes() {
     let mut document = SettingsDocument::default();
     document.update.skipped_version = Some("nope".into());
     assert_eq!(document.normalized().update.skipped_version, None);
+    // The address of a sign-in this window no longer has goes with the write.
+    let retired = SettingsDocument {
+        google_account_email: "dev@example.com".into(),
+        ..SettingsDocument::default()
+    };
+    let written = serde_json::to_value(retired.normalized()).unwrap();
+    assert_eq!(written.get("google_account_email"), None);
 
     let spec = serde_json::to_value(UpdateSpec::default()).unwrap();
     assert_eq!(
@@ -28651,7 +28658,9 @@ pub(crate) mod computer_desktop_wait {
 
     /// Every request that types text as keys carries the keyboard's table —
     /// the helper keeps no numbers of its own and, without it, types no text
-    /// that moves the focus; nothing else carries it.
+    /// that moves the focus; nothing else carries it. It carries the words of
+    /// the person's last step too: a space in the text presses a button the
+    /// keyboard is on.
     #[test]
     fn a_typing_request_carries_the_keyboards_table_and_nothing_else_does() {
         use crate::agent_tools_runtime::call_with_the_persons_last_step;
@@ -28677,8 +28686,13 @@ pub(crate) mod computer_desktop_wait {
                 sent = Some(params);
                 Ok(serde_json::json!({}))
             });
-            let table = sent.expect("called").get(KEYBOARD_GUARD_PARAM).cloned();
+            let sent = sent.expect("called");
+            let table = sent.get(KEYBOARD_GUARD_PARAM).cloned();
             assert_eq!(table, carries.then(keyboard_guard), "{line:?}");
+            assert!(
+                !carries || sent["confirmGuard"]["payment"].is_array(),
+                "{line:?}"
+            );
         }
     }
 
@@ -33684,9 +33698,10 @@ mod dock_launched_usage_probes {
     /// A process of its own because the `PATH` under test is the process's:
     /// this test binary inherited the developer's, which has the real `claude`
     /// on it, and Rust 2024 will not let a threaded test rewrite its own.
-    /// Nothing in the stand-in reaches the network or a real login: its config
-    /// root and its `HOME` are empty directories, so both OAuth reads find no
-    /// credentials and fall through to the terminal road under test.
+    /// Nothing in the stand-in reaches the network or a real login: its `HOME`
+    /// is an empty directory and its config root holds one Codex account, made
+    /// with a key, so both OAuth reads find no token to send and fall through
+    /// to the terminal road under test.
     fn scan_in_a_dock_launched_window(
         provider: &str,
         screen: &str,
@@ -33711,15 +33726,8 @@ mod dock_launched_usage_probes {
                 screen_file.display()
             ),
         );
-        // Codex is asked only once a login is on disk; an empty one has no
-        // token for its OAuth road to send.
-        let codex_home = home.join(".codex");
-        std::fs::create_dir_all(&codex_home).expect("make the Codex home");
-        std::fs::write(
-            codex_home.join(zerocode_core::codex_account::AUTH_FILE),
-            "{}",
-        )
-        .expect("write an empty Codex login");
+        // Codex is asked only once a login is on disk.
+        crate::hooks::tests::select_a_managed_codex_account(&config);
         // The login shell the window asks for its PATH (`shell_path`): the
         // CLI's directory in front of the system's, as an installer leaves it.
         let shell = root.path().join("login-shell");
@@ -37526,6 +37534,59 @@ mod exit_capture {
             &|term| Some(registry.handle(term).is_some()),
         );
         assert_eq!(before.len(), 3);
+    }
+
+    /// A pane keeps the record of its agent after the agent quit, and an
+    /// editor run there reads ESC CR as the end of its insert mode: only an
+    /// agent in front of its pane, and measured to read it, gets a new line.
+    #[test]
+    fn shift_enter_is_a_new_line_only_while_the_agent_itself_is_in_front() {
+        let registry = TerminalRegistry::default();
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let front = |term: TermId, child: Option<bool>, programs: Vec<String>| {
+            registry.insert(
+                term,
+                PtyHandle::new(Front(
+                    Terminal::new(4, 20),
+                    child,
+                    programs,
+                    GroupPrograms::Whole(Vec::new()),
+                    true,
+                )),
+            );
+        };
+        front(3, Some(false), names(&["vim"]));
+        front(4, Some(true), Vec::new());
+        front(8, Some(false), names(&["2.1.232", "versions", "claude"]));
+        front(11, Some(false), Vec::new());
+        front(12, Some(false), Vec::new());
+        let listens = |term: TermId, shell_pane: bool, agent: Option<&str>| {
+            crate::cmd::terminal::composer_listens(&registry, shell_pane, term, agent)
+        };
+        assert_eq!(
+            [
+                (3, true, Some("claude")),
+                (4, true, Some("claude")),
+                (8, true, Some("claude")),
+                (11, true, Some("claude")),
+                (8, true, None),
+            ]
+            .map(|(term, shell_pane, agent)| listens(term, shell_pane, agent)),
+            [false, false, true, false, false],
+            "vim, the shell and a front that names nothing keep their Enter; claude in \
+             front takes the new line; a pane with none recorded does not"
+        );
+        for (agent, reads) in [
+            ("zo", true),
+            ("claude", true),
+            ("codex", true),
+            ("opencode", true),
+            ("grok", true),
+            ("aider", false),
+            ("a-cli-nobody-measured", false),
+        ] {
+            assert_eq!(listens(12, false, Some(agent)), reads, "{agent}");
+        }
     }
 
     /// t-76489 r3 ①, the codex review's first finding of r2: a person ends
@@ -44627,8 +44688,8 @@ mod bot_turns {
             "the routine's record lost why its run failed: {record}"
         );
         assert!(
-            history.contains("(its turn did not run"),
-            "the bots no longer read that the turn did not run: {history}"
+            history.contains("(its turn gave no answer"),
+            "the bots no longer read that the turn gave no answer: {history}"
         );
         assert!(
             log.contains("`bot-a` did not run (account)")
@@ -44803,6 +44864,129 @@ mod bot_turns {
             }),
             ..bot(id, BotProvider::Codex, None, None)
         }
+    }
+
+    /// Whoever is called back hears the reply's own words, or that it stopped
+    /// short; a turn they stopped themselves calls nobody.
+    #[test]
+    fn a_call_back_has_the_replys_words_and_nothing_of_a_stop() {
+        use crate::cmd::bots::{TurnError, ended_words};
+        use zerocode_core::bots::ChannelMessage;
+
+        let line = |kind| ChannelMessage {
+            seq: 2,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-a".to_string(),
+            kind,
+            text: "done".to_string(),
+            reply_to_seq: Some(1),
+            created_at_ms: 1,
+            metrics: None,
+            attachments: None,
+        };
+        assert_eq!(
+            ended_words(Ok(&line(ChannelMessageKind::Bot))),
+            Some((false, Some("done")))
+        );
+        assert_eq!(
+            ended_words(Ok(&line(ChannelMessageKind::RoomResult))),
+            Some((false, None)),
+            "a room's report is a stored record, never words to read out"
+        );
+        assert_eq!(
+            ended_words(Err(&TurnError::from("codex exited".to_string()))),
+            Some((true, None)),
+            "and a failure's own diagnostic is not told"
+        );
+        assert_eq!(ended_words(Err(&TurnError::cancelled())), None);
+    }
+
+    /// A person's message that got no answer keeps why under it, in the room and
+    /// so past a restart. Trying again and failing the same way is the line
+    /// already standing; another reason, another message, a failure after an
+    /// answer or one that did something first is a line of its own.
+    #[test]
+    fn a_message_whose_turn_failed_keeps_one_line_for_each_reason() {
+        use crate::bots_runtime::format_channel_history;
+        use crate::cmd::bots::{TurnError, WireStop, keep_failed_turn};
+        use zerocode_core::bots::{BotTurnErrorKind, BotTurnWork, BotWorkList};
+
+        let root = tempfile::tempdir().expect("temp root");
+        let (config, local) = (root.path().join("config"), root.path().join("local"));
+        std::fs::create_dir_all(&local).expect("the window's local folder");
+        let keep = |trigger: Option<u64>, error: &TurnError| {
+            keep_failed_turn(&config, &local, "ch-main", "bot-a", trigger, error)
+                .expect("the room keeps the line")
+        };
+        let run = TurnError::from("codex exited with status 1".to_string());
+        let unanswered = WireStop::Unanswered.into_turn_error("bot-a");
+        assert_eq!(unanswered.error_kind(), BotTurnErrorKind::Unanswered);
+
+        let first = keep(Some(7), &run);
+        assert_eq!(
+            (first.kind, first.text.as_str(), first.reply_to_seq),
+            (ChannelMessageKind::TurnFailed, "run", Some(7))
+        );
+        assert_eq!(
+            keep(Some(7), &run).seq,
+            first.seq,
+            "the same failure is said once"
+        );
+        let card = keep(Some(7), &unanswered);
+        assert_eq!(
+            (card.text.as_str(), card.reply_to_seq),
+            ("unanswered", Some(7))
+        );
+        assert_ne!(keep(Some(8), &unanswered).seq, card.seq);
+        append_peer_reply(
+            &config,
+            "ch-main",
+            "bot-a",
+            ChannelMessageKind::Bot,
+            "done".to_string(),
+            Some(8),
+        )
+        .expect("an answer");
+        keep(Some(8), &unanswered);
+        // Failing the same way after doing something is news: the line says what.
+        let work = BotTurnWork {
+            commands: BotWorkList {
+                count: 1,
+                shown: vec!["cargo test".to_string()],
+            },
+            ..BotTurnWork::default()
+        };
+        let did = keep(Some(8), &unanswered.clone().with_work(Some(work.clone())));
+        assert_eq!(did.metrics.and_then(|kept| kept.work), Some(work));
+
+        let page = read_channel_page(&config, "ch-main", None, 24).expect("the room reads");
+        let lines: Vec<_> = page
+            .messages
+            .iter()
+            .map(|line| (line.text.as_str(), line.reply_to_seq))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("run", Some(7)),
+                ("unanswered", Some(7)),
+                ("unanswered", Some(8)),
+                ("done", Some(8)),
+                ("unanswered", Some(8)),
+                ("unanswered", Some(8)),
+            ]
+        );
+        let history = format_channel_history(
+            "ch-main",
+            &page.messages[..2],
+            &[bot("bot-a", BotProvider::Codex, None, None)],
+            12_288,
+        );
+        assert!(
+            history.contains("(its turn gave no answer; work it had begun may already be done)")
+                && history.contains("(its turn stopped: the user did not answer"),
+            "the next bots are told something else than what happened: {history}"
+        );
     }
 
     /// An endpoint that did not answer says which host and, for a late one,
@@ -45821,10 +46005,7 @@ mod bot_turns {
                 vec![asking.clone()],
                 vec![(Duration::from_secs(300), PersonReply::Unanswered)],
             );
-            assert_eq!(
-                stopped_by(drive(&wire)),
-                WireStop::CardTimedOut { secs: 300 }
-            );
+            assert_eq!(stopped_by(drive(&wire)), WireStop::Unanswered);
             assert_eq!(wire.interrupts.get(), 1);
 
             let wire = ScriptedWire::new(
@@ -46058,9 +46239,13 @@ mod bot_turns {
 }
 
 mod bots_shared_context {
-    use crate::cmd::bots::{collect_codex_options, collect_providers, collect_zo_oauth_entries};
-    use crate::usage_runtime::{CodexAccountRow, CodexAccountsReport};
+    use crate::cmd::bots::{
+        BotAccountOption, collect_account_options, collect_codex_options, collect_providers,
+        collect_zo_oauth_entries,
+    };
+    use crate::usage_runtime::{AccountRow, AccountsReport, CodexAccountRow, CodexAccountsReport};
     use zerocode_core::bots::{BotProvider, BotWireKind};
+    use zerocode_core::provider_profile::ProfileSummary;
 
     #[test]
     fn codex_options_follow_the_selected_login() {
@@ -46070,13 +46255,13 @@ mod bots_shared_context {
                 label: "Acme".to_string(),
                 email: None,
                 workspace_label: None,
-                added_at: 0,
                 signed_in: true,
                 login_expired: false,
             }],
             active: None,
             system_label: Some("dev@example.com".to_string()),
             system_kind: Some("oauth"),
+            system_home: "~/.codex".to_string(),
             can_add: true,
         };
         let options = collect_codex_options(&report);
@@ -46144,12 +46329,9 @@ mod bots_shared_context {
         assert!(providers.iter().all(|meta| meta.runnable));
     }
 
-    #[test]
-    fn bots_provider_metadata_matches_system_login_rows() {
-        use crate::cmd::bots::collect_account_options;
-        use crate::usage_runtime::{AccountRow, AccountsReport};
-        use zerocode_core::provider_profile::ProfileSummary;
-
+    /// What the bot form offers for one saved login of each provider that has
+    /// them.
+    fn one_saved_login_each(login_expired: bool) -> Vec<BotAccountOption> {
         let claude = AccountsReport {
             accounts: vec![AccountRow {
                 id: "profile-claude".to_string(),
@@ -46161,33 +46343,61 @@ mod bots_shared_context {
                 organization_type: None,
                 plan_display_name: None,
                 pending: None,
-                added_at: 0,
                 signed_in: true,
-                login_expired: false,
+                login_expired,
             }],
             active: None,
+            nothing_chosen: false,
+            system_label: None,
             can_add: true,
             switch_unrecorded: None,
             switched: None,
         };
         let codex = CodexAccountsReport {
-            accounts: vec![],
+            accounts: vec![CodexAccountRow {
+                id: "profile-codex".to_string(),
+                label: String::new(),
+                email: None,
+                workspace_label: None,
+                signed_in: true,
+                login_expired,
+            }],
             active: None,
             system_label: None,
             system_kind: Some("oauth"),
+            system_home: "~/.codex".to_string(),
             can_add: true,
         };
         let antigravity = ProfileSummary {
             id: "profile-antigravity".to_string(),
             email: None,
             label: None,
-            provider_account_id: None,
             signed_in: true,
+            login_expired,
             active: true,
-            created_at: 0,
-            updated_at: 0,
         };
-        let accounts = collect_account_options(&claude, &codex, &[antigravity]);
+        collect_account_options(&claude, &codex, &[antigravity])
+    }
+
+    /// The form offered an Antigravity login that was gone as one to run on:
+    /// the other two providers' rows said so, and its row had no such word.
+    #[test]
+    fn a_saved_login_that_is_gone_is_offered_as_gone_by_every_provider() {
+        for login_expired in [false, true] {
+            let saved: Vec<_> = one_saved_login_each(login_expired)
+                .into_iter()
+                .filter(|option| !option.is_system)
+                .collect();
+            assert_eq!(saved.len(), 3);
+            for option in saved {
+                assert_eq!(option.signed_in, !login_expired, "{:?}", option.provider);
+            }
+        }
+    }
+
+    #[test]
+    fn bots_provider_metadata_matches_system_login_rows() {
+        let accounts = one_saved_login_each(false);
         let providers = collect_providers();
         for meta in providers {
             let rows: Vec<_> = accounts
@@ -48233,7 +48443,7 @@ mod live_account_switch_tests {
     fn account_switch_callers_and_pane_lifecycle_hooks_are_wired() {
         let usage_cmd = include_str!("cmd/usage.rs");
         for fn_sig in [
-            "pub(crate) async fn select_antigravity_account(",
+            "fn antigravity_account_switched(",
             "fn codex_account_switched(",
             "async fn person_switched(",
         ] {
@@ -48243,23 +48453,69 @@ mod live_account_switch_tests {
                 "{fn_sig} must notify live_account_switch::on_account_switched:\n{body}"
             );
         }
-        for fn_sig in [
-            "pub(crate) fn codex_usage(",
-            "pub(crate) async fn select_codex_account(",
-            "pub(crate) fn apply_codex_account_switch(",
+        for (tells, fn_sigs) in [
+            (
+                "codex_account_switched(",
+                [
+                    "pub(crate) fn codex_usage(",
+                    "pub(crate) async fn select_codex_account(",
+                    "pub(crate) fn apply_codex_account_switch(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_account_switched(",
+                [
+                    "fn antigravity_login_saved(",
+                    "pub(crate) async fn select_antigravity_account(",
+                    "pub(crate) fn apply_antigravity_account_switch(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_login_saved(",
+                [
+                    "pub(crate) async fn antigravity_save_current_account(",
+                    "pub(crate) async fn antigravity_login_start(",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            for fn_sig in fn_sigs {
+                let body = block_after(usage_cmd, fn_sig);
+                assert!(
+                    body.contains(tells),
+                    "{fn_sig} must notify {tells}:\n{body}"
+                );
+            }
+        }
+        // A login the person put in the slot is their pick, whichever way it got
+        // there, and the reading kept under its row was of the login before it.
+        for (fn_sig, kept) in [
+            ("fn antigravity_picked(", "write_pick("),
+            (
+                "pub(crate) async fn select_antigravity_account(",
+                "antigravity_picked(",
+            ),
+            ("fn antigravity_login_saved(", "antigravity_picked("),
+            ("fn antigravity_login_saved(", "forget_account_reading("),
+            // The same account signed in again is no switch to the open panes.
+            ("fn antigravity_login_saved(", "if saved.switched {"),
         ] {
             let body = block_after(usage_cmd, fn_sig);
             assert!(
-                body.contains("codex_account_switched("),
-                "{fn_sig} must notify codex_account_switched:\n{body}"
+                body.contains(kept),
+                "{fn_sig} no longer calls {kept}:\n{body}"
             );
         }
-
-        let usage_rt = include_str!("usage_runtime.rs");
-        let apply_agy = block_after(usage_rt, "pub(super) fn apply_antigravity_account_switch(");
+        // Telling the open panes has no time limit, so the bots' slot is let go
+        // before it.
+        let applying = block_after(usage_cmd, "pub(crate) fn apply_antigravity_account_switch(");
         assert!(
-            apply_agy.contains("live_account_switch::on_account_switched("),
-            "apply_antigravity_account_switch must notify live_account_switch::on_account_switched"
+            applying
+                .split_once("drop(turn);")
+                .is_some_and(|(_, after)| after.contains("antigravity_account_switched(")),
+            "a pane that does not answer holds every Antigravity bot:\n{applying}"
         );
 
         let pane_rt = include_str!("pane_runtime.rs");
@@ -48310,25 +48566,17 @@ mod live_account_switch_tests {
         let input_recheck_idx = once_body
             .find("human_input::line_of(term)")
             .expect("relaunch_pane_once must re-check human_input::line_of");
-        let remove_term_idx = once_body
-            .find("state.terminals().remove(&term)")
-            .expect("relaunch_pane_once must remove old terminal");
+        let swap_idx = once_body
+            .find("swap_program(")
+            .expect("relaunch_pane_once must end the old program");
         assert!(
-            input_recheck_idx < remove_term_idx,
-            "human_input::line_of must be checked before removing old terminal"
+            input_recheck_idx < swap_idx,
+            "human_input::line_of must be checked before ending the old program"
         );
         assert!(
             live_src.contains("forget_term_state(")
                 && live_src.contains("announce_retired_terminal("),
             "live_account_switch.rs must retire failed relaunches cleanly"
-        );
-
-        let usage_rt = include_str!("usage_runtime.rs");
-        let auto_report = block_after(usage_rt, "pub(super) fn antigravity_account_usage_report(");
-        assert!(
-            auto_report.contains("live_account_switch::on_account_switched(")
-                && !auto_report.contains("announce_google_login("),
-            "Google auto-switch must route through live_account_switch::on_account_switched"
         );
 
         let wire_src = include_str!("wire_runtime.rs");
@@ -48350,6 +48598,175 @@ mod live_account_switch_tests {
                 && reload_body.contains("apply_mode("),
             "reload_claude_session must guard switching, reuse spawn_and_handshake_wire, and reapply mode"
         );
+    }
+
+    /// The pane every program below is swapped in.
+    #[cfg(unix)]
+    const SWAPPED: TermId = 9_800_100;
+
+    /// A pane of the window's own pty layer running `script`, once every
+    /// word of `said` is on its screen, and that screen.
+    #[cfg(unix)]
+    fn pane_running(script: &str, said: &[&str]) -> (zerocode_pty::PtyLane, String) {
+        let args = ["-c".to_string(), script.to_string()];
+        let mut lane = zerocode_pty::PtyLane::spawn("/bin/sh", &args, None, &[], 24, 80)
+            .expect("the pane's program");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            lane.pump();
+            let screen = lane.terminal().grid().visible_text();
+            if said.iter().all(|word| screen.contains(word)) {
+                return (lane, screen);
+            }
+            assert!(std::time::Instant::now() < until, "never ready: {screen}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Swap `old` for a second program in one pane, the way an account switch
+    /// does: the second starts only once nothing of the first is left, and
+    /// the pane holds it afterwards.
+    #[cfg(unix)]
+    fn goes_on_in_its_pane(old: zerocode_pty::PtyLane) {
+        let root = tempfile::tempdir().expect("journal root");
+        let journal = crate::durable_lifecycle::terminal::tests::journal(root.path());
+        let terminals = crate::terminal_registry::TerminalRegistry::default();
+        let old_group = old.pid().expect("the old program's pid");
+        terminals.insert(SWAPPED, old.into());
+        let started = crate::live_account_switch::swap_program(
+            &terminals,
+            Some((&journal, "test-epoch")),
+            SWAPPED,
+            "echo ready; exec sleep 600",
+            |script| {
+                assert!(
+                    !crate::codex_queue::process_group_exists(old_group),
+                    "the next program started beside the old one"
+                );
+                let (next, _) = pane_running(script, &["ready"]);
+                let pid = next.pid();
+                terminals.insert(SWAPPED, next.into());
+                Ok(pid)
+            },
+        )
+        .expect("the conversation goes on in the same pane");
+        let held = terminals.handle(SWAPPED).expect("the pane still stands");
+        let mut pty = crate::terminal_registry::lock_pty(&held);
+        assert_eq!(zerocode_lane::PtyTransport::pid(&*pty), started);
+        zerocode_lane::PtyTransport::kill(&mut *pty).expect("end the test's own program");
+    }
+
+    /// 2026-12-23: Claude Code takes 0.5 to 1.0 s to leave on a hang-up, and
+    /// all four panes of an account switch were closed instead of moved.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_outlasts_the_hang_up_is_followed_in_the_same_pane() {
+        let script = r#"exec perl -e '$SIG{HUP} = "IGNORE"; $| = 1; print "ready\n"; sleep 600'"#;
+        goes_on_in_its_pane(pane_running(script, &["ready"]).0);
+    }
+
+    /// The CLI leaves and a helper it kept in its own group does not. The
+    /// helper is ended; a server put in a group of its own is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_left_in_the_group_is_ended_and_the_pane_goes_on() {
+        let script = r#"perl -e '$SIG{HUP} = "IGNORE"; setpgrp(0, 0); $| = 1; print "away=", $$, ";\n"; sleep 600' &
+            perl -e '$SIG{HUP} = "IGNORE"; $| = 1; print "ready\n"; sleep 600' &
+            exec sleep 600"#;
+        let (old, screen) = pane_running(script, &["ready", ";"]);
+        let away: libc::pid_t = screen
+            .split_once("away=")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .and_then(|(pid, _)| pid.parse().ok())
+            .expect("the detached server's pid");
+        goes_on_in_its_pane(old);
+        // SAFETY: the detached server this test started, by its own pid.
+        let stood = unsafe { libc::kill(away, libc::SIGKILL) } == 0;
+        assert!(stood, "a server outside the pane's group was ended");
+    }
+
+    /// An old program that will not end, or takes no signal, is never joined
+    /// by a second one; one that was never signalled keeps its pane.
+    #[test]
+    fn nothing_starts_beside_a_program_that_did_not_end() {
+        use crate::durable_lifecycle::terminal::tests::{journal, program};
+        use crate::live_account_switch::Unswapped;
+        let refused = |stays_alive: bool, refused: bool, journalled: bool| {
+            let root = tempfile::tempdir().expect("journal root");
+            let journal = journal(root.path());
+            let (pty, control) = program(&journal);
+            {
+                let mut control = control.lock().unwrap();
+                (control.stays_alive, control.refused) = (stays_alive, refused);
+            }
+            let terminals = crate::terminal_registry::TerminalRegistry::default();
+            terminals.insert(7, pty);
+            let out = crate::live_account_switch::swap_program(
+                &terminals,
+                journalled.then_some((&journal, "test-epoch")),
+                7,
+                (),
+                |()| -> Result<(), String> { panic!("a second program was started") },
+            );
+            assert!(terminals.contains_key(&7), "the pane's program was let go");
+            out.expect_err("the old program still stands")
+        };
+        std::thread::scope(|all| {
+            let lingering = all.spawn(|| refused(true, false, true));
+            assert!(matches!(refused(false, true, true), Unswapped::Lingers(_)));
+            assert!(matches!(
+                refused(false, false, false),
+                Unswapped::Stands((), _)
+            ));
+            assert!(matches!(lingering.join().unwrap(), Unswapped::Lingers(_)));
+        });
+    }
+
+    /// The next program's refusal reaches the caller, which says it.
+    #[test]
+    fn a_next_program_that_does_not_start_says_why() {
+        use crate::durable_lifecycle::terminal::tests::{journal, program};
+        let root = tempfile::tempdir().expect("journal root");
+        let journal = journal(root.path());
+        let terminals = crate::terminal_registry::TerminalRegistry::default();
+        terminals.insert(7, program(&journal).0);
+        let out = crate::live_account_switch::swap_program(
+            &terminals,
+            Some((&journal, "test-epoch")),
+            7,
+            (),
+            |()| -> Result<(), String> { Err("no such program".to_string()) },
+        );
+        assert!(
+            matches!(out, Err(crate::live_account_switch::Unswapped::NotStarted(why)) if why == "no such program")
+        );
+        assert!(!terminals.contains_key(&7));
+    }
+
+    /// A conversation whose old program was not seen to leave opens nowhere
+    /// until it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_stays_shut_while_its_old_program_stands() {
+        use crate::live_account_switch::{hold_until_gone, still_held};
+        let (mut old, _) = pane_running("echo ready; exec sleep 600", &["ready"]);
+        let group = old.pid().expect("the old program's pid");
+        hold_until_gone(
+            "t-203808-held",
+            crate::agent_teams::ExitWitness {
+                group,
+                started: crate::resource_usage::process_start_identity(group).ok(),
+            },
+        );
+        assert!(still_held("t-203808-held"));
+        assert!(!still_held("t-203808-other"));
+        old.kill().expect("end the test's own program");
+        assert!(crate::cmd::wait_process_group_gone(
+            group,
+            crate::cmd::HAND_OVER_EXIT_WAIT,
+            crate::cmd::HAND_OVER_EXIT_POLL,
+        ));
+        assert!(!still_held("t-203808-held"));
     }
 
     #[test]

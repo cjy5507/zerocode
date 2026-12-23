@@ -2535,9 +2535,7 @@ const worktreeChildren = new Map();
  *
  * A project is a window. Opening another one starts another window rather
  * than re-pointing this one, because this window's session server is keyed to
- * its project root and every lane on screen is attached to that server —
- * moving the root under them would leave live lanes talking about a project
- * nobody has open.
+ * its project root.
  *
  * One row, not a list: a list of projects needs somewhere to remember them
  * between runs, and there is no settings store yet. The row is here anyway
@@ -2570,9 +2568,9 @@ function paintProjectName(name) {
  *              `restoreActiveWorktreeTab` shows them again on return. A live
  *              claude or codex keeps working, unseen, and its board card
  *              stays (`pane_agents` is term-keyed).
- *   lanes      the ROWS go (`removeLane`); their sessions live in the
- *              window's `zo serve` and are reattached later. A permission
- *              prompt one of them was showing is withdrawn with the row.
+ *   lanes      the ROWS go (`removeLane`); their processes are not closed.
+ *              A permission prompt one of them was showing is withdrawn with
+ *              the row.
  *   documents  closed, asking about unsaved text first (`letGoOfDocuments`).
  *   nothing    is relaunched or re-rooted; only REMOVING a project ends its
  *              shells (`removeProjectFromList`).
@@ -2665,9 +2663,8 @@ async function switchProject(path) {
   handFoldedProjects.delete(root);
   sidebarHiddenProjects.delete(root);
   // The lane ROWS go — they hang under worktree rows the sidebar is about to
-  // stop naming — but their sessions live in the window's `zo serve` and
-  // survive to be reattached (ADR-0003: 창을 닫으면 PTY만 죽고 세션은 서버에
-  // 남는다). Terminal tabs are deliberately not walked here at all.
+  // stop naming — and their processes are not closed here. Terminal tabs are
+  // deliberately not walked here at all.
   for (const id of [...lanes.keys()]) removeLane(id);
   // Pairs, and the file panel walks them with `for…of` — emptying them to an
   // object takes the tree down on the very next paint, which is the paint
@@ -9404,6 +9401,23 @@ function writeTextContent(node, value) {
  * 쓰기라, 조용한 폴이 기록을 남긴다(t-6588 데스크에서 잰 것). */
 function writeDisabled(node, disabled) {
   if (node.disabled !== disabled) node.disabled = disabled;
+}
+
+/* A class that is set only when it changes — a poll that brings nothing must
+ * leave the DOM untouched, and a same-value toggle still records a mutation. */
+function writeClass(node, name, on) {
+  if (node.classList.contains(name) !== on) node.classList.toggle(name, on);
+}
+
+function writeHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+
+function deskElement(tag, className, text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
 }
 
 function reconcileElementOrder(host, wanted) {

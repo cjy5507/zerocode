@@ -2632,8 +2632,6 @@ pub(super) struct SettingsDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) sftp_bookmarks: Vec<sftp_runtime::Location>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) remote_servers: Vec<remote_servers::RemoteServerEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) ssh_targets: Vec<ssh_store::SshTarget>,
     /// `~/.ssh/config` aliases somebody deleted. It rides here rather than in
     /// a file of its own for the same reason the targets do, and it is the
@@ -2664,12 +2662,9 @@ pub(super) struct SettingsDocument {
     /// change; the rule that reads it never looks at the graph's size.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) second_brain_explore: BTreeMap<String, String>,
-    /// Who this machine's Google login belongs to, read once at sign-in.
-    ///
-    /// The TOKENS are never here — they live in the file zo owns
-    /// (`google_login`). This is the name a card shows, cached because the
-    /// only place it can be read from is a network endpoint and the card
-    /// repaints on every settings open.
+    /// The address a retired card showed (v1.1.226), read by nobody since.
+    /// [`Self::normalized`] empties it, so the next write takes the address out
+    /// of a file that has it: a key this type does not know would be kept.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) google_account_email: String,
 }
@@ -2824,7 +2819,6 @@ impl Default for SettingsDocument {
             ssh_hosts: Vec::new(),
             remote_workspaces: Vec::new(),
             sftp_bookmarks: Vec::new(),
-            remote_servers: Vec::new(),
             ssh_targets: Vec::new(),
             deleted_ssh_config_aliases: Vec::new(),
             second_brain_vault: String::new(),
@@ -2985,12 +2979,11 @@ impl SettingsDocument {
         self.ssh_hosts = ssh_hosts::normalize_entries(self.ssh_hosts);
         self.remote_workspaces =
             remote_workspaces::normalize_entries(self.remote_workspaces, &self.ssh_hosts);
-        self.remote_servers = remote_servers::normalize_entries(self.remote_servers);
         self.ssh_targets = ssh_store::normalize_entries(self.ssh_targets);
         self.deleted_ssh_config_aliases =
             ssh_store::normalize_aliases(self.deleted_ssh_config_aliases);
         self.second_brain_vault = self.second_brain_vault.trim().to_string();
-        self.google_account_email = self.google_account_email.trim().to_string();
+        self.google_account_email.clear();
         self
     }
 }
@@ -3921,129 +3914,6 @@ pub(super) fn remove_remote_workspace_transaction(
         &snapshot.document.ssh_hosts,
     );
     Ok((snapshot, report))
-}
-
-pub(super) fn remote_servers_report(
-    repository: &settings::SettingsRepository,
-    service: &remote_servers::RemoteServerService,
-) -> remote_servers::RemoteServersReport {
-    let snapshot = load_settings_resilient(repository);
-    service.report(&snapshot.document.remote_servers)
-}
-
-pub(super) fn optional_remote_server_token(
-    service: &remote_servers::RemoteServerService,
-    id: uuid::Uuid,
-) -> Result<Option<Zeroizing<String>>, String> {
-    match service.token(id) {
-        Ok(token) => Ok(Some(token)),
-        Err(remote_servers::RemoteServerError::TokenRequired) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-pub(super) fn restore_remote_server_token(
-    service: &remote_servers::RemoteServerService,
-    id: uuid::Uuid,
-    previous: Option<Zeroizing<String>>,
-) -> Result<(), String> {
-    match previous {
-        Some(token) => service.store_token(id, token),
-        None => service.delete_token(id),
-    }
-    .map_err(|_| "remote server credential rollback failed".to_string())
-}
-
-pub(super) fn verify_remote_server(
-    entry: &remote_servers::RemoteServerEntry,
-    token: &str,
-) -> Result<(), String> {
-    match zerocode_lane::probe_session_server(entry.endpoint(), token) {
-        ServeProbe::Ready => Ok(()),
-        ServeProbe::NotListening => {
-            Err("remote server is not listening through the loopback tunnel".to_string())
-        }
-        ServeProbe::NotSessionServer => {
-            Err("tunnel endpoint is not a ZeroCode session server".to_string())
-        }
-        ServeProbe::Unauthorized => Err("remote server rejected the access token".to_string()),
-    }
-}
-
-pub(super) fn save_remote_server_transaction(
-    repository: &settings::SettingsRepository,
-    service: &remote_servers::RemoteServerService,
-    input: remote_servers::RemoteServerInput,
-) -> Result<(SettingsSnapshot, remote_servers::RemoteServersReport), String> {
-    let prepared = input.prepare().map_err(|error| error.to_string())?;
-    let id = prepared.entry.id();
-    let current = load_settings_resilient(repository);
-    if prepared.update {
-        remote_servers::find_entry(&current.document.remote_servers, id)
-            .map_err(|error| error.to_string())?;
-    }
-    verify_remote_server(&prepared.entry, prepared.token.as_str())?;
-
-    let previous = optional_remote_server_token(service, id)?;
-    service
-        .store_token(id, prepared.token)
-        .map_err(|error| error.to_string())?;
-    let entry = prepared.entry;
-    let update = prepared.update;
-    let snapshot = match mutate_settings(repository, move |document| {
-        remote_servers::upsert_entry(&mut document.remote_servers, entry, update)
-            .map_err(|error| error.to_string())
-    }) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            restore_remote_server_token(service, id, previous)?;
-            return Err(error);
-        }
-    };
-    let report = service.report(&snapshot.document.remote_servers);
-    Ok((snapshot, report))
-}
-
-pub(super) fn remove_remote_server_transaction(
-    repository: &settings::SettingsRepository,
-    service: &remote_servers::RemoteServerService,
-    id: &str,
-) -> Result<(SettingsSnapshot, remote_servers::RemoteServersReport), String> {
-    let id = remote_servers::parse_id(id).map_err(|error| error.to_string())?;
-    let current = load_settings_resilient(repository);
-    remote_servers::find_entry(&current.document.remote_servers, id)
-        .map_err(|error| error.to_string())?;
-    let previous = optional_remote_server_token(service, id)?;
-    service
-        .delete_token(id)
-        .map_err(|error| error.to_string())?;
-    let snapshot = match mutate_settings(repository, move |document| {
-        remote_servers::remove_entry(&mut document.remote_servers, id)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            restore_remote_server_token(service, id, previous)?;
-            return Err(error);
-        }
-    };
-    let report = service.report(&snapshot.document.remote_servers);
-    Ok((snapshot, report))
-}
-
-pub(super) fn remote_server_connection_material(
-    repository: &settings::SettingsRepository,
-    service: &remote_servers::RemoteServerService,
-    id: &str,
-) -> Result<(remote_servers::RemoteServerEntry, Zeroizing<String>), String> {
-    let id = remote_servers::parse_id(id).map_err(|error| error.to_string())?;
-    let snapshot = load_settings_resilient(repository);
-    let entry = remote_servers::find_entry(&snapshot.document.remote_servers, id)
-        .map_err(|error| error.to_string())?
-        .clone();
-    let token = service.token(id).map_err(|error| error.to_string())?;
-    Ok((entry, token))
 }
 
 /// Opens the credential modal and waits — [`ssh_prompt::CREDENTIAL_TIMEOUT`]

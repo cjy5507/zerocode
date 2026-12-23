@@ -2,6 +2,7 @@ import { endRun } from "./end-run.mjs";
 import { runShards, shardCount } from "./window-shards.mjs";
 import "./scm-notices.mjs";
 import "./mail-waiting.mjs";
+import "./account-switch-lost.mjs";
 import "./prompt-parked.mjs";
 import { BOOT, launchWindowBrowser, pollers, POLLER_COMMANDS, PRIMARY_EVENT, standBackend, createWindowServer, openWindowTestPage, openPlainWindowPage, WINDOW_MOTION_REST, foldConversations, recordBootPhases, waitBootSettled } from "./window-boot.mjs";
 import { createRunner } from "./window-runner.mjs";
@@ -41,6 +42,7 @@ import { testPaletteRecent } from "./palette-recent.mjs";
 import { testPaletteFolder } from "./palette-folder.mjs";
 import { testCreateFlow } from "./create-flow.mjs";
 import { testDesignSystem } from "./design-system.mjs";
+import { testAccountCards } from "./account-cards.mjs";
 import { testAccountSwitch } from "./account-switch.mjs";
 import { testToastClearOfDrawer } from "./toast-clear-of-drawer.mjs";
 import { testSkillsPickers } from "./skills-pickers.mjs";
@@ -731,6 +733,7 @@ suite("usage-refresh", async ({ browser, origin, ok }) => {
  * the bar names the missing login (t-70039). */
 suite("usage-google-login", ({ browser, origin, ok }) => testUsageGoogleLogin(browser, origin, standBackend, ok));
 suite("terminal-door", ({ browser, origin, ok }) => testTerminalDoor(browser, origin, standBackend, ok));
+suite("account-cards", ({ browser, origin, ok }) => testAccountCards(browser, origin, standBackend, ok));
 suite("account-switch", ({ browser, origin, ok }) => testAccountSwitch(browser, origin, standBackend, ok));
 suite("inbox", ({ browser, origin, ok }) => testInbox(browser, origin, standBackend, ok));
 suite("palette-recent", ({ browser, origin, ok }) => testPaletteRecent(browser, origin, standBackend, ok));
@@ -6467,6 +6470,17 @@ const macOption = await macOptionPage.evaluate(async () => {
     functionKey: strikeKey("F2"),
   };
 
+  const strikeEnter = (mode, category, extra) => {
+    termPrefs = { ...termPrefs, mac_option_as_alt: mode };
+    terminalKeyboardLayoutCategory = category;
+    return strikeKey("Enter", extra);
+  };
+  seen.newLine = {
+    optionOff: strikeEnter("false", "us", { altKey: true }),
+    optionAutoNonUs: strikeEnter("auto", "non_us", { altKey: true }),
+    shift: strikeKey("Enter", { shiftKey: true }),
+  };
+
   delete window.__ANSWER__.term_key;
   delete window.__ANSWER__.term_text;
   for (const listener of window.__LISTENERS__["term:exited"] ?? []) {
@@ -6487,6 +6501,16 @@ ok(
     isAltE(macOption.rightChosen) && isComposedE(macOption.rightComposesLeft) &&
     isComposedE(macOption.off),
   JSON.stringify(macOption),
+);
+// Enter composes no character, so the Option mode has nothing to keep for it.
+const newLinePress = (seen, held) => seen.length === 1 && seen[0].key === "Enter" &&
+  seen[0][held] === true;
+ok(
+  "Option+Enter is Alt+Enter where Option composes, and Shift+Enter keeps its Shift",
+  newLinePress(macOption.newLine.optionOff, "alt") &&
+    newLinePress(macOption.newLine.optionAutoNonUs, "alt") &&
+    newLinePress(macOption.newLine.shift, "shift"),
+  JSON.stringify(macOption.newLine),
 );
 ok(
   "Option+B/F/D keep readline Meta gestures, and blur clears a latched Option side",
@@ -29059,7 +29083,7 @@ const accountList = await page.evaluate(async () => {
   ];
   setSettingsOpen(true);
   showSettingsPane("agents");
-  await refreshClaudeAccounts();
+  await refreshAccounts(accountProvider("claude"));
   await new Promise((done) => setTimeout(done, 60));
   const all = [...document.querySelectorAll("#account-list .account-row")].map((one) => ({
     who: one.querySelector(".agent-row-name").textContent,
@@ -29079,11 +29103,11 @@ const accountList = await page.evaluate(async () => {
     // read on its own and the count below still counts only them.
     system: all[0],
     rows: all.slice(1),
-    expectSystem: t("settings.accounts.systemDefault", "시스템 기본값"),
+    expectSystem: t("settings.accounts.ownLogin", "이 기계의 로그인"),
     count: document.getElementById("account-count").textContent,
     note: document.getElementById("account-note").textContent,
-    expectHint: t("settings.accounts.hint", "고른 계정의 자격 증명으로 claude가 실행됩니다."),
-    expectOut: t("settings.accounts.signedOut", "자격 증명이 없습니다 — 지우고 다시 추가하세요"),
+    expectHint: t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다.", { program: "claude" }),
+    expectOut: t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요"),
     expectExpired: t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
   };
 });
@@ -29231,18 +29255,18 @@ const accountAdd = await page.evaluate(async () => {
   const seen = {};
   // No claude: no button, and the note says why rather than leaving a dead one.
   window.__ACCOUNTS__ = { accounts: [], can_add: false };
-  await refreshClaudeAccounts();
+  await refreshAccounts(accountProvider("claude"));
   seen.noClaude = { off: add.disabled, note: document.getElementById("account-note").textContent };
   seen.expectNoClaude = t(
-    "settings.accounts.noClaude", "claude를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
+    "settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: "claude" });
   // An empty list on a machine that CAN add says the login already in use keeps
   // working — an empty section otherwise reads as broken.
   window.__ACCOUNTS__ = { accounts: [], can_add: true };
-  await refreshClaudeAccounts();
+  await refreshAccounts(accountProvider("claude"));
   seen.empty = { off: add.disabled, note: document.getElementById("account-note").textContent };
   seen.expectEmpty = t(
     "settings.accounts.none",
-    "추가된 계정이 없습니다. 지금까지 쓰던 로그인이 그대로 쓰입니다.");
+    "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   // A login in flight: the button says so, and a second click starts nothing.
   window.__ADD_CALLS__ = 0;
   let release = null;
@@ -32292,7 +32316,7 @@ const codexAlarm = await page.evaluate(async () => {
   window.__CODEX_VERDICTS__ = [];
   setSettingsOpen(true);
   showSettingsPane("agents");
-  await refreshCodexAccounts();
+  await refreshAccounts(accountProvider("codex"));
   await new Promise((done) => setTimeout(done, 60));
   const all = [...document.querySelectorAll("#codex-account-list .account-row")].map((one) => ({
     alarmed: one.classList.contains("is-alarmed"),
@@ -32334,6 +32358,7 @@ const codexAccounts = await page.evaluate(async () => {
     active: "c2",
     system_label: "home@example.com",
     system_kind: "oauth",
+    system_home: "~/.codex",
     accounts: [
       { id: "c1", label: "one@example.com · Work", email: "one@example.com",
         workspace_label: "Work", added_at: 1, signed_in: true },
@@ -32345,7 +32370,7 @@ const codexAccounts = await page.evaluate(async () => {
   };
   setSettingsOpen(true);
   showSettingsPane("agents");
-  await refreshCodexAccounts();
+  await refreshAccounts(accountProvider("codex"));
   const read = () =>
     [...document.querySelectorAll("#codex-account-list .account-row")].map((one) => ({
       who: one.querySelector(".agent-row-name").textContent,
@@ -32359,10 +32384,13 @@ const codexAccounts = await page.evaluate(async () => {
     rows,
     count: document.getElementById("codex-account-count").textContent,
     note: document.getElementById("codex-account-note").textContent,
-    expectHint: t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다."),
+    expectHint: [
+      t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다.", { program: "codex" }),
+      t("settings.codexAccounts.stays", "저장한 계정과 「이 기계의 로그인」 사이를 바꾸면 열려 있는 codex 판은 그대로일 수 있습니다."),
+    ].join(" "),
     // The machine's own login leads the list, is named, and cannot be removed
     // — it is not ours to delete.
-    systemFirst: rows[0]?.who === t("settings.codexAccounts.system", "이 기계의 로그인"),
+    systemFirst: rows[0]?.who === t("settings.accounts.ownLogin", "이 기계의 로그인"),
     systemNamed: document.querySelector("#codex-account-list .agent-row-cmd")?.textContent,
     systemUndroppable: rows[0]?.canDrop === false,
     keyRowNamed: rows[3]?.who,

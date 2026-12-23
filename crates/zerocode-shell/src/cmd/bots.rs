@@ -15,18 +15,20 @@ use zerocode_core::bots::relay::{independent_research_plan, personal_view_input}
 use zerocode_core::bots::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
     BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
-    BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind, ChannelUsageRollup,
-    ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
-    MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemberState, MemoryDocument,
-    QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomMode, RoomResult, RosterMember,
-    RoutineRecord, RoutineSpec, TurnFailure, TurnHand, build_compact_member_roster_with_hints,
-    chair_triage_input, classify_chair_triage_reply, compile_turn_context_for_session,
-    delegation_input, delegation_ledger, delegation_member_kind, delegation_outcomes,
-    delegation_split_input, discussion_input, discussion_reply, fnv1a_bytes, is_pass_reply,
-    parallel_opening_input, parse_delegation_plan, rebuttal_input, select_rebuttal_speakers,
+    BotTurnWork, BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind,
+    ChannelUsageRollup, ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN,
+    MAX_BOT_NAME_LEN, MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemberState,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomMode, RoomResult,
+    RosterMember, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
+    build_compact_member_roster_with_hints, chair_triage_input, classify_chair_triage_reply,
+    compile_turn_context_for_session, delegation_input, delegation_ledger, delegation_member_kind,
+    delegation_outcomes, delegation_split_input, discussion_input, discussion_reply, fnv1a_bytes,
+    is_pass_reply, parallel_opening_input, parse_delegation_plan, rebuttal_input,
+    select_rebuttal_speakers,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
+use zerocode_core::notify::Ring;
 use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
 use zeroize::Zeroizing;
 
@@ -55,8 +57,8 @@ use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::explain_door::{budget_token, refused_token, why};
 use crate::launch_budget_door::{Budgeted, Launch, run_budgeted};
+use crate::notify_call::notify_bot;
 use crate::scm_runtime::OnceFailure;
-use crate::settings_runtime::SettingsDocument;
 use crate::*;
 
 pub(crate) const BOTS_WINDOW_LABEL: &str = "bots";
@@ -651,6 +653,35 @@ pub(crate) fn emit_bots_accounts_changed(app: &AppHandle) {
     let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_ACCOUNTS_CHANGED_EVENT, ());
 }
 
+/// One saved login as the bot form offers it. `ids` are its provider's, for a
+/// short name no other of them wears; a login that is gone is offered as gone.
+fn saved_login_option(
+    provider: BotProvider,
+    id: &str,
+    ids: &[&str],
+    label: &str,
+    signed_in: bool,
+    active: bool,
+    auth_kind: &str,
+) -> BotAccountOption {
+    let short_id = short_profile_id(id, ids);
+    BotAccountOption {
+        provider,
+        id: id.to_string(),
+        label: if label.trim().is_empty() {
+            short_id.clone()
+        } else {
+            label.to_string()
+        },
+        short_id,
+        signed_in,
+        active,
+        is_system: false,
+        home_label: None,
+        auth_kind: Some(auth_kind.to_string()),
+    }
+}
+
 pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccountOption> {
     let mut options = Vec::new();
     if provider_reports_system_login(BotProvider::Codex)
@@ -667,29 +698,21 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
             signed_in: true,
             active: codex.active.is_none(),
             is_system: true,
-            home_label: Some(format!("~/{}", crate::codex_accounts::SYSTEM_HOME_DIR)),
+            home_label: Some(crate::codex_accounts::system_home_label()),
             auth_kind: codex.system_kind.map(str::to_string),
         });
     }
     let ids: Vec<&str> = codex.accounts.iter().map(|a| a.id.as_str()).collect();
     options.extend(codex.accounts.iter().map(|acc| {
-        let short_id = short_profile_id(&acc.id, &ids);
-        let label = if acc.label.trim().is_empty() {
-            short_id.clone()
-        } else {
-            acc.label.clone()
-        };
-        BotAccountOption {
-            provider: BotProvider::Codex,
-            id: acc.id.clone(),
-            short_id,
-            label,
-            signed_in: acc.signed_in && !acc.login_expired,
-            active: codex.active.as_deref() == Some(acc.id.as_str()),
-            is_system: false,
-            home_label: None,
-            auth_kind: Some("oauth".to_string()),
-        }
+        saved_login_option(
+            BotProvider::Codex,
+            &acc.id,
+            &ids,
+            &acc.label,
+            acc.signed_in && !acc.login_expired,
+            codex.active.as_deref() == Some(acc.id.as_str()),
+            "oauth",
+        )
     }));
     options
 }
@@ -700,13 +723,8 @@ fn collect_accounts(
     settings: &SettingsDocument,
 ) -> Vec<BotAccountOption> {
     let claude = crate::usage_runtime::accounts_report(config, local);
-    let codex = crate::usage_runtime::codex_accounts_report(config);
-    let antigravity = crate::antigravity_accounts::report(
-        config,
-        agent_program("antigravity").is_some(),
-        settings.antigravity_usage_enabled,
-        settings.antigravity_autoswitch_mode.word(),
-    );
+    let codex = crate::usage_runtime::codex_accounts_report(config, local);
+    let antigravity = crate::usage_runtime::antigravity_accounts_report(config, local, settings);
     collect_account_options(&claude, &codex, &antigravity.accounts)
 }
 
@@ -715,50 +733,37 @@ pub(crate) fn collect_account_options(
     codex: &CodexAccountsReport,
     antigravity: &[ProfileSummary],
 ) -> Vec<BotAccountOption> {
-    let mut out = Vec::new();
-    let claude_ids: Vec<&str> = claude.accounts.iter().map(|a| a.id.as_str()).collect();
-    for acc in &claude.accounts {
-        let label = if acc.label.trim().is_empty() {
-            short_profile_id(&acc.id, &claude_ids)
-        } else {
-            acc.label.clone()
-        };
-        out.push(BotAccountOption {
-            provider: BotProvider::Claude,
-            id: acc.id.clone(),
-            short_id: short_profile_id(&acc.id, &claude_ids),
-            label,
-            signed_in: acc.signed_in && !acc.login_expired,
-            active: claude.active.as_deref() == Some(acc.id.as_str()),
-            is_system: false,
-            home_label: None,
-            auth_kind: Some("oauth".to_string()),
-        });
-    }
+    let ids: Vec<&str> = claude.accounts.iter().map(|a| a.id.as_str()).collect();
+    let mut out: Vec<_> = claude
+        .accounts
+        .iter()
+        .map(|acc| {
+            saved_login_option(
+                BotProvider::Claude,
+                &acc.id,
+                &ids,
+                &acc.label,
+                acc.signed_in && !acc.login_expired,
+                claude.active.as_deref() == Some(acc.id.as_str()),
+                "oauth",
+            )
+        })
+        .collect();
 
     out.extend(collect_codex_options(codex));
 
-    let antigravity_ids: Vec<&str> = antigravity.iter().map(|a| a.id.as_str()).collect();
-    for acc in antigravity {
-        let short = short_profile_id(&acc.id, &antigravity_ids);
-        let label = acc
-            .label
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .map_or_else(|| short.clone(), str::to_string);
-        out.push(BotAccountOption {
-            provider: BotProvider::Antigravity,
-            id: acc.id.clone(),
-            short_id: short,
-            label,
-            signed_in: acc.signed_in,
-            active: acc.active,
-            is_system: false,
-            home_label: None,
-            auth_kind: Some("google-oauth".to_string()),
-        });
-    }
-
+    let ids: Vec<&str> = antigravity.iter().map(|a| a.id.as_str()).collect();
+    out.extend(antigravity.iter().map(|acc| {
+        saved_login_option(
+            BotProvider::Antigravity,
+            &acc.id,
+            &ids,
+            acc.label.as_deref().unwrap_or_default(),
+            acc.signed_in && !acc.login_expired,
+            acc.active,
+            "google-oauth",
+        )
+    }));
     out
 }
 
@@ -1196,8 +1201,11 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
         registry,
         state.bots().routines_snapshot().routines,
     );
-    let settings = load_settings_resilient(state.settings()).document;
-    let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
+    let accounts = collect_accounts(
+        state.config_root(),
+        state.local_data_root(),
+        &load_settings_resilient(state.settings()).document,
+    );
     let lineup = collect_lineup();
     let agents = scm_runtime::detected_agents_past_shims();
     let providers = collect_providers();
@@ -3011,8 +3019,7 @@ fn selected_account_id(config_root: &Path, provider: BotProvider) -> Option<Stri
                 .map(|account| account.id.clone())
         }
         BotProvider::Antigravity => {
-            let store = crate::antigravity_accounts::read_store(config_root);
-            crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+            crate::usage_runtime::active_antigravity_account_id(config_root)
         }
         BotProvider::Acp | BotProvider::ZoEndpoint => None,
     }
@@ -3051,6 +3058,7 @@ fn not_selected(bot: &BotSpec, bound: &str) -> String {
 /// routine's record, the room, the bots' history — and the words it failed
 /// with, which only the person's own press gets back (review 1.1.200, round 3,
 /// item 5).
+#[derive(Clone)]
 pub(crate) struct TurnError {
     failure: TurnFailure,
     detail: String,
@@ -3062,6 +3070,11 @@ pub(crate) struct TurnError {
     /// Whether this turn already streamed text or started a tool/approval ask
     /// before failing (bars automatic account-failover retries).
     emitted_output: bool,
+    /// What the turn had already done: the one account of it, with no answer
+    /// to give another.
+    work: Option<Box<BotTurnWork>>,
+    /// Whether the room was told of it (`tell_failed_turn`).
+    told: bool,
 }
 
 /// What the person's own press hears of a turn they stopped, in place of the
@@ -3080,10 +3093,7 @@ impl TurnError {
     pub(crate) fn account(detail: String) -> Self {
         Self {
             failure: TurnFailure::Account,
-            detail,
-            kept: None,
-            cancelled: false,
-            emitted_output: false,
+            ..Self::from(detail)
         }
     }
 
@@ -3093,11 +3103,8 @@ impl TurnError {
             return Self::cancelled();
         }
         Self {
-            failure: TurnFailure::Run,
-            detail: error.words(),
             kept: error.token(),
-            cancelled: false,
-            emitted_output: false,
+            ..Self::from(error.words())
         }
     }
 
@@ -3105,11 +3112,8 @@ impl TurnError {
     /// recorded for it, and nobody is asked to carry on after it.
     pub(crate) fn cancelled() -> Self {
         Self {
-            failure: TurnFailure::Run,
-            detail: TURN_CANCELLED.to_string(),
-            kept: None,
             cancelled: true,
-            emitted_output: false,
+            ..Self::from(TURN_CANCELLED.to_string())
         }
     }
 
@@ -3120,6 +3124,19 @@ impl TurnError {
 
     pub(crate) fn emitted_output(&self) -> bool {
         self.emitted_output
+    }
+
+    pub(crate) fn with_work(mut self, work: Option<BotTurnWork>) -> Self {
+        self.work = work.map(Box::new);
+        self
+    }
+
+    /// What the line of a turn that did not run keeps beside its reason.
+    fn metrics(&self) -> Option<BotTurnMetrics> {
+        self.work.as_deref().map(|work| BotTurnMetrics {
+            work: Some(work.clone()),
+            ..BotTurnMetrics::default()
+        })
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -3136,6 +3153,7 @@ impl TurnError {
             TurnFailure::InvalidPlan => BotTurnErrorKind::InvalidPlan,
             TurnFailure::MemberBusy => BotTurnErrorKind::TimedOut,
             TurnFailure::ResearchUnavailable => BotTurnErrorKind::ExecutionFailed,
+            TurnFailure::Unanswered => BotTurnErrorKind::Unanswered,
             TurnFailure::Run | TurnFailure::Account => {
                 BotTurnErrorKind::classify(detail, *failure == TurnFailure::Account)
             }
@@ -3157,6 +3175,8 @@ impl From<String> for TurnError {
             kept: None,
             cancelled: false,
             emitted_output: false,
+            work: None,
+            told: false,
         }
     }
 }
@@ -3176,9 +3196,9 @@ fn reason_kept(local_data_root: &Path, bot_id: &str, error: &TurnError) -> TurnF
     error.failure
 }
 
-/// The line a collaboration turn that did not run leaves in the room, said by
-/// that bot: of kind `TurnFailed`, holding its fixed reason's word — or, for an
-/// endpoint that did not answer, the fixed words that name its host.
+/// The line a turn that did not run leaves in the room, said by that bot: of
+/// kind `TurnFailed`, holding its fixed reason's word — or, for an endpoint
+/// that did not answer, the fixed words that name its host.
 pub(crate) fn failed_turn_line(
     local_data_root: &Path,
     bot_id: &str,
@@ -3187,6 +3207,115 @@ pub(crate) fn failed_turn_line(
     let failure = reason_kept(local_data_root, bot_id, &error);
     let line = error.kept.unwrap_or_else(|| failure.word().to_string());
     (ChannelMessageKind::TurnFailed, line)
+}
+
+/// Keeps in the room why `bot_id` gave no answer to the message `trigger_seq`,
+/// once: a retry that fails the same way is the line already standing — unless
+/// it did something first, which that line does not say.
+pub(crate) fn keep_failed_turn(
+    config_root: &Path,
+    local_data_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    error: &TurnError,
+) -> Result<ChannelMessage, String> {
+    let (kind, text) = failed_turn_line(local_data_root, bot_id, error.clone());
+    if trigger_seq.is_some() && error.work.is_none() {
+        let page = read_channel_page(config_root, channel_id, None, HISTORY_MESSAGES)?;
+        let standing = page
+            .messages
+            .into_iter()
+            .rfind(|line| line.reply_to_seq == trigger_seq && line.sender_id == bot_id)
+            .filter(|line| line.kind == kind && line.text == text);
+        if let Some(line) = standing {
+            return Ok(line);
+        }
+    }
+    append_peer_reply_with_metrics(
+        config_root,
+        channel_id,
+        bot_id,
+        kind,
+        text,
+        trigger_seq,
+        error.metrics(),
+    )
+}
+
+/// Tells the room a turn failed, with the line it keeps — once, whoever on the
+/// failure's way out asks. Never called for a turn the person stopped: that is
+/// no failure.
+fn tell_failed_turn(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    error: &mut TurnError,
+) {
+    if std::mem::replace(&mut error.told, true) {
+        return;
+    }
+    let message = keep_failed_turn(
+        state.config_root(),
+        state.local_data_root(),
+        channel_id,
+        bot_id,
+        trigger_seq,
+        error,
+    );
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            bot_id: Some(bot_id.to_string()),
+            channel_id: Some(channel_id.to_string()),
+            mood: Some(BotMood::Failed),
+            message: message.ok(),
+            error_kind: Some(error.error_kind()),
+            trigger_seq,
+            ..BotDeltaEvent::new("turn_failed")
+        },
+        true,
+    );
+}
+
+/// What a call back says of what the person asked for: whether it stopped short,
+/// and the reply's own words. A room's stored report is no words, and a turn the
+/// person stopped is no news to them.
+pub(crate) fn ended_words<'a>(
+    end: Result<&'a ChannelMessage, &TurnError>,
+) -> Option<(bool, Option<&'a str>)> {
+    match end {
+        Err(error) if error.is_cancelled() => None,
+        Err(_) => Some((true, None)),
+        Ok(last) => {
+            let said = (last.kind == ChannelMessageKind::Bot).then_some(last.text.as_str());
+            Some((false, said))
+        }
+    }
+}
+
+/// Calls the person back once what they asked for has ended, when it ran as long
+/// as the finishes they chose to be told of (`notify::FinishRing`).
+fn call_person_back(
+    app: &AppHandle,
+    state: &AppState,
+    bot: &BotSpec,
+    began_ms: i64,
+    end: Result<&ChannelMessage, &TurnError>,
+) {
+    let ran = zerocode_core::notify::turn_ms(Some(began_ms), epoch_ms_now());
+    let finishes = load_settings_for_boot(state.settings())
+        .document
+        .notifications
+        .agent_completion;
+    if let Some((stopped, said)) = ended_words(end)
+        && finishes.earns(ran)
+    {
+        notify_bot(app, &bot.name, Ring::Completion, stopped, said);
+    }
 }
 
 /// A routine run that did not go through: its record keeps its fixed reason.
@@ -3404,8 +3533,7 @@ fn execute_antigravity_turn(
             .map_err(TurnError::account)?;
         Some(bound.to_string())
     } else {
-        let store = crate::antigravity_accounts::read_store(state.config_root());
-        crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+        crate::usage_runtime::active_antigravity_account_id(state.config_root())
     };
     let path = shell_path::launch_path();
     let binary = agent_program("antigravity")
@@ -3622,6 +3750,7 @@ fn execute_antigravity_turn(
             input_tokens: acc.input_tokens,
             output_tokens: acc.output_tokens,
             cached_tokens: acc.cached_tokens,
+            ..BotTurnMetrics::default()
         },
     })
 }
@@ -3924,7 +4053,12 @@ fn run_warm_wire_turn(
         current_activity: Mutex::new((BotActivityKind::Thinking, None)),
         emitted_output: std::sync::atomic::AtomicBool::new(false),
     };
-    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT) {
+    let ended = drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT);
+    // However the turn ended, its log still says what it did.
+    let work = wire_runtime::log_of(&session, log_after)
+        .ok()
+        .and_then(|log| BotTurnWork::of(&log.turns));
+    let reply_text = match ended {
         Ok(WireEnd::Finished { status, turns }) => {
             let has_output = port
                 .emitted_output
@@ -3933,8 +4067,11 @@ fn run_warm_wire_turn(
                     turn.tool.is_some()
                         || (turn.role == "assistant" && !turn.text.trim().is_empty())
                 });
-            wire_turn_answer(&bot.id, status, &turns)
-                .map_err(|err| TurnError::from(err).with_emitted_output(has_output))?
+            wire_turn_answer(&bot.id, status, &turns).map_err(|err| {
+                TurnError::from(err)
+                    .with_emitted_output(has_output)
+                    .with_work(work.clone())
+            })?
         }
         // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
         Ok(WireEnd::TakenOver) => {
@@ -3945,6 +4082,7 @@ fn run_warm_wire_turn(
                         .unwrap_or(u64::MAX),
                     model: bot.binding.model.clone(),
                     warm: is_warm,
+                    work,
                     ..BotTurnMetrics::default()
                 },
             });
@@ -3972,10 +4110,13 @@ fn run_warm_wire_turn(
                     maybe_spawn_warm_reaper(app, state);
                 }
             }
-            return Err(stop.into_turn_error(&bot.id).with_emitted_output(
-                port.emitted_output
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            ));
+            let has_output = port
+                .emitted_output
+                .load(std::sync::atomic::Ordering::Relaxed);
+            return Err(stop
+                .into_turn_error(&bot.id)
+                .with_emitted_output(has_output)
+                .with_work(work));
         }
     };
 
@@ -4013,6 +4154,7 @@ fn run_warm_wire_turn(
             input_tokens: turn_usage.and_then(|u| u.input_tokens),
             output_tokens: turn_usage.and_then(|u| u.output_tokens),
             cached_tokens: turn_usage.and_then(|u| u.cached_tokens),
+            work,
         },
     })
 }
@@ -4061,7 +4203,7 @@ pub(crate) enum WireStop {
     /// The turn ran past its own clock.
     TimedOut { secs: u64 },
     /// The person did not answer a card in time.
-    CardTimedOut { secs: u64 },
+    Unanswered,
     /// The person allowed it, and the request offers no one-time allow:
     /// nothing was allowed.
     NoOneTimeAllow,
@@ -4076,15 +4218,13 @@ impl From<String> for WireStop {
 }
 
 impl WireStop {
-    fn into_turn_error(self, bot_id: &str) -> TurnError {
+    pub(crate) fn into_turn_error(self, bot_id: &str) -> TurnError {
         match self {
             Self::Cancelled => TurnError::cancelled(),
             Self::TimedOut { secs } => {
                 format!("bot `{bot_id}` wire turn timed out after {secs}s").into()
             }
-            Self::CardTimedOut { secs } => {
-                format!("bot `{bot_id}` approval timed out after {secs}s").into()
-            }
+            Self::Unanswered => TurnError::reason(TurnFailure::Unanswered),
             Self::NoOneTimeAllow => {
                 format!("bot `{bot_id}` could not be allowed: the request offers no one-time allow")
                     .into()
@@ -4307,9 +4447,7 @@ pub(crate) fn drive_wire_turn(
                 }
                 PersonReply::Unanswered => {
                     port.interrupt();
-                    return Err(WireStop::CardTimedOut {
-                        secs: APPROVAL_LIMIT.as_secs(),
-                    });
+                    return Err(WireStop::Unanswered);
                 }
             }
         }
@@ -4487,13 +4625,11 @@ impl WireTurnPort for LiveWire<'_> {
             },
             true,
         );
-        let bots_focused = self
-            .app
-            .get_webview_window(BOTS_WINDOW_LABEL)
-            .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
-        if !bots_focused {
-            crate::notify_call::notify_bot_approval(self.app, &self.bot.name, &approval.tool);
-        }
+        let ask = approval
+            .questions
+            .first()
+            .map_or(&approval.tool, |first| &first.question);
+        notify_bot(self.app, &self.bot.name, Ring::Attention, false, Some(ask));
         let reply = wait_for_person(&waiting, self.cancel, APPROVAL_LIMIT);
         if let Some(expired) = self.state.bots().clear_approval_waiter(&approval.id) {
             emit_bots_delta(
@@ -5653,7 +5789,8 @@ fn send_message_turn(
             .bots()
             .begin_human_turn(verified_hand, &channel_id, bot, epoch_ms_now())?
     };
-    run_human_message_turn(
+    let began_ms = epoch_ms_now();
+    let turn = run_human_message_turn(
         &app,
         &state,
         &registry,
@@ -5670,8 +5807,10 @@ fn send_message_turn(
             queued_human_seq: None,
             discussion,
         },
-    )
-    .map_err(|error| error.detail)
+    );
+    let end = turn.as_ref().map(|done| &done.bot_message);
+    call_person_back(&app, &state, bot, began_ms, end);
+    turn.map_err(|error| error.detail)
 }
 
 /// What a person's message opened in a room of two bots or more: the room's topic
@@ -6056,14 +6195,16 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
     };
     let fail = |err: TurnError, mood| {
         let error_kind = err.error_kind();
+        let metrics = err.metrics();
         let (kind, text) = failed_turn_line(host.local_data_root, speaker_id, err);
-        let message = append_peer_reply(
+        let message = append_peer_reply_with_metrics(
             host.config_root,
             ctx.channel_id,
             speaker_id,
             kind,
             text,
             Some(ctx.trigger_seq),
+            metrics,
         )
         .ok();
         let seq = message.as_ref().map(|m| m.seq);
@@ -6756,21 +6897,9 @@ fn run_human_message_turn(
                 );
                 return Err(error);
             }
-            Err(error) => {
-                let err_kind = error.error_kind();
-                emit_bots_delta(
-                    app,
-                    state,
-                    BotDeltaEvent {
-                        bot_id: Some(bot.id.clone()),
-                        channel_id: Some(channel_id.to_string()),
-                        mood: Some(BotMood::Failed),
-                        error_kind: Some(err_kind),
-                        trigger_seq: Some(human_msg.seq),
-                        ..BotDeltaEvent::new("turn_failed")
-                    },
-                    true,
-                );
+            Err(mut error) => {
+                let trigger = Some(human_msg.seq);
+                tell_failed_turn(app, state, channel_id, &bot.id, trigger, &mut error);
                 return Err(error);
             }
         };
@@ -6795,20 +6924,9 @@ fn run_human_message_turn(
             .is_some_and(|run| run.mode == RoomMode::Delegate)
         && !turn_result.text.trim().is_empty()
     {
-        let error = TurnError::reason(TurnFailure::InvalidPlan);
-        emit_bots_delta(
-            app,
-            state,
-            BotDeltaEvent {
-                bot_id: Some(bot.id.clone()),
-                channel_id: Some(channel_id.to_string()),
-                mood: Some(BotMood::Failed),
-                error_kind: Some(error.error_kind()),
-                trigger_seq: Some(human_msg.seq),
-                ..BotDeltaEvent::new("turn_failed")
-            },
-            true,
-        );
+        let mut error = TurnError::reason(TurnFailure::InvalidPlan);
+        let trigger = Some(human_msg.seq);
+        tell_failed_turn(app, state, channel_id, &bot.id, trigger, &mut error);
         return Err(error);
     }
     let research = triage_outcome
@@ -7185,8 +7303,9 @@ fn run_relay_hops(
                 }
                 Err(error) => {
                     let err_kind = error.error_kind();
+                    let metrics = error.metrics();
                     let (k, t) = failed_turn_line(state.local_data_root(), &peer_bot.id, error);
-                    (k, t, None, Some(err_kind))
+                    (k, t, metrics, Some(err_kind))
                 }
             };
             // A share whose turn went on to ask the person for something that was not granted is kept
@@ -7504,7 +7623,8 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
     let RoomTurn { discussion, person } = room_turn;
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let mut saved_human_seq = None;
-    let turn = run_human_message_turn(
+    let began_ms = epoch_ms_now();
+    let mut turn = run_human_message_turn(
         app,
         state,
         &registry,
@@ -7522,38 +7642,17 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             discussion,
         },
     );
-    if let Err(error) = turn {
-        // A turn the person stopped leaves no failure in the room.
-        if error.is_cancelled() {
-            return;
-        }
-        let (kind, text) = failed_turn_line(state.local_data_root(), &bot.id, error);
-        let now_ms = epoch_ms_now();
-        let message = ChannelMessage {
-            seq: next_message_seq(now_ms),
-            channel_id: item.channel_id,
-            sender_id: bot.id.clone(),
-            kind,
-            text,
-            reply_to_seq: saved_human_seq,
-            created_at_ms: now_ms,
-            metrics: None,
-            attachments: None,
-        };
-        let _ = append_channel_message(state.config_root(), &message);
-        emit_bots_delta(
-            app,
-            state,
-            BotDeltaEvent {
-                bot_id: Some(bot.id.clone()),
-                channel_id: Some(message.channel_id.clone()),
-                mood: Some(BotMood::Failed),
-                message: Some(message),
-                ..BotDeltaEvent::new("turn_completed")
-            },
-            true,
-        );
+    // A turn the person stopped leaves no failure in the room. Any other the
+    // room has not heard of is told here: nobody waits on a queued send to hear
+    // of one that failed before its turn began.
+    if let Err(error) = &mut turn
+        && !error.is_cancelled()
+    {
+        let channel_id = &item.channel_id;
+        tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, error);
     }
+    let end = turn.as_ref().map(|done| &done.bot_message);
+    call_person_back(app, state, bot, began_ms, end);
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -8355,6 +8454,7 @@ pub(crate) async fn bots_retry_turn(
             final_mood: BotMood::Failed,
             primary_relay_generation: Some(relay.generation),
         };
+        let began_ms = epoch_ms_now();
         let prompt_input = TurnPromptSpec {
             bots: &registry.bots,
             input_text: &resolved_input,
@@ -8388,21 +8488,12 @@ pub(crate) async fn bots_retry_turn(
                     );
                     return Err(TURN_CANCELLED.to_string());
                 }
-                Err(error) => {
-                    let err_kind = error.error_kind();
-                    emit_bots_delta(
-                        &app,
-                        &state,
-                        BotDeltaEvent {
-                            bot_id: Some(bot.id.clone()),
-                            channel_id: Some(channel_id.clone()),
-                            mood: Some(BotMood::Failed),
-                            error_kind: Some(err_kind),
-                            trigger_seq: Some(resolved_seq),
-                            ..BotDeltaEvent::new("turn_failed")
-                        },
-                        true,
-                    );
+                Err(mut error) => {
+                    // Kept under the line the person retried, so trying again
+                    // starts from the same place.
+                    let trigger = trigger_seq.or(Some(resolved_seq));
+                    tell_failed_turn(&app, &state, &channel_id, &bot.id, trigger, &mut error);
+                    call_person_back(&app, &state, bot, began_ms, Err(&error));
                     return Err(error.into_detail());
                 }
             };
@@ -8459,6 +8550,7 @@ pub(crate) async fn bots_retry_turn(
             true,
         );
         finish_relay_and_wake_queue(&app, &state, &channel_id, relay.generation);
+        call_person_back(&app, &state, bot, began_ms, Ok(&bot_msg));
         Ok(bot_msg)
     })
     .await
