@@ -153,7 +153,7 @@ import { testPermissionCard } from "./permission-card.mjs";
 import { testAnswerDoor } from "./answer-door.mjs";
 import { testYourTurn } from "./your-turn.mjs";
 import { testPassTwoBFit } from "./pass2-b-fit.mjs";
-import { testPaneFirstView, testPaneHead, testPaneHeadReach } from "./pane-head.mjs";
+import { testCopiedConversation, testPaneFirstView, testPaneHead, testPaneHeadReach } from "./pane-head.mjs";
 import { testStackedWork } from "./stacked-work.mjs";
 import { testRightColumnGeist } from "./right-column-geist.mjs";
 import { testDialogShellsGeist } from "./dialog-shells-geist.mjs";
@@ -748,6 +748,7 @@ suite("board-waits", ({ browser, origin, ok }) => testBoardWaits(browser, origin
 suite("answer-door", ({ browser, origin, ok }) => testAnswerDoor(browser, origin, ok));
 suite("your-turn", ({ browser, origin, ok }) => testYourTurn(browser, origin, ok));
 suite("pane-head", ({ browser, origin, ok }) => testPaneHead(browser, origin, ok));
+suite("pane-copied", ({ browser, origin, ok }) => testCopiedConversation(browser, origin, ok));
 suite("pane-head-reach", ({ browser, origin, ok }) => testPaneHeadReach(browser, origin, ok));
 suite("pane-first-view", ({ browser, origin, ok }) => testPaneFirstView(browser, origin, ok, join(UI, "..", "output/playwright")));
 suite("stacked-work", ({ browser, origin, ok }) => testStackedWork(browser, origin, ok));
@@ -19308,6 +19309,40 @@ ok(
   JSON.stringify(longLine),
 );
 
+/* A diff glanced at and typed in is the person's: the next file of the list takes a seat of its own beside it, and the
+ * words stay. A glance nobody typed in still gives its seat up. */
+const typedGlance = await page.evaluate(async () => {
+  const held = diffSideBySide;
+  window.__ANSWER__.file_diff = () => ({
+    lines: [{ kind: "ctx", old: "1", new: "1", text: "a" }, { kind: "add", old: null, new: "2", text: "b" }],
+    texts: { original: "a\n", modified: "a\nb\n", version: "diff-glance" },
+  });
+  setDiffSideBySide(true);
+  const look = async (path) => {
+    await openDiff(path, { preview: true });
+    await new Promise((done) => setTimeout(done, 200));
+    return tabs.find((tab) => tab.id === `diff:${path}`);
+  };
+  const open = () => tabs.filter((tab) => tab.id.startsWith("diff:src/glance-")).map((tab) => tab.path).join(" ");
+  await look("src/glance-1.rs");
+  const typed = await look("src/glance-2.rs");
+  const replaced = open();
+  diffViews.get(typed.pane).merge.b.dispatch({ changes: { from: 0, insert: "typed " }, userEvent: "input.type" });
+  await look("src/glance-3.rs");
+  const out = { replaced, open: open(), draft: tabs.find((tab) => tab === typed)?.draft ?? null };
+  for (const tab of tabs.filter((one) => one.id.startsWith("diff:src/glance-"))) dropTab(tab.id);
+  renderTabs();
+  delete window.__ANSWER__.file_diff;
+  setDiffSideBySide(held);
+  return out;
+});
+ok(
+  "a diff glanced at and typed in keeps its tab and its words when the next file is glanced at",
+  typedGlance.replaced === "src/glance-2.rs" && typedGlance.open === "src/glance-2.rs src/glance-3.rs" &&
+    typedGlance.draft === "typed a\nb\n",
+  JSON.stringify(typedGlance),
+);
+
 /* The ceiling reaches the editor. A file Rust withheld arrives with no
  * documents at all, so there is nothing the toggle could mount — the card is
  * the whole answer and the control says so instead of vanishing. */
@@ -34876,14 +34911,16 @@ const prLadder = await page.evaluate(async () => {
     !detached.hidden && detached.off &&
     detached.tip === t("pr.ladder.checkoutBranch", "{{pr}}을(를) 만들기 전에 브랜치를 체크아웃하세요.", { pr: "PR" });
 
-  // 기본 브랜치 위 — 눌리되 이유를 입는다.
-  const base = await walk({
-    branch: "main", base: "main", can_create: false,
-    blocked_reason: "default_branch", next_action: null,
-  });
-  seen.defaultBranchStillPressable =
-    !base.off &&
-    base.tip === t("pr.ladder.defaultBranch", "기본 브랜치에서는 {{pr}}을(를) 만들 수 없습니다.", { pr: "PR" });
+  // 기본 브랜치 위 — 거절만 할 것을 권하지 않는다: 헤더의 문은 서지 않고, 맞춰져 있고
+  // 깨끗하면 큰 버튼도 쉰다. 만들 수 없는 원격도 같다.
+  const offersNoReview = async (blocked_reason) => {
+    const face = await walk({ branch: "main", base: "main", can_create: false, blocked_reason, next_action: null },
+      { upstream: { upstream: "origin/main", ahead: 0, behind: 0 } });
+    return face.hidden && document.getElementById("scm-primary").disabled
+      && document.getElementById("scm-primary-label").textContent === t("sourceControl.commitAction", "커밋");
+  };
+  seen.defaultBranchOffersNoReview = await offersNoReview("default_branch");
+  seen.noRemoteOffersNoReview = await offersNoReview("unsupported_provider");
 
   // 더러운 트리: 올릴 것이 있으면 한 번의 준비로 걸어갈 수 있고, 아무것도
   // 없으면 커밋하라고만 말한다.
@@ -34981,7 +35018,8 @@ ok(
   "the review door wears its reason before anybody presses it",
   prLadder.opens && prLadder.oneCreateAction &&
     prLadder.detachedShuts &&
-    prLadder.defaultBranchStillPressable &&
+    prLadder.defaultBranchOffersNoReview &&
+    prLadder.noRemoteOffersNoReview &&
     prLadder.dirtyPrepares &&
     prLadder.dirtyBareAsksCommit &&
     prLadder.pushPrepares &&

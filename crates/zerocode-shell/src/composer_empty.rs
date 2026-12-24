@@ -78,6 +78,34 @@ pub(crate) fn observed(agent: &str, grid: &TerminalGrid) -> bool {
     }
 }
 
+/// Whether the pane stands on a choice where its input field would be: the
+/// selection mark and words on the cursor's row, inset, and another row of words
+/// beside it no further left than its own.
+///
+/// Claude Code asks 「This session belongs to another account」 when a
+/// conversation comes back under another login, tells no hook of it, and stands
+/// on 「Exit Claude Code」 (2.1.357): the Enter behind a mail pointer ended three
+/// panes of one restart (2026-12-24). Its `/model`, `/resume` and `/theme` lists
+/// stand inset alike. A field wears the mark at the left edge, and so does an
+/// earlier prompt, whose rows a half-drawn frame can leave the cursor on.
+pub(crate) fn offers_a_choice(agent: &str, grid: &TerminalGrid) -> bool {
+    let (row, _) = grid.cursor();
+    let line = grid.line(row);
+    let inset = indent(&line);
+    let marked = line[inset..]
+        .strip_prefix("❯ ")
+        .is_some_and(|words| !words.trim().is_empty());
+    agent == "claude"
+        && inset > 0
+        && marked
+        && [row.checked_sub(1), Some(row + 1)]
+            .into_iter()
+            .flatten()
+            .filter(|beside| *beside < grid.rows())
+            .map(|beside| grid.line(beside))
+            .any(|beside| !beside.trim().is_empty() && indent(&beside) >= inset + 2)
+}
+
 /// The agents whose input field [`observed`] can read as empty — its two arms
 /// (t-86909). The window types a key at a pane's running turn on the person's
 /// behalf (the queue's 바로 보내기 stop, a steer's words) only where it can
@@ -397,6 +425,35 @@ pub(crate) mod fixtures {
     /// The caret as 2.1.316 draws it on an empty cell.
     pub(crate) const CARET: &str = "\x1b[7m \x1b[27m";
 
+    /// What Claude Code 2.1.357 asks before it goes on with a conversation begun under another
+    /// login: the rows of the real screen, the addresses made up. The selection stands on the
+    /// option `at`, the hidden cursor with it.
+    pub(crate) fn another_account(at: usize) -> Terminal {
+        let options = [
+            "Exit Claude Code",
+            "Change login",
+            "Copy to second@example.com and continue",
+            "Continue, and don't ask again for first@example.com → second@example.com",
+        ];
+        let mut term = Terminal::new(18, WIDTH + 4);
+        term.feed(
+            format!(
+                "\x1b[?2004h\x1b[?25l❯ an earlier request\r\n\r\n⏺ its answer\r\n\r\n{}\r\n  \
+                 This session belongs to another account\r\n\r\n  Started as    \
+                 first@example.com\r\n  Logged in as  second@example.com\r\n\r\n",
+                "▔".repeat(WIDTH)
+            )
+            .as_bytes(),
+        );
+        for (row, words) in options.iter().enumerate() {
+            let mark = if row == at { '❯' } else { ' ' };
+            term.feed(format!("  {mark} {words}\r\n").as_bytes());
+        }
+        term.feed("\r\n\r\n  enter to confirm · esc to exit".as_bytes());
+        term.feed(format!("\x1b[{};3H", 11 + at).as_bytes());
+        term
+    }
+
     /// A 2.1.316 field built by hand, with the terminal's cursor hidden and the caret a reversed
     /// cell the way the recordings draw it: `field` is the row after the upper rule (which carries
     /// a made-up session name), `cursor_col` where the hidden cursor stands. Bracketed paste on.
@@ -418,8 +475,8 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::fixtures::{
-        CARET, DRAFTS, RECORDED_MARKS, WIDTH as RUNNING_WIDTH, hidden, named_rule, recorded,
-        zo_with_caret,
+        CARET, DRAFTS, RECORDED_MARKS, WIDTH as RUNNING_WIDTH, another_account, hidden, named_rule,
+        recorded, zo_with_caret,
     };
     use super::*;
     use zerocode_pty::Terminal;
@@ -1096,6 +1153,35 @@ mod tests {
                 "{mark}: a real draft was read as empty"
             );
         }
+    }
+
+    /// Every row of Claude Code's own question is a choice, whichever its selection stands on, and
+    /// so is a list whose chosen row wears a check. No field is one — at rest, in a turn, holding a
+    /// draft of one line or two — and no earlier prompt is, with the cursor caught on it.
+    #[test]
+    fn a_choice_standing_where_the_field_would_be_is_told_from_every_field() {
+        for at in 0..4 {
+            let term = another_account(at);
+            assert!(offers_a_choice("claude", term.grid()), "row {at}");
+            assert!(!offers_a_choice("codex", term.grid()), "row {at}");
+        }
+        let drafts = ["idle", "typed-x", "x-caret-at-start", "big-paste"];
+        for (fixture, marks) in RECORDED_MARKS.into_iter().chain([(DRAFTS, &drafts[..])]) {
+            for mark in marks {
+                let term = recorded(fixture, mark);
+                assert!(!offers_a_choice("claude", term.grid()), "{mark}");
+            }
+        }
+        let draft = "❯ a first line\r\n  and its second line";
+        assert!(!offers_a_choice("claude", hidden(draft, 2).grid()));
+        let caught = |rows: &str| {
+            let mut term = Terminal::new(8, RUNNING_WIDTH + 4);
+            term.feed(format!("\x1b[?25l\r\n{rows}\x1b[2;3H").as_bytes());
+            term
+        };
+        let theme = "  ❯ ✔ Dark mode\r\n      Light mode";
+        assert!(offers_a_choice("claude", caught(theme).grid()));
+        assert!(!offers_a_choice("claude", caught(draft).grid()));
     }
 
     /// The probe of the hand-over on a real field (t-86909 r3): a space typed on the empty field
