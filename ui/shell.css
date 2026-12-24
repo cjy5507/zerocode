@@ -415,10 +415,9 @@ kbd {
 }
 
 /* The project name lives in the sidebar now, not the chrome (live report
- * 2026-08-14) — so its titlebar and status-bar slots are emptied, and an empty
- * slot must not hold a flex gap where the word used to be. */
-.project:empty,
-#sb-project:empty {
+ * 2026-08-14) — so its titlebar slot is emptied, and an empty slot must not
+ * hold a flex gap where the word used to be. */
+.project:empty {
   display: none;
 }
 
@@ -8425,6 +8424,13 @@ body.is-dragging-pane {
   background: var(--row-selected);
 }
 
+/* Picked with others to close together: a ring inside the tab, where the tab in front wears a rule beneath it. */
+.tab.is-picked {
+  background: var(--row-selected);
+  box-shadow: inset 0 0 0 var(--rule-width) color-mix(in srgb, var(--ink-chalk) 42%, transparent);
+  color: var(--ink-chalk);
+}
+
 /* The active tab is marked by a rule beneath it, and on the lane's tab that
  * rule is the lane's own hue — the stroke that used to underline the lane
  * header, now doing the same job one row up. */
@@ -14685,7 +14691,7 @@ body.is-dragging-pane {
   }
 }
 
-.usage-pop :is(.usage-refresh, .segment-btn, .usage-roster-head, .usage-roster-signin, .usage-exit):focus-visible {
+.usage-pop :is(.usage-refresh, .segment-btn, .usage-roster-head, .usage-roster-signin, .usage-old-pane, .usage-exit):focus-visible {
   outline: var(--focus-ring);
   outline-offset: -2px;
 }
@@ -14890,6 +14896,40 @@ body.is-dragging-pane {
   min-width: 0;
   margin-left: 30px;
   padding-top: 2px;
+}
+
+/* 옛 계정으로 도는 판 하나 — 이름 아래에 까닭이 줄을 바꿔 선다. */
+.usage-old-pane {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  margin-left: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink-mist);
+  font: inherit;
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  text-align: left;
+  word-break: keep-all;
+  cursor: pointer;
+}
+
+.usage-old-pane > :first-child {
+  overflow: hidden;
+  color: var(--ink-chalk);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  transition: text-decoration-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-old-pane:hover > :first-child {
+  text-decoration-color: currentColor;
 }
 
 .usage-roster-metric {
@@ -27682,7 +27722,6 @@ progress:indeterminate::-webkit-progress-bar {
 /* The roster itself is not clipped — its figures end in ellipsis one by one;
  * a clip on the button re-rasterizes its text, and a wide window must come out
  * as it did, pixel for pixel. */
-.statusbar > #sb-project,
 .statusbar > #sb-model {
   flex: 0 1 auto;
   min-width: 0;
@@ -27690,19 +27729,15 @@ progress:indeterminate::-webkit-progress-bar {
   text-overflow: ellipsis;
 }
 
-/* Who gives first, by weight: the account line, then the model's name, then
- * the project's. The context count is the figure a person came for (the photo
- * broke exactly it onto a second line) and never gives. */
+/* Who gives first, by weight: the account line, then the model's name. The
+ * context count is the figure a person came for (the photo broke exactly it
+ * onto a second line) and never gives. */
 .statusbar > .sb-usage-roster {
   flex-shrink: 6;
 }
 
 .statusbar > #sb-model {
   flex-shrink: 4;
-}
-
-.statusbar > #sb-project {
-  flex-shrink: 2;
 }
 
 .sb-usage-roster .sb-claude {
@@ -35101,53 +35136,6 @@ input[type="search"]::-webkit-search-cancel-button {
   font-size: var(--text-xs);
   color: var(--ink-chalk);
   overflow-wrap: anywhere;
-}
-
-/* The routing classifier's four ways, each a card naming what it does. */
-.route-classifier-choices {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
-  gap: var(--space-2);
-  margin-top: var(--space-3);
-}
-
-.route-classifier-choice {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: baseline;
-  column-gap: var(--space-2);
-  row-gap: var(--space-1);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-border-small);
-  cursor: pointer;
-  transition: box-shadow var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
-}
-
-.route-classifier-choice:hover {
-  background-color: color-mix(in srgb, var(--surface-raised) 50%, transparent);
-}
-
-.route-classifier-choice:has(input:checked) {
-  box-shadow: inset 0 0 0 var(--rule-width) var(--ink-chalk);
-}
-
-.route-classifier-choice:has(input:focus-visible) {
-  outline: 2px solid var(--ink-chalk);
-  outline-offset: 2px;
-}
-
-.route-classifier-name {
-  font: var(--type-label-13);
-  color: var(--ink-chalk);
-}
-
-.route-classifier-about {
-  grid-column: 2;
-  font-size: var(--text-2xs);
-  line-height: var(--leading-body);
-  color: var(--ink-mist);
-  word-break: var(--prose-word-break);
 }
 
 /* ---- Computer Use --------------------------------------------------------- */

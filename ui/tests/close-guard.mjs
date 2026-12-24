@@ -28,14 +28,15 @@ import { openWindowTestPage, recordBootPhases, waitBootSettled } from "./window-
  *                      pointer, Computer Use, the seats by id, the outcome —
  *                      and no word a person wrote;
  *                   ⑦ the new words read in four catalogs.
- *   restart-notice  ① a restart door goes by the way out's notice, never the
- *                      restart road itself: 「10초 뒤 1.1.86(으)로 다시
- *                      시작합니다 — 취소」, the person's last key reported;
- *                   ② the beat's next line is said in place, and a key held
+ *   restart-notice  ① a restart door goes at once by the way out, never the
+ *                      restart road itself, and stands no notice;
+ *                   ② a wait's gap stands 「10초 뒤 1.1.86(으)로 다시
+ *                      시작합니다 — 취소」 with the person's last key reported,
+ *                      the beat's next line is said in place, and a key held
  *                      while it stands is said to the backend once a line;
  *                   ③ 「취소」 takes the line down and tells the backend;
- *                   ④ 「지금 다시 시작」 after the census's question also goes
- *                      by the notice;
+ *                   ④ 「지금 다시 시작」 after the census's question goes at
+ *                      once too;
  *                   ⑤ the window a restart started says which build it came
  *                      back as, once;
  *                   ⑥ the new words read in four catalogs.
@@ -307,6 +308,259 @@ export async function testCloseGuard({ browser, origin, ok, faults }) {
   }
 }
 
+/* 탭 여럿을 골라 한 번에 닫기 (2026-12-25, the person: 「지금 탭창에 닫기도 하나하나 닫아야해서 힘들어」). After a restart three
+ * finished helpers stood on the strip and each took its own press on its own ×; 「나머지 탭 닫기」 was there, one dialog a seat.
+ *
+ *   ① ⌘ picks tabs without staging or waking one, and a pin is not picked;
+ *   ② the × of a picked tab closes them all, with no question where nothing is at work;
+ *   ③ ⇧ takes the run, and a seat and a conversation at work in it are named in ONE question — the running switch off, as
+ *      theirs is; 「취소」 ends nothing and leaves the picks;
+ *   ④ answered, all of them go, and no sleeping tab is woken on the way out;
+ *   ⑤ a press elsewhere lets the picks go;
+ *   ⑥ the menu of a picked tab speaks of them all, and stages nothing;
+ *   ⑦ a crowded strip folds its quiet tabs to a mark with no ×: they are picked by the mark and closed by ⌘W;
+ *   ⑧ 「취소」 on one file's unsaved words stops the run before any terminal has ended;
+ *   ⑨ the new words read in four catalogs. */
+export async function testCloseTogether({ browser, origin, ok, faults }) {
+  const { page } = await openWindowTestPage(browser, origin, { faults });
+  try {
+    // Wide enough that no tab folds: a folded one has no ×. The crowded strip is ⑦'s.
+    await page.setViewportSize({ width: 2400, height: 900 });
+    await page.waitForFunction(() => projectsRead);
+    const SEAT = { run: "run-9711", name: "ZO", generation: 1, term: 9711 };
+    const { ids, mod } = await page.evaluate(async (seat) => {
+      setLocale("ko", { persist: false });
+      const settle = (ms = 60) => new Promise((done) => setTimeout(done, ms));
+      const A = activeWorktreePath;
+      window.__LINES__ = [];
+      window.__ANSWER__.log_window_error = (args) => {
+        window.__LINES__.push(String(args?.message ?? ""));
+        return null;
+      };
+      window.__ENDED__ = [];
+      window.__ANSWER__.close_term = (args) => {
+        window.__ENDED__.push(args?.term);
+        return null;
+      };
+      window.__WOKEN__ = [];
+      window.wakeStoredTab = async (tab) => { window.__WOKEN__.push(tab.id); };
+      setConfirmCloseRunning(false);
+      const shell = (term, agent = null) => {
+        mountTermTab(term, { worktree: A, ...(agent && { agent: "Claude" }) }, { placement: "tab", focus: false });
+        if (agent) paneAgents.set(term, agent);
+        return tabOfTerm(term);
+      };
+      const stored = (id) => openStoredTab({
+        id, root: { type: "leaf" }, running: { 0: "claude" },
+        agents: { 0: { agent: "claude", key: "session_id", id: `8f0c1d52-0b7a-4c43-9d3e-5a1f2b3c4d${id - 9700}` } },
+      }, A, "restore");
+      const coord = shell(seat.term, "claude");
+      const busy = shell(9712, "claude");
+      const idle = shell(9713, "claude");
+      const plain = shell(9714);
+      const asleep = stored(9715);
+      const asleepToo = stored(9716);
+      const pinned = shell(9717);
+      pinTab(pinned);
+      hookStates.set(9712, "working");
+      hookStates.set(9713, "done");
+      window.__ANSWER__.coordinator_seats = () => [{ ...seat, seat: true, held: true, vacated_ms: null }];
+      for (let tries = 0; tries < 80 && coordinatorSeats.length === 0; tries += 1) {
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        await settle(25);
+      }
+      setActiveTab(coord.id);
+      renderTabs();
+      await window.__PAINTED__();
+      window.__WOKEN__.length = 0;
+      return {
+        ids: { coord: coord.id, busy: busy.id, idle: idle.id, plain: plain.id, asleep: asleep.id, asleepToo: asleepToo.id, pinned: pinned.id },
+        mod: usesCommandModifier ? "Meta" : "Control",
+      };
+    }, SEAT);
+    const tab = (id) => `.tab[data-tab="${id}"]`;
+    const read = () => page.evaluate(() => ({
+      picked: [...document.querySelectorAll(".tab.is-picked")].map((node) => node.dataset.tab),
+      selected: [...document.querySelectorAll(".tab-list .tab[aria-selected=true]")].map((node) => node.dataset.tab),
+      open: tabs.map((one) => one.id),
+      front: activeTabId,
+      ended: [...window.__ENDED__].sort(),
+      woken: [...window.__WOKEN__],
+      asked: !document.getElementById("ask-scrim").hidden,
+    }));
+    const settled = () => page.waitForTimeout(150);
+
+    /* ① */
+    for (const id of [ids.pinned, ids.idle, ids.plain, ids.asleep]) await page.click(tab(id), { modifiers: [mod] });
+    const picked = await read();
+    const worn = await page.evaluate((id) => {
+      const node = document.querySelector(`.tab[data-tab="${id}"]`);
+      const close = node.querySelector(".tab-close");
+      return { ring: getComputedStyle(node).boxShadow, name: close.getAttribute("aria-label"), want: t("tab.closePicked", "탭 {{n}}개 닫기", { n: 3 }) };
+    }, ids.plain);
+    ok(
+      "⌘ on three tabs picks them where they stand — ringed, said to a screen reader, a pin left out — while the tab in front stays and no sleeping one wakes",
+      JSON.stringify(picked.picked) === JSON.stringify([ids.idle, ids.plain, ids.asleep]) &&
+        picked.picked.every((id) => picked.selected.includes(id)) && picked.front === ids.coord && picked.woken.length === 0 &&
+        worn.ring.includes("inset") && worn.name === worn.want,
+      JSON.stringify({ picked, worn, ids }),
+    );
+
+    /* ② */
+    await page.click(`${tab(ids.plain)} .tab-close`);
+    await settled();
+    const together = await read();
+    ok(
+      "the × of one picked tab closes all three with no question, nothing being at work in them, and the tab in front stays",
+      ![ids.idle, ids.plain, ids.asleep].some((id) => together.open.includes(id)) &&
+        [ids.coord, ids.busy, ids.asleepToo, ids.pinned].every((id) => together.open.includes(id)) &&
+        JSON.stringify(together.ended) === "[9713,9714]" && !together.asked && together.front === ids.coord && together.woken.length === 0,
+      JSON.stringify(together),
+    );
+
+    /* ③ */
+    await page.click(tab(ids.asleepToo), { modifiers: ["Shift"] });
+    const range = await read();
+    const from = await page.evaluate(() => window.__LINES__.length);
+    await page.click(`${tab(ids.busy)} .tab-close`);
+    await settled();
+    const question = await page.evaluate(({ busy, seat }) => ({
+      asked: !document.getElementById("ask-scrim").hidden,
+      title: document.getElementById("ask-title").textContent,
+      body: document.getElementById("ask-body").textContent,
+      yes: document.getElementById("ask-yes").textContent,
+      behind: !document.getElementById("ask-more").hidden,
+      wantTitle: t("tab.closePickedTitle", "탭 {{n}}개를 닫을까요?", { n: 3 }),
+      wantYes: t("tab.closePicked", "탭 {{n}}개 닫기", { n: 3 }),
+      seat: t("terminal.holdsCoordinators", "코디 판 {{n}}개({{names}})", { n: 1, names: seat }),
+      working: t("terminal.runWorking", "하던 일이 멈추는 대화: {{names}}", { names: tabLabel(tabs.find((one) => one.id === busy)) }),
+      ended: window.__ENDED__.length,
+    }), { busy: ids.busy, seat: SEAT.name });
+    if (question.asked) await page.click("#ask-no");
+    await settled();
+    const kept = await read();
+    const keptLines = await page.evaluate((at) => window.__LINES__.slice(at).filter((line) => line.startsWith("close tab ")), from);
+    ok(
+      "⇧ takes the run from the tab in front, and its close asks ONE question naming the seat and the conversation at work, though the running switch is off",
+      JSON.stringify(range.picked) === JSON.stringify([ids.coord, ids.busy, ids.asleepToo]) &&
+        question.asked && question.title === question.wantTitle && question.yes === question.wantYes && !question.behind &&
+        question.body.includes(question.seat) && question.body.includes(question.working) && question.ended === 2,
+      JSON.stringify({ range, question }),
+    );
+    ok(
+      "「취소」 ends nothing, leaves the three picked, and the black box says each was kept",
+      range.picked.every((id) => kept.open.includes(id)) && kept.ended.length === 2 && kept.woken.length === 0 &&
+        JSON.stringify(kept.picked) === JSON.stringify(range.picked) &&
+        keptLines.length === 3 && keptLines.every((line) => line.includes(" by button · person click") && line.endsWith("→ kept")),
+      JSON.stringify({ kept, keptLines }),
+    );
+
+    /* ④ */
+    await page.click(`${tab(ids.busy)} .tab-close`);
+    await settled();
+    if ((await read()).asked) await page.click("#ask-yes");
+    await settled();
+    const gone = await read();
+    ok(
+      "answered, all three go — the one in front too — and the sleeping tab among them is never woken on its way out",
+      !range.picked.some((id) => gone.open.includes(id)) && gone.open.includes(ids.pinned) &&
+        JSON.stringify(gone.ended) === "[9711,9712,9713,9714]" && gone.woken.length === 0 && gone.picked.length === 0 && !gone.asked,
+      JSON.stringify(gone),
+    );
+
+    /* ⑤, ⑥ */
+    const pair = await page.evaluate(async () => {
+      const A = activeWorktreePath;
+      for (const term of [9721, 9722]) mountTermTab(term, { worktree: A }, { placement: "tab", focus: false });
+      renderTabs();
+      await window.__PAINTED__();
+      return [9721, 9722].map((term) => tabOfTerm(term).id);
+    });
+    for (const id of pair) await page.click(tab(id), { modifiers: [mod] });
+    const pairPicked = (await read()).picked.length;
+    await page.click("#sb-count");
+    const elsewhere = (await read()).picked.length;
+    ok("a press elsewhere lets the picks go", pairPicked === 2 && elsewhere === 0, JSON.stringify({ pairPicked, elsewhere }));
+    for (const id of pair) await page.click(tab(id), { modifiers: [mod] });
+    const frontBefore = (await read()).front;
+    await page.click(tab(pair[0]), { button: "right" });
+    const row = page.locator("#sidebar-menu .sidebar-menu-item", { hasText: await page.evaluate(() => t("tab.closePicked", "탭 {{n}}개 닫기", { n: 2 })) });
+    const rows = await row.count();
+    const frontUnder = (await read()).front;
+    if (rows === 1) await row.click();
+    await settled();
+    const byMenu = await read();
+    ok(
+      "the menu of a picked tab offers to close them all, stages none of them, and does it",
+      rows === 1 && frontUnder === frontBefore && !pair.some((id) => byMenu.open.includes(id)) && !byMenu.asked,
+      JSON.stringify({ rows, frontBefore, frontUnder, byMenu }),
+    );
+
+    /* ⑦ */
+    const crowd = await page.evaluate(async () => {
+      // The boot these pages stand on takes ⌘W away; this page wants it as it ships.
+      delete keybindingOverrides["tab.close"];
+      rebuildBound();
+      for (let term = 9741; term <= 9752; term += 1) mountTermTab(term, { worktree: activeWorktreePath }, { placement: "tab", focus: false });
+      renderTabs();
+      await window.__PAINTED__();
+      return [9742, 9744, 9746].map((term) => tabOfTerm(term).id);
+    });
+    await page.setViewportSize({ width: 1100, height: 900 });
+    await page.waitForFunction((ids) => ids.every((id) => document.querySelector(`.tab[data-tab="${id}"]`)?.hasAttribute("data-folded")), crowd);
+    for (const id of crowd) await page.click(tab(id), { modifiers: [mod] });
+    const crowded = await read();
+    await page.keyboard.press(`${mod}+w`);
+    await settled();
+    const thinned = await read();
+    ok(
+      "in a crowded strip, where a folded tab has no ×, ⌘W closes the tabs picked by their marks and leaves the one in front",
+      JSON.stringify(crowded.picked) === JSON.stringify(crowd) && !thinned.asked && thinned.front === crowded.front &&
+        crowded.open.filter((id) => !thinned.open.includes(id)).join() === crowd.join() &&
+        [9742, 9744, 9746].every((term) => thinned.ended.includes(term)),
+      JSON.stringify({ crowd, crowded, thinned }),
+    );
+    await page.setViewportSize({ width: 2400, height: 900 });
+
+    /* ⑧ */
+    const unsaved = await page.evaluate(async () => {
+      window.__ANSWER__.read_text_file = () => ({ text: "# kept", version: "1:1" });
+      window.__ANSWER__.file_version = () => "1:1";
+      mountTermTab(9731, { worktree: activeWorktreePath }, { placement: "tab", focus: false });
+      await openFile("/tmp/close-together.md");
+      const doc = tabs.find((one) => one.id === "file:/tmp/close-together.md");
+      doc.draft = "# typed and not saved";
+      renderTabs();
+      await window.__PAINTED__();
+      return { doc: doc.id, term: tabOfTerm(9731).id };
+    });
+    for (const id of [unsaved.term, unsaved.doc]) await page.click(tab(id), { modifiers: [mod] });
+    await page.click(`${tab(unsaved.term)} .tab-close`);
+    await settled();
+    const saveAsked = await page.evaluate(() => !document.getElementById("save-scrim").hidden);
+    if (saveAsked) await page.click("#save-cancel");
+    await settled();
+    const stopped = await read();
+    await page.evaluate((id) => closeTab(id), unsaved.term);
+    await settled();
+    const later = await read();
+    ok(
+      "「취소」 on a file's unsaved words stops the run before its terminal has ended, and that terminal closes as usual afterwards",
+      saveAsked && stopped.open.includes(unsaved.doc) && stopped.open.includes(unsaved.term) && !stopped.ended.includes(9731) &&
+        !later.open.includes(unsaved.term) && later.ended.includes(9731),
+      JSON.stringify({ saveAsked, stopped, later }),
+    );
+
+    /* ⑨ */
+    const missing = await page.evaluate(() => ["en", "ja", "zh", "es"].flatMap((code) =>
+      ["tab.closePicked", "tab.closePickedTitle", "tab.closeTip", "terminal.runHolds", "terminal.runWorking"]
+        .filter((key) => typeof CATALOG[code]?.[key] !== "string").map((key) => `${code}:${key}`)));
+    ok("the words of closing together read in four catalogs", missing.length === 0, JSON.stringify(missing));
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 export async function testRestartNotice({ browser, origin, ok, faults }) {
   const { page } = await openWindowTestPage(browser, origin, { faults, before: recordBootPhases });
   try {
@@ -328,10 +582,7 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
       window.__ANSWER__.leave_cancel = heard("cancel");
       let requestId = 0;
       window.__ANSWER__.leave_when_idle = heard("arm", (args) => ({ requestId: ++requestId, road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 30 }));
-      // The backend's first notice line for a restart; a close went at once.
-      window.__ANSWER__.leave_now = heard("now", (args) => (args.road === "restart"
-        ? { requestId: ++requestId, road: "restart", door: args.door ?? null, seconds: 10, held: false }
-        : null));
+      window.__ANSWER__.leave_now = heard("now");
       window.__IDLE__ = { busy: false, workers: 0, turning: 0, background: 0, unknown: 0, running: 0, gap: true };
       window.__BUSY__ = { busy: true, workers: 2, turning: 1, background: 1, unknown: 0, running: 1, gap: false };
       window.__CENSUS__ = window.__IDLE__;
@@ -365,29 +616,36 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
     await page.keyboard.press("ArrowDown");
     await press('.toast[data-notice="update"] .toast-action');
     await page.waitForTimeout(150);
-    const pressed = {
-      notices: await notices(),
-      want: await page.evaluate(() => t("exit.noticeTo", "{{seconds}}초 뒤 {{version}}(으)로 다시 시작합니다", { seconds: 10, version: "1.1.86" })),
-      road: await road(),
-    };
+    const pressed = { notices: await notices(), road: await road() };
     const went = pressed.road.find(([kind]) => kind === "now")?.[1] ?? null;
     ok(
-      "a restart door with nothing busy goes by the way out's notice and never the restart road itself — 「10초 뒤 1.1.86(으)로 다시 시작합니다」 with its 취소, the hand that pressed it named, and the person's last key reported (t-67936: restarts with no notice 0)",
+      "a restart door with nothing busy goes at once by the way out, never the restart road itself, naming the hand that pressed it and standing no notice",
       went?.road === "restart" && went.door === "update-toast" && went.unasked === true && went.by === "person click" &&
-        !pressed.road.some(([kind]) => kind === "relaunch") &&
-        pressed.notices.length === 1 && pressed.notices[0] === pressed.want &&
-        pressed.road.some(([kind, args]) => kind === "hold" && Number.isInteger(args.agoMs) && args.agoMs >= 0),
+        !pressed.road.some(([kind]) => kind === "relaunch" || kind === "hold") && pressed.notices.length === 0,
       JSON.stringify(pressed),
     );
 
-    /* ② — the beat's next line, said in place; a key while it stands, said once a line. */
-    const holdsBefore = (await road()).filter(([kind]) => kind === "hold").length;
-    await page.evaluate(() => {
-      for (const handler of window.__LISTENERS__["exit:notice"] ?? []) {
-        handler({ payload: { requestId: 1, road: "restart", door: "update-toast", seconds: 4, held: true } });
-      }
-    });
-    await page.waitForTimeout(80);
+    /* ② — a wait's gap: its notice, then the beat's next line, said in place; a key while it stands, said once a line. */
+    const beat = async (seconds, held) => {
+      await page.evaluate((line) => {
+        for (const handler of window.__LISTENERS__["exit:notice"] ?? []) handler({ payload: line });
+      }, { requestId: 1, road: "restart", door: "update-toast", seconds, held });
+      await page.waitForTimeout(80);
+    };
+    await beat(10, false);
+    const raised = {
+      notices: await notices(),
+      want: await page.evaluate(() => t("exit.noticeTo", "{{seconds}}초 뒤 {{version}}(으)로 다시 시작합니다", { seconds: 10, version: "1.1.86" })),
+      holds: (await road()).filter(([kind]) => kind === "hold"),
+    };
+    ok(
+      "a wait that found its gap stands 「10초 뒤 1.1.86(으)로 다시 시작합니다」 before it goes, and the person's last key is reported (t-67936)",
+      raised.notices.length === 1 && raised.notices[0] === raised.want &&
+        raised.holds.length === 1 && Number.isInteger(raised.holds[0][1].agoMs) && raised.holds[0][1].agoMs >= 0,
+      JSON.stringify(raised),
+    );
+    const holdsBefore = raised.holds.length;
+    await beat(4, true);
     const holdsAfterLine = (await road()).filter(([kind]) => kind === "hold").length;
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
@@ -417,7 +675,7 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
       JSON.stringify(cancelled),
     );
 
-    /* ④ — work in progress: the census's question, then 「지금 다시 시작」 — by the notice too. */
+    /* ④ — work in progress: the census's question, then 「지금 다시 시작」 — at once too. */
     await page.evaluate(() => {
       window.__CENSUS__ = window.__BUSY__;
       window.__ROAD__ = [];
@@ -430,10 +688,10 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
     const now = { questioned, notices: await notices(), road: await road() };
     const nowWent = now.road.find(([kind]) => kind === "now")?.[1] ?? null;
     ok(
-      "「지금 다시 시작」 after the census's question goes by the notice as well, naming the hand that answered — never the restart road itself",
+      "「지금 다시 시작」 after the census's question goes at once as well, naming the hand that answered — never the restart road itself",
       questioned && nowWent?.road === "restart" && nowWent.door === "window-material" && nowWent.unasked === undefined &&
         typeof nowWent.by === "string" && nowWent.by.startsWith("person ") &&
-        !now.road.some(([kind]) => kind === "relaunch") && now.notices.length === 1,
+        !now.road.some(([kind]) => kind === "relaunch") && now.notices.length === 0,
       JSON.stringify(now),
     );
     await page.evaluate(() => {

@@ -3061,6 +3061,7 @@ pub(super) async fn federation_loop(
     app: AppHandle,
     mut calls: tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::FederationRequest>,
 ) {
+    orchestration::ledger_opens().await;
     while let Some(call) = calls.recv().await {
         let window = TeamWindow { app: app.clone() };
         let answered = tauri::async_runtime::spawn_blocking(move || {
@@ -3078,6 +3079,9 @@ pub(super) async fn teams_loop(
     app: AppHandle,
     mut requests: tokio::sync::mpsc::Receiver<zerocode_hookd::TeamRequest>,
 ) {
+    // A verb takes the team table before it asks the ledger, so it is not
+    // taken up until the ledger can answer.
+    orchestration::ledger_opens().await;
     let budget = TeamWorkBudget::new();
     while let Some(request) = requests.recv().await {
         let app = app.clone();
@@ -11273,6 +11277,12 @@ pub(super) async fn answer_browser_command(
     *control = operation
         .as_ref()
         .and_then(crate::browser_workspace::Operation::step_control);
+    #[cfg(target_os = "macos")]
+    if operation.is_some()
+        && let Some(label) = label
+    {
+        cmd::browser::keep_awake(app, label);
+    }
     let actor_app = app.clone();
     let actor_operation = match state.shell_runtime().browser_workspaces.begin_actor_target(
         pane,
@@ -11313,12 +11323,23 @@ pub(super) async fn answer_browser_command(
         {
             cmd::browser::await_last_act(app, &state, label).await;
         }
+        // The page may open one window for what its agent does there, and none
+        // for what was not sent.
+        let pressed = label.filter(|_| matches!(verb, "click" | "type" | "press" | "fill"));
+        if let Some(label) = pressed {
+            cmd::browser::note_press(label);
+        }
         let sent_at = epoch_ms_now().unsigned_abs();
         let answer = computer_use::confirm::behind_unread(
             unseen.filter(|_| matches!(verb, "click" | "press")),
             dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched),
         )
         .await;
+        if let Some(label) = pressed
+            && dispatched == crate::browser_workspace::Dispatch::NotSent
+        {
+            cmd::browser::spend_press(label);
+        }
         let acted_on = match verb {
             "open" => opened_browser_label(&answer.stdout),
             _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {
@@ -11376,6 +11397,7 @@ pub(super) async fn answer_browser_command(
                 stamp_browser_change(&mut answer, revision);
             }
         } else if answered
+            && dispatched == crate::browser_workspace::Dispatch::Uncertain
             && zerocode_core::agent_browser::observes(verb)
             && let Some(label) = label
             && let Some(next) = state.shell_runtime().browser_workspaces.after_failed_look(
@@ -11644,6 +11666,8 @@ async fn dispatch_browser_command(
                 );
             }
             pending.completed = true;
+            #[cfg(target_os = "macos")]
+            cmd::browser::keep_awake(app, &label);
             browser_said(cmd::browser::open_answer(&label, opened))
         }
         ("close", 2) => {
@@ -11815,7 +11839,9 @@ async fn dispatch_browser_command(
         ("read", 2) | ("read", 3) => {
             let read = match zerocode_core::agent_browser::parse_read(argv) {
                 Ok(read) => read,
-                Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => {
+                    return refused_unsent(dispatched, format!("zerocode-browser: {why}\n"));
+                }
             };
             let answered = if read.full {
                 cmd::browser::automate_read_with_cap(
@@ -11847,7 +11873,7 @@ async fn dispatch_browser_command(
                     }
                     page_said(&read.label, read_words(report) + &aside)
                 }
-                Err(why) => browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(refusal) => executor_refused(dispatched, refusal),
             }
         }
         // `click <label> <css>` presses the first element a selector names;
@@ -12078,7 +12104,10 @@ async fn dispatch_browser_command(
         ("marks", _) => {
             let command = match zerocode_core::agent_browser::parse_marks(argv) {
                 Ok(command) => command,
-                Err(why) => return door_refused(argv, &why),
+                Err(why) => {
+                    *dispatched = crate::browser_workspace::Dispatch::NotSent;
+                    return door_refused(argv, &why);
+                }
             };
             if command.ax {
                 return match cmd::browser::automate_marks_ax(app, &state, &command.label).await {
@@ -12116,7 +12145,9 @@ async fn dispatch_browser_command(
         ("fields", _) => {
             let command = match zerocode_core::agent_browser::parse_fields(argv) {
                 Ok(command) => command,
-                Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => {
+                    return refused_unsent(dispatched, format!("zerocode-browser: {why}\n"));
+                }
             };
             match cmd::browser::automate_fields(app, &state, &command.label).await {
                 Ok(read) if command.json => browser_said(format!(
@@ -12160,7 +12191,10 @@ async fn dispatch_browser_command(
             let wants_json = argv.iter().any(|word| word == "--json");
             let command = match zerocode_core::agent_browser::parse_screenshot(argv) {
                 Ok(command) => command,
-                Err(why) => return browser_screenshot_refused(wants_json, &why),
+                Err(why) => {
+                    *dispatched = crate::browser_workspace::Dispatch::NotSent;
+                    return browser_screenshot_refused(wants_json, &why);
+                }
             };
             match cmd::fs::browser_snapshot_png(app, &state, &command.label).await {
                 Ok(bytes) => {

@@ -1071,34 +1071,140 @@ function worktreeMenuAt(worktree, x, y) {
   openSidebarMenu(x, y, items);
 }
 
-/* Close a run of tabs, one at a time.
+/* Tabs picked together (2026-12-25, 「닫기도 하나하나 닫아야해서 힘들어」): ⌘ adds or drops one, ⇧ takes the run from the
+ * last one picked — the workspace list's own keys (`selectionIntent`). Picking stages nothing: a restored conversation wakes
+ * when it is shown, and a tab about to close must not start its agent first. The picks live in one strip. */
+const pickedTabs = new Set();
+let tabPickAnchor = null;
+
+function dropTabPicks() {
+  if (pickedTabs.size === 0) return false;
+  pickedTabs.clear();
+  renderTabs();
+  return true;
+}
+
+/* A press on a tab, by the mouse or by Enter and Space. */
+function pressTab(id, event) {
+  const intent = selectionIntent(event);
+  const tab = tabs.find((one) => one.id === id);
+  if (intent === "replace" || !tab) {
+    dropTabPicks();
+    pickTab(id);
+    return;
+  }
+  const strip = paneTabs(tab.pane);
+  for (const held of [...pickedTabs]) if (!strip.some((one) => one.id === held)) pickedTabs.delete(held);
+  if (pickedTabs.size === 0) tabPickAnchor = intent === "range" ? groupOf(tab.pane).frontTabId : id;
+  if (intent === "range") {
+    const at = strip.indexOf(tab);
+    const anchor = strip.findIndex((one) => one.id === tabPickAnchor);
+    const from = anchor < 0 ? at : anchor;
+    pickedTabs.clear();
+    // No bulk close takes a pin (`closeTabRun`), so none is picked.
+    for (const one of strip.slice(Math.min(from, at), Math.max(from, at) + 1)) if (!one.pinned) pickedTabs.add(one.id);
+  } else {
+    if (!pickedTabs.delete(id) && !tab.pinned) pickedTabs.add(id);
+    tabPickAnchor = id;
+  }
+  renderTabs();
+}
+
+/* The tabs one close takes: every picked one when it is aimed at a picked tab, else that tab alone. */
+function tabsToClose(tab) {
+  const picked = paneTabs(tab.pane).filter((one) => pickedTabs.has(one.id) && !one.pinned);
+  return picked.includes(tab) ? picked : [tab];
+}
+
+function closeTabOrPicks(id) {
+  const tab = tabs.find((one) => one.id === id);
+  const going = tab ? tabsToClose(tab) : [];
+  if (going.length > 1) void closeTabRun(going);
+  else closeTab(id);
+}
+
+/* ⌘W with tabs picked closes those, whichever tab is in front. */
+function closeTabPicks() {
+  const going = tabs.filter((tab) => pickedTabs.has(tab.id) && tab.worktree === activeWorktreePath);
+  if (going.length > 0) void closeTabRun(going);
+  return going.length > 0;
+}
+
+/* A menu speaks of the tab it rises from, so that tab is staged first: answering one about a tab the window is not
+ * showing is how a person closes the wrong thing. One of several picked stays put — its rows speak of the picks. */
+function stageForTabMenu(id) {
+  if (pickedTabs.has(id)) return;
+  dropTabPicks();
+  setActiveTab(id);
+}
+
+// A press anywhere else lets the picks go, so none is left standing for a later close to take along. The picks' own menu and
+// question are not elsewhere: 「취소」 leaves them as they were, to drop one and ask again.
+document.addEventListener("pointerdown", (event) => {
+  if (pickedTabs.size > 0 && !event.target.closest?.(".tab, #sidebar-menu, #ask-scrim")) dropTabPicks();
+}, true);
+
+/* Close a run of tabs.
  *
- * Sequentially, because closing several documents at once would raise several
- * "keep your typing?" questions at once and a person can only answer one.
- * Orca gives this its own module — the chunk is literally named for the queue
- * (`unsaved-close-queue-BHrI4TA0.js`) — and `letGoOfDocuments` already walks
- * ours the same way. A cancel stops the run where it is rather than skipping
- * that one tab and carrying on: "no" answered about a file is also an answer
- * about the sweep it was asked inside. */
+ * One question for all its terminals (`askAboutRun`), where each used to raise its own. The documents go next and one at a
+ * time, because each asks "keep your typing?" for itself and a person can only answer one — Orca gives this its own module,
+ * the chunk is literally named for the queue (`unsaved-close-queue-BHrI4TA0.js`) — and `letGoOfDocuments` already walks ours
+ * the same way. A cancel stops the run where it is rather than skipping that one tab and carrying on: "no" answered about a
+ * file is also an answer about the sweep it was asked inside, and no terminal has ended by then. */
 async function closeTabRun(list) {
-  // The press's hand, carried past each document's let-go (an await): the
+  // The press's hand and road, carried past each question (an await): the
   // terminals in the run end as the person's (t-75153, R7b).
   const started = handNow();
+  const road = closeRoadNow();
+  const holds = new Map();
+  const going = [];
   for (const tab of list) {
     // Every bulk close walks around the pins — Orca's own filters
     // (`closeOtherTabs`/`closeTabsToRight`, I18nProvider:58085): "close the
     // others" means the ones nobody nailed down.
     if (tab.pinned) continue;
-
-    if (!isDocument(tab)) {
-      closeTab(tab.id, flowHand(started));
-      continue;
+    if (closeChecks.has(tab.id)) continue;
+    if (tab.kind === "term") {
+      const held = tabHoldings(tab);
+      if (road.synthetic && holdsSeat(held)) {
+        refuseSyntheticClose(tab, road, held);
+        continue;
+      }
+      holds.set(tab, held);
     }
+    going.push(tab);
+  }
+  if (going.length === 1 && holds.size === 1) {
+    closeTab(going[0].id, started);
+    return;
+  }
+  // Marked as leaving before the first goes, so `dropTab` brings none of them forward on the way.
+  for (const tab of going) closeChecks.add(tab.id);
+  const asked = holds.size > 0 && (await runEndsWork(holds));
+  const stay = () => {
+    for (const tab of going) {
+      if (holds.has(tab)) passCloseCheck(tab, road, holds.get(tab), asked, false, started);
+      else closeChecks.delete(tab.id);
+    }
+  };
+  if (asked && !(await askAboutRun(holds, going.length))) return stay();
+  dropTabPicks();
+  for (const tab of going.filter(isDocument)) {
     // The same two steps `closeTab` takes for a document, in the order it
     // takes them: ask, and remember it for ⌘⇧T only if it actually went —
     // and, as there, not if the close reclaimed the file out from under it.
-    if (!(await letGoOf(tab))) return;
+    closeChecks.delete(tab.id);
+    if (!(await letGoOf(tab))) return stay();
     if (!tab.reclaimed) closedTabs.push({ kind: tab.kind, path: tab.path, readOnly: tab.readOnly === true });
+  }
+  for (const tab of going) {
+    if (isDocument(tab)) continue;
+    if (holds.has(tab)) {
+      passCloseCheck(tab, road, holds.get(tab), asked, true, flowHand(started));
+    } else {
+      closeChecks.delete(tab.id);
+      closeTab(tab.id, flowHand(started));
+    }
   }
 }
 
@@ -1740,12 +1846,13 @@ function tabMenuAt(tab, x, y, opener = null) {
     },
     { separator: true },
   );
+  const going = tabsToClose(tab);
   items.push(
     {
-      label: t("tab.close", "탭 닫기"),
+      label: going.length > 1 ? t("tab.closePicked", "탭 {{n}}개 닫기", { n: going.length }) : t("tab.close", "탭 닫기"),
       action: "tab.close",
       disabled: tab.pinned,
-      run: () => closeTab(tab.id),
+      run: () => (going.length > 1 ? closeTabRun(going) : closeTab(tab.id)),
     },
     {
       label: t("tab.closeOthers", "나머지 탭 닫기"),
@@ -2545,11 +2652,10 @@ const worktreeChildren = new Map();
 function paintProjectName(name) {
   // The window's chrome wears the ZeroCode wordmark, not the open folder's
   // name: Orca keeps the project in the sidebar and shows the app in the
-  // titlebar (its "Titlebar App Name"), so the titlebar and status-bar slots
-  // stay empty and the sidebar's own label carries which folder is open. Live
-  // report 2026-08-14: "ZO zerocode" read as the brand said twice.
+  // titlebar (its "Titlebar App Name"), so the titlebar's slot stays empty and
+  // the sidebar's own label carries which folder is open. Live report
+  // 2026-08-14: "ZO zerocode" read as the brand said twice.
   el("project").textContent = "";
-  el("sb-project").textContent = "";
   say(el("aside-project"), () => name ?? t("app.project", "프로젝트"));
 }
 
@@ -2618,6 +2724,10 @@ async function mayLeaveLiveAgents(target) {
   return answer === true;
 }
 
+/* Rust stands in the new project from `open_project`'s answer on, and `activeWorktreePath` only once the list is
+ * read again. A command of several steps stops in between (`leftWorkspace`). */
+let projectMoving = false;
+
 /* Move this window to another project.
  *
  * Orca switches in place and keeps its projects in the sidebar; opening a
@@ -2648,23 +2758,29 @@ async function switchProject(path) {
   // would write into it. (Terminals hold an absolute cwd, which is why they
   // may stay when these may not.)
   if (!(await letGoOfDocuments())) return null;
-  const root = await invoke("open_project", { path });
-  // Same as a worktree pick: the column that offered this row is beside the
-  // settings screen, not under it.
-  setSettingsOpen(false);
-  closedProjects.delete(root);
-  startupFoldProjects.delete(root);
-  handFoldedProjects.delete(root);
-  sidebarHiddenProjects.delete(root);
-  // The lane ROWS go — they hang under worktree rows the sidebar is about to
-  // stop naming — and their processes are not closed here. Terminal tabs are
-  // deliberately not walked here at all.
-  for (const id of [...lanes.keys()]) removeLane(id);
-  // Pairs, and the file panel walks them with `for…of` — emptying them to an
-  // object takes the tree down on the very next paint, which is the paint
-  // three lines below this one.
-  vcsCodes = [];
-  await refreshWorktrees();
+  let root;
+  projectMoving = true;
+  try {
+    root = await invoke("open_project", { path });
+    // Same as a worktree pick: the column that offered this row is beside the
+    // settings screen, not under it.
+    setSettingsOpen(false);
+    closedProjects.delete(root);
+    startupFoldProjects.delete(root);
+    handFoldedProjects.delete(root);
+    sidebarHiddenProjects.delete(root);
+    // The lane ROWS go — they hang under worktree rows the sidebar is about to
+    // stop naming — and their processes are not closed here. Terminal tabs are
+    // deliberately not walked here at all.
+    for (const id of [...lanes.keys()]) removeLane(id);
+    // Pairs, and the file panel walks them with `for…of` — emptying them to an
+    // object takes the tree down on the very next paint, which is the paint
+    // three lines below this one.
+    vcsCodes = [];
+    await refreshWorktrees();
+  } finally {
+    projectMoving = false;
+  }
   // The switch lands on that project's active workspace — a stop in the walk.
   if (activeWorktreePath) recordNavVisit(activeWorktreePath);
   // Read the directory and its git decoration together, then paint once. The
@@ -2888,6 +3004,8 @@ function setAddProject(on, step = "start") {
         : "addproj-q",
   });
   showAddProjectStep(step);
+  // 「열기…」가 여는 시스템 창은 준비에 반 초쯤 걸린다 — 누르기 전에 시작해 둔다.
+  void invoke("ready_folder_panel").catch(() => {});
 }
 
 function showAddProjectStep(step) {
@@ -3668,9 +3786,11 @@ el("aside-refresh").addEventListener("click", () => {
 el("aside-find").addEventListener("click", () => openPalette("file"));
 el("aside-root").addEventListener("click", () => {
   // Back to the top of the tree: clear the search that may be narrowing it,
-  // then reread from the project root.
+  // then reread from the project root with every folder shut.
   fileSearch.value = "";
+  void runFileSearch();
   setActivityItem("files");
+  fileTree.replaceChildren();
   loadTree(fileTree, "").catch(showError);
 });
 
@@ -6953,6 +7073,8 @@ async function refreshWorktrees() {
     noteArtifactLandings();
     if (!projectsRead) seedStartupProjectFolds(projects);
     projectsRead = true;
+    // Here, on every list read: below, a list that draws the same rows returns early.
+    void dropVanishedCheckouts();
     worktreePoll.sync();
     // 새로 나타난 행은 얼려 둔 판에 없다. 멤버십이 움직인 것은 에이전트가 한 턴
     // 돈 것과 다른 사건이므로 정착을 기다리지 않고 여기서 곧바로 다시 잰다.
@@ -11228,8 +11350,8 @@ sidebarMenu.addEventListener("keydown", (event) => {
 // choice, even in the same worktree, supersedes every await of the first.
 let latestNavigation = null;
 
-function beginNavigation(term = null) {
-  latestNavigation = { term, hand: handMoved };
+function beginNavigation(term = null, tab = null) {
+  latestNavigation = { term, tab, hand: handMoved };
   return latestNavigation;
 }
 
@@ -14675,6 +14797,33 @@ async function dropWorktreeSurfaces(path, hand) {
   return true;
 }
 
+/* A checkout can also go by a hand that is none of the three doors above: the
+ * beat takes a finished worker's back (`worktree:removed`), an agent gives its
+ * own to `git worktree remove`. Its row leaves the list, so nobody can reach
+ * the tabs this window still holds for it — and a browser tab's page ran on
+ * there unseen, kept its memory and its seat among the work browsers until no
+ * agent could open another (2026-12-24: 157 pages behind a handful of tabs).
+ *
+ * The list alone is not the word for it: a repository git could not read loses
+ * its rows in the same shape, so the disk is asked. And a checkout where
+ * something still lives — a terminal, a conversation on a wire, a document
+ * whose text was never saved, a tab of an agent that runs elsewhere — waits for
+ * a refresh after that is gone. */
+async function dropVanishedCheckouts() {
+  const listed = new Set(projects.flatMap((project) => (project.worktrees ?? []).map((one) => one.path)));
+  const left = [...new Set(tabs.map((one) => one.worktree))].filter((path) => path && !listed.has(path));
+  if (left.length === 0) return;
+  const gone = new Set(await invoke("checkouts_gone", { paths: left }).catch(() => []));
+  for (const path of detachedAgents.values()) gone.delete(path);
+  for (const one of tabs) {
+    const owner = Number(one.workspace?.ownerTerm ?? NaN);
+    const talks = one.worker?.wire && !one.worker.endedAt;
+    if (one.kind === "term" || one.kind === "lane" || talks || isDirty(one)
+      || tabOfTerm(owner) || detachedAgents.has(owner)) gone.delete(one.worktree);
+  }
+  for (const path of gone) await dropWorktreeSurfaces(path);
+}
+
 /* `hand` is the removal's (`flowHand`): the shells standing in the checkout
  * end with it. */
 async function finishWorktreeRemoval(worktree, hand) {
@@ -17444,23 +17593,15 @@ function paintFloatTrigger(preview = null) {
   return spot;
 }
 
-/* What the button says. The tooltip composes English "Show"/"Minimize" into a
- * localized tail — Orca's own quirk, kept verbatim: its code passes the bare
- * words while the tail is translated (`value0: open ? "Minimize" : "Show"`),
- * which is exactly what its Korean UI shows. */
+/* What the button says: what a press does, and in its tooltip the keys that do the same. */
 function paintFloatToggleState() {
   const open = !termFloat.hidden;
+  const words = open
+    ? t("float.minimize", "플로팅 워크스페이스 최소화")
+    : t("float.show", "플로팅 워크스페이스 표시");
   floatToggle.setAttribute("aria-pressed", open ? "true" : "false");
-  floatToggle.setAttribute(
-    "aria-label",
-    open
-      ? t("float.minimize", "플로팅 워크스페이스 최소화")
-      : t("float.show", "플로팅 워크스페이스 표시"),
-  );
-  floatToggle.dataset.tip = t("float.toggleTip", "{{state}} 플로팅 워크스페이스({{chord}})", {
-    state: open ? "Minimize" : "Show",
-    chord: chordSaid("terminal.toggle", chordLabel("mod+alt+a")),
-  });
+  floatToggle.setAttribute("aria-label", words);
+  floatToggle.dataset.tip = `${words} (${chordSaid("terminal.toggle", chordLabel("mod+alt+a"))})`;
 }
 
 let floatTriggerDrag = null;
@@ -17974,6 +18115,8 @@ el("nav-skills").addEventListener("click", openSkillsView);
  * borrowing only the outer insets before splitting into even rows. */
 const navRows = document.querySelector(".nav-rows");
 const navMarks = [...navRows.children].filter((child) => child.classList.contains("nav-row"));
+/* A mark's name, as its button says it. */
+const navName = (row) => row.querySelector("[data-i18n]").textContent;
 function fitNavMarks() {
   const shown = navMarks.filter((mark) => !mark.hidden).length;
   const style = getComputedStyle(navRows);
@@ -18037,7 +18180,8 @@ const CHAT_WAIT_LABELS = {
   failed: { key: "yourTurn.kindFailed", word: "실패" },
   paused: { key: "board.autonomy.paused", word: "일시 정지" },
 };
-/* The groups that stand open; 「오늘 끝남」 starts folded, as in the draft. */
+/* The groups that stand open; 「오늘 끝남」 starts folded, as in the draft. A
+ * group the person folded or opened comes back that way (`chatListNotes.folds`). */
 const chatListOpen = new Set(["pinned", "waiting", "working"]);
 let chatListDrawn = "";
 // What of the drawing stands rows: the time words and the pane in front change no row's height (`white-space: nowrap`).
@@ -18089,15 +18233,22 @@ function readChatListNotes() {
     const held = JSON.parse(localStorage.getItem(CHAT_LIST_STORE) ?? "{}");
     const pinned = new Set(Array.isArray(held.pinned) ? held.pinned.filter((key) => typeof key === "string") : []);
     const away = new Map(Object.entries(held.away ?? {}).filter(([, state]) => typeof state === "string"));
+    const folds = new Map(Object.entries(held.folds ?? {}).filter(([, open]) => typeof open === "boolean"));
     trimCollection(pinned, CHAT_LIST_NOTE_LIMIT);
     trimCollection(away, CHAT_LIST_NOTE_LIMIT);
-    return { pinned, away };
+    return { pinned, away, folds };
   } catch {
-    return { pinned: new Set(), away: new Map() };
+    return { pinned: new Set(), away: new Map(), folds: new Map() };
   }
 }
 
 const chatListNotes = readChatListNotes();
+for (const [name, open] of chatListNotes.folds) standChatGroupOpen(name, open);
+
+function standChatGroupOpen(name, open) {
+  if (open) chatListOpen.add(name);
+  else chatListOpen.delete(name);
+}
 
 function keepChatListNotes() {
   trimCollection(chatListNotes.pinned, CHAT_LIST_NOTE_LIMIT);
@@ -18106,6 +18257,7 @@ function keepChatListNotes() {
     localStorage.setItem(CHAT_LIST_STORE, JSON.stringify({
       pinned: [...chatListNotes.pinned],
       away: Object.fromEntries(chatListNotes.away),
+      folds: Object.fromEntries(chatListNotes.folds),
     }));
   } catch {
     // The notes last for this window.
@@ -18228,7 +18380,7 @@ function chatListGroups(now = Date.now()) {
       const facts = paneLedger.get(row.term);
       // A worker stands here only while it asks the person something: the
       // 「당신 차례」 rows this group replaces listed it then, and so does this.
-      if (facts && ledgerHoldsTask(facts) && !asks.has(row.term)) continue;
+      if (facts && ledgerHoldsTask(facts) && !asks.has(row.term) && !paneChoices.has(row.term)) continue;
       const state = agentRowState(row);
       const card = asks.get(row.term) ?? null;
       const paused = state === "paused";
@@ -18367,11 +18519,7 @@ function openChatRow(row) {
   if (!row) return;
   if (row.seenToken || row.said === "done") chatListSeenDone.add(row.seenToken ?? chatRowSeenToken(row));
   if (row.kind === "wire") {
-    if (row.tabWorktree && row.tabWorktree !== activeWorktreePath) {
-      void activateWorktree(row.tabWorktree).then((moved) => moved && setActiveTab(row.tabId));
-    } else {
-      setActiveTab(row.tabId);
-    }
+    void showWirePage({ id: row.tabId, worktree: row.tabWorktree });
     return;
   }
   if (row.kind === "turn") {
@@ -18642,8 +18790,11 @@ function chatListGroupNode(group) {
   head.append(mark, words, count, chevron);
   head.addEventListener("click", (event) => {
     if (event.detail > 1) return;
-    if (chatListOpen.has(group.name)) chatListOpen.delete(group.name);
-    else chatListOpen.add(group.name);
+    const open = !chatListOpen.has(group.name);
+    standChatGroupOpen(group.name, open);
+    // Kept at the press alone: what 「집중 보기」 opens for a while is not the person's fold.
+    chatListNotes.folds.set(group.name, open);
+    keepChatListNotes();
     paintChatList();
   });
   node.append(head);

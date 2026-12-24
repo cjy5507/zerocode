@@ -371,7 +371,7 @@ impl PendingTool {
     fn stays_a_step(&self) -> bool {
         self.presentation != ToolPresentation::TransientOnSuccess
             && self.result_name != ASK_USER_QUESTION_TOOL
-            && self.result_name != PLAN_SUBMISSION_TOOL
+            && !submits_a_plan(&self.result_name)
     }
 }
 
@@ -873,7 +873,7 @@ struct Ui {
     reporter: Option<HookReporter>,
     model: String,
     /// The model actually on the wire when it is not `model` — a
-    /// refusal or quota fallback, a deep-gate leg — with the footer's word for
+    /// refusal or quota fallback — with the footer's word for
     /// why. Set by `RenderBlock::WireModel`; cleared when a request goes out
     /// on the session model again, or when the person picks a model.
     wire: Option<super::wire_model::Badge>,
@@ -908,7 +908,8 @@ struct Ui {
     named_permission_mode: Option<PermissionMode>,
     /// Clone of the registry's shared permission cell, so Shift+Tab reaches a
     /// running turn. See [`PlainSession::permission_cell`] for what it does and
-    /// does not switch.
+    /// does not switch. Taken with the session a turn runs in
+    /// ([`App::lend_session`]).
     permission_cell: Option<std::sync::Arc<std::sync::Mutex<Option<PermissionMode>>>>,
     /// Display label used by the footer and session card (`~/…` below HOME).
     cwd: String,
@@ -1081,7 +1082,7 @@ async fn recv_agent_followup(pump: &mut Option<AgentCompletionPump>) -> AgentFol
 type AppEvents = PeekableEvents<InboxEvents, InputEvent>;
 
 /// What the shared autonomy driver borrows from the TUI: the app (session,
-/// screen, reporter) and the event stream a turn reads.
+/// screen) and the event stream a turn reads.
 struct TuiFrontend<'a> {
     app: &'a mut App,
     events: &'a mut AppEvents,
@@ -1098,10 +1099,6 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
 
     fn note(&mut self, level: SystemLevel, text: &str) {
         self.app.ui.note(level, text);
-    }
-
-    fn reporter(&self) -> Option<&HookReporter> {
-        self.app.ui.reporter.as_ref()
     }
 
     async fn run_turn(
@@ -1769,11 +1766,14 @@ fn question_rows(question: &view::Question, answers: Option<&[String]>) -> Vec<(
     question.call.rows()
 }
 
-/// The plan-submission tool whose result gets its own screen.
+/// Whether `name` is the plan-submission tool, whose result gets its own
+/// screen, under its own name or Claude Code's.
 ///
 /// `ExitPlanModeV2` never restores write permission — approval is a separate
 /// human action (`/plan off`). See `tools/src/plan_mode_v2.rs`.
-const PLAN_SUBMISSION_TOOL: &str = "ExitPlanModeV2";
+fn submits_a_plan(name: &str) -> bool {
+    core_types::tool_names::canonical_tool_name(name) == core_types::tool_names::PLAN_SUBMISSION
+}
 
 /// Pull the plan body and its saved path out of an `ExitPlanModeV2` result.
 ///
@@ -2275,9 +2275,6 @@ impl Ui {
     /// whole switch did.
     fn apply_live_permission_mode(&mut self, mode: PermissionMode) -> bool {
         self.permission_mode = mode;
-        // The person set the mode themselves: what plan mode kept to put back
-        // on leaving it is no longer theirs to have restored (153).
-        tools::forget_plan_mode_put_backs();
         write_permission_cell(self.permission_cell.as_deref(), mode)
     }
 
@@ -6627,7 +6624,7 @@ impl Ui {
                 if !is_error
                     && announced
                         .as_ref()
-                        .is_some_and(|pending| pending.result_name == PLAN_SUBMISSION_TOOL)
+                        .is_some_and(|pending| submits_a_plan(&pending.result_name))
                 {
                     if let Some((plan, plan_path)) = parse_submitted_plan(&body) {
                         let width = self.width();
@@ -7476,7 +7473,7 @@ impl App {
                 ctx_tokens: 0,
                 permission_mode: session.permission_mode,
                 named_permission_mode: session.named_permission_mode,
-                permission_cell: Some(session.permission_cell()),
+                permission_cell: None,
                 cwd,
                 session_cwd,
                 settings_path: crate::preferences::preferences_path(),
@@ -8190,7 +8187,7 @@ impl App {
     ///     [`Ui::block`] 에 먹인다 — 셀 조립부는 한 벌뿐이다.
     /// - **안전한 항목만 재생한다.** 원본이 "only safe-to-replay items are
     ///   rendered to avoid triggering side effects" 라 적는 자리이고,
-    ///   `PlainSession::replay_items` 가 이미 System·thinking 을 빼고
+    ///   `plain_session::replay_items_from` 이 이미 System·thinking 을 빼고
     ///   `ToolResult` 를 그 호출에 붙여 준다.
     ///
     /// 도구 미리보기·결과 본문은 라이브 스트림과 **같은 함수**로 만든다
@@ -8239,9 +8236,6 @@ impl App {
                 self.sync_goal_display();
                 self.session_card();
                 self.replay_history();
-                if let Some(channel) = events::channel() {
-                    channel.set_history(&self.session().replay_items());
-                }
             }
             response
         })
@@ -8608,6 +8602,18 @@ impl App {
         );
     }
 
+    /// The session, lent to work that runs while the screen keeps reading
+    /// keys, and with it the cell a mode changed meanwhile must land in: every
+    /// rebuilt session (`/model`, `/new`, `/resume`) has a cell of its own.
+    fn lend_session(&mut self) -> PlainSession {
+        let session = self
+            .session
+            .take()
+            .expect("the session is only away while a turn runs");
+        self.ui.permission_cell = Some(session.permission_cell());
+        session
+    }
+
     /// Apply one of the picker mappings and persist the session snapshot. The
     /// runtime's permission enforcer is intentionally left as the enforcement
     /// owner; TUI only changes its active mode through the existing setter.
@@ -8697,23 +8703,8 @@ impl App {
     }
 
     fn apply_goal_command(&mut self, raw: &str) {
-        let reporter = self.ui.reporter.clone();
         match self.session_mut().goal_command(raw) {
-            Ok(result) => {
-                self.ui.note(SystemLevel::Info, &result.notice);
-                let event = if result.notice.starts_with("goal: running") {
-                    Some("GoalStarted")
-                } else if result.notice.contains("paused") || result.notice.contains("stopped") {
-                    Some("GoalPaused")
-                } else if result.notice.contains("completed") {
-                    Some("GoalAchieved")
-                } else {
-                    None
-                };
-                if let (Some(reporter), Some(event)) = (reporter.as_ref(), event) {
-                    reporter.autonomy_goal(event, &self.ui.session_id, &result.notice);
-                }
-            }
+            Ok(result) => self.ui.note(SystemLevel::Info, &result.notice),
             Err(error) => self
                 .ui
                 .note(SystemLevel::Error, &format!("goal command failed: {error}")),
@@ -9267,10 +9258,7 @@ impl App {
                 };
             }
         };
-        let mut session = self
-            .session
-            .take()
-            .expect("the session is only away while a turn runs");
+        let mut session = self.lend_session();
         let saved_permission =
             autonomous_writes.map(|writes| session.begin_autonomous_turn(writes));
         let ui = &mut self.ui;
@@ -9297,9 +9285,7 @@ impl App {
             ui.note(SystemLevel::Info, &crate::status_format::window_notice_line(&input.text));
         }
         if let Some(followup) = agent_followup {
-            let agent_result = followup.render_block(&turn_scaffold.ids);
-            let _ = turn_scaffold.publish(&agent_result);
-            ui.block(agent_result);
+            ui.block(followup.render_block(&turn_scaffold.ids));
         }
         if let Some(inbox) = session.agent_notification_inbox() {
             if let Some(agent_completion_pump) = self.agent_completion_pump.as_ref() {
@@ -9340,7 +9326,7 @@ impl App {
         let mut subagent_watcher_open = true;
         let route_fact = &mut self.route_fact;
         // Whatever the previous turn last published is seen now, so this
-        // turn's first `changed()` is its own opening fact, not a stale word.
+        // turn's first `changed()` is its own fact, not a stale word.
         let _ = route_fact.borrow_and_update();
         let mut route_fact_open = true;
         let active_effort = &mut self.active_effort;
@@ -9644,10 +9630,7 @@ impl App {
     /// be taken up after it like one typed behind a turn.
     #[allow(clippy::too_many_lines)] // `/compact` select! 루프와 종료 정리가 한 자리에.
     async fn compaction(&mut self, focus: Option<String>, events: &mut AppEvents) -> TurnOutcome {
-        let mut session = self
-            .session
-            .take()
-            .expect("the session is only away while a turn runs");
+        let mut session = self.lend_session();
         let (mut scaffold, mut block_rx) = TurnScaffold::start(&mut session);
         let mut job = scaffold.launch().spawn_compact(session, focus);
         let ui = &mut self.ui;
@@ -21372,7 +21355,8 @@ mod tests {
     }
 
     /// Plan submission left the wire in t-2903 (its seat went to `Agent`), so
-    /// a strict provider reaches `ExitPlanModeV2` through `CapabilityInvoke`.
+    /// a strict provider reaches `ExitPlanModeV2` through `CapabilityInvoke`,
+    /// and a model may call it by Claude Code's name, `ExitPlanMode`.
     /// The plan screen keys on the EFFECTIVE name: matched on the wire name it
     /// would fall back to the ordinary tool cell, and the human asked to
     /// approve the plan would see one JSON `message` line instead of the plan.
@@ -21390,6 +21374,16 @@ mod tests {
                 "plan-wrapped",
                 "CapabilityInvoke",
                 json!({ "name": "ExitPlanModeV2", "input": { "plan": "## Do the thing" } }),
+            ),
+            (
+                "plan-direct-claude-code",
+                "ExitPlanMode",
+                json!({ "plan": "## Do the thing" }),
+            ),
+            (
+                "plan-wrapped-claude-code",
+                "CapabilityInvoke",
+                json!({ "name": "ExitPlanMode", "input": { "plan": "## Do the thing" } }),
             ),
         ] {
             let preview = preview_tool_input(name, &input);
@@ -21422,8 +21416,8 @@ mod tests {
         let frame = finish_tool_frame(&mut ui);
         assert_eq!(
             frame.matches("Proposed Plan").count(),
-            2,
-            "both the direct and the wrapped submission must take the plan screen: {frame:?}"
+            4,
+            "a submission takes the plan screen under either name, direct or wrapped: {frame:?}"
         );
     }
 

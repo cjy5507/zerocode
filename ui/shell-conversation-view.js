@@ -3812,7 +3812,8 @@ function nowSaidOf(list, run) {
  * left as it stands. */
 function helperReportOf(run) {
   const id = run.helper?.id;
-  if (run.status !== "done" || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
+  // While its file is still being read to the end, what stands last is not its last word.
+  if (run.status !== "done" || run.helper.readingOn || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
   // The report is the last thing the helper SAID. What it did after saying it — a
   // hand-in call, a closing thought — leaves it standing, so long as every call
   // came back and no person cut the helper short: a call with no answer, or the
@@ -3905,8 +3906,10 @@ function dropHelperReport(list, card) {
 }
 
 /* Keeps the list's report as the run has it. Returns true when the report has
- * just been put up — the list then starts at its top, where the report is. */
-function syncHelperReport(list, run) {
+ * just been put up — the list then starts at its top, where the report is.
+ * `follow` is whether the list stood at its foot before this paint put its rows
+ * in: a last answer taller than the page has already left the foot behind. */
+function syncHelperReport(list, run, follow = chatFollows(list)) {
   const turn = helperReportOf(run);
   const held = list.__report ?? null;
   if (turn === null) {
@@ -3917,7 +3920,7 @@ function syncHelperReport(list, run) {
     paintReportDoor(list, held);
     return false;
   }
-  if (!held && !chatFollows(list)) return false;
+  if (!held && !follow) return false;
   if (held) dropHelperReport(list, held);
   const card = reportNode(list, run, turn);
   const anchor = [...list.children].find((child) => child.dataset.turn !== undefined && !child.classList.contains("is-user")) ?? null;
@@ -5639,6 +5642,7 @@ function conversationControlError(error) {
   const text = String(error);
   if (text.includes("conversation-busy") || text.includes("conversation-controls-busy")) return t("worker.recoveryBusy", "진행 중인 작업과 대기 메시지를 마친 뒤 사용할 수 있습니다.");
   if (text.includes("stale") || text.includes("session-changed")) return t("worker.recoveryChanged", "대화가 바뀌었습니다. 대상을 다시 확인해 주세요.");
+  if (text.includes("checkpoint-unmapped-no-edits")) return t("worker.recoveryNoEdits", "이 턴부터 기록된 파일 변경이 없습니다. 셸 명령으로 바뀐 파일과 zo를 다시 열기 전의 변경은 기록에 없습니다.");
   if (text.includes("checkpoint-unmapped")) return t("worker.recoveryUnmapped", "이 대화와 파일 체크포인트의 연결을 확인할 수 없습니다.");
   if (text.includes("read-only")) return t("worker.recoveryReadOnly", "읽기 전용 세션에서는 파일을 복원할 수 없습니다.");
   if (text.includes("conflicted")) return t("worker.recoveryConflict", "다른 변경이 있는 파일이 있어 복원하지 않았습니다. 변경 내용을 확인해 주세요.");

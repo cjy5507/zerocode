@@ -100,8 +100,7 @@ const PANE_OF = {
   "confirm-close-pinned": "permissions",
   "ask-before-delete-worktree": "permissions",
   "ask-before-delete-automation": "permissions",
-  "show-automations": "appearance",
-  "show-tasks": "appearance",
+  "sidebar-icons": "appearance",
   "worktree-prefix": "git",
   "source-control-group-order": "git",
   "source-control-compare-base": "git",
@@ -1200,8 +1199,8 @@ function showSettingsPane(pane) {
   if (pane === "orchestration" && orchReport === null && !orchLoading) {
     void refreshOrchestration();
   }
-  // The worker rows and the routing classifier stand here (t-75762 v2,
-  // decision 4) and paint from the same settings answer the model pane reads.
+  // The worker rows stand here (t-75762 v2, decision 4) and paint from the
+  // same settings answer the model pane reads.
   if (pane === "orchestration" && arriving) void refreshTypeSafe();
   if (pane === "computer-use" && arriving) {
     void paintRealPhone({ restore: true });
@@ -6221,7 +6220,7 @@ function accountUsedPercent(provider, id) {
 const PANE_STANCE_WORDS = Object.freeze({
   turn_end: {
     said: { key: "usage.paneTurnEnd", word: "턴 끝에 옮김" },
-    tip: { key: "usage.paneTurnEndTip", word: "일하는 중이라 이 턴이 끝나면 같은 워커·같은 대화로 새 기본 계정에 옮깁니다" },
+    tip: { key: "usage.paneTurnEndTip", word: "턴이 끝나면 같은 대화로 새 기본 계정에 옮깁니다" },
   },
   moving: {
     said: { key: "usage.paneMoving", word: "옮기는 중" },
@@ -6239,7 +6238,21 @@ const PANE_STANCE_WORDS = Object.freeze({
     said: { key: "usage.paneLeft", word: "옛 계정에 남음" },
     tip: { key: "usage.paneLeftTip", word: "새 기본 계정으로 옮길 수 없어 이 계정에 남았습니다 — 까닭은 창의 로그에 있습니다" },
   },
+  unread: {
+    said: { key: "usage.paneUnread", word: "설정 확인 못 함" },
+    tip: { key: "usage.paneUnreadTip", word: "모델 · 노력 · 권한 모드를 확인하지 못해 그대로 두었습니다 — 닫고 다시 열면 새 계정으로 이어집니다" },
+  },
+  permission: {
+    said: { key: "usage.panePermission", word: "권한 모드가 다름" },
+    tip: { key: "usage.panePermissionTip", word: "지금 권한 모드 그대로는 다시 열 수 없어 두었습니다 — 닫고 다시 열면 새 계정과 설정한 권한 모드로 이어집니다" },
+  },
 });
+
+/* 기본 계정이 아닌 계정으로 도는 판: 상태 막대가 세고, 사용량 판이 하나씩 말한다. */
+function panesOnOldAccount({ state }) {
+  const { plan } = state.usage;
+  return plan?.active ? (plan.panes ?? []).filter((pane) => pane.account && pane.account !== plan.active) : [];
+}
 
 /* 판 하나가 도는 계정과 그 몫(t-46106): 「a…0554 12%」, 기본이 아닌 계정이면
  * 「옛 계정 a…6252 98% — 턴 끝에 옮김」. 행은 그 판의 로그인을, 막대는 기본 계정을
@@ -6526,7 +6539,7 @@ function accountNextWords(provider) {
   if (moves.length > 0) parts.push(t("usage.nextWalled", "한도에 닿은 판 {{count}}", { count: moves.length }));
   // Panes still on another account than the default (t-46106): the ones a
   // switch moves at their turn's end, the person's, and the ones left.
-  const away = (plan.panes ?? []).filter((pane) => pane.account && pane.account !== plan.active).length;
+  const away = panesOnOldAccount(provider).length;
   if (away > 0) parts.push(t("usage.nextAway", "옛 계정 판 {{count}}", { count: away }));
   parts.push({
     off: t("settings.accounts.autoSwitchOff", "끔"),
@@ -6556,6 +6569,7 @@ async function refreshAccountUsage(provider, force = false) {
   // only where their words moved. The page's first reading can answer before the
   // script that draws them has loaded.
   if (typeof paintWorktreeAgents === "function") paintWorktreeAgents();
+  if (typeof paintUsagePanel === "function") paintUsagePanel();
   // While a reading is out, ask again — the backend's floor makes the asking free.
   clearTimeout(state.usageAsk.handle);
   if (fetching) {
@@ -8041,17 +8055,6 @@ function initTypeSafeEvents() {
     openJevView();
   });
   el("jev-new-decision")?.addEventListener("click", () => void newJevDecisionFromSettings());
-  el("route-classifier-choices")?.addEventListener("change", (event) => {
-    const mode = event.target.value;
-    void runKeyCardStep(CLASSIFIER_CARD, () => invoke("set_route_classifier", { mode }), (state) => {
-      if (!state.classifier?.reaches) {
-        return t("settings.classifier.nowOff", "바꿨습니다 — 키워드 판정만 쓰고, 「모델 선택 판단」도 판단을 요청하지 않습니다.");
-      }
-      return state.classifier.probes
-        ? t("settings.classifier.nowProbes", "이제 빠른 등급 모델에게도 묻습니다.")
-        : t("settings.classifier.nowQuiet", "바꿨습니다 — 이 방식은 빠른 등급 모델에게 묻지 않습니다.");
-    });
-  });
   el("summon-profiles-table")?.addEventListener("change", workerCellChanged);
   el("summon-profiles-table")?.addEventListener("click", (event) => {
     const reset = event.target.closest?.(".worker-models-reset");
@@ -8507,71 +8510,6 @@ function jevSeatChoice(state, seat) {
   return row?.modes?.find((choice) => choice.mode === row.mode) ?? null;
 }
 
-/* The routing classifier's four choices, each named by what it DOES — the same
- * rule the seat switches keep, and for the same reason: the words a classifier
- * setting may hold live in `zerocode_core::jev::ClassifierMode` and are
- * spelled nowhere else. What this page reads off a choice is whether the
- * classifier asks anything at all, whether it reads markers a person wrote,
- * and whether it calls a probe. Each is a card with what it does under its
- * name, so the four are told apart without opening anything; what the routing
- * seat does under them is a line of its own (`paintClassifierGate`). */
-function paintClassifierChoices(host, classifier) {
-  host.replaceChildren();
-  for (const choice of classifier.modes ?? []) {
-    let name;
-    let about;
-    if (!choice.runs) {
-      name = t("settings.classifier.modeOff", "끔");
-      about = t("settings.classifier.offAbout", "난이도를 정할 때 아무에게도 묻지 않습니다. 모델은 키워드 판정으로 고릅니다.");
-    } else if (choice.probes) {
-      name = t("settings.classifier.modeProbed", "키워드 + 빠른 모델 확인");
-      about = t("settings.classifier.probedAbout", "이 세션 공급자의 빠른 모델에 한 번 더 묻습니다(출력 약 200토큰). 늦거나 실패하면 키워드 판정을 씁니다.");
-    } else if (choice.markers) {
-      name = t("settings.classifier.modeMarkers", "키워드 + 과업 표시");
-      about = t("settings.classifier.markersAbout", "사람이 과업에 적어 둔 표시도 읽습니다. 빠른 모델에는 묻지 않습니다.");
-    } else {
-      name = t("settings.classifier.modeWords", "키워드만");
-      about = t("settings.classifier.wordsAbout", "과업 글의 키워드로 정합니다. 빠른 모델에는 묻지 않습니다.");
-    }
-    const card = workerNode("label", "route-classifier-choice");
-    const input = workerNode("input");
-    input.type = "radio";
-    input.name = "route-classifier";
-    input.value = choice.mode;
-    input.checked = choice.mode === classifier.mode;
-    input.disabled = typesafeBusy;
-    card.append(input, workerNode("span", "route-classifier-name", name), workerNode("span", "route-classifier-about", about));
-    host.append(card);
-  }
-}
-
-/* The feature the classifier gates, as the backend names it, and whether the
- * mode it stands at can reach anything at all. A feature that asks while
- * nothing calls a probe is a promise of a judgment that is never made — said
- * beside the classifier, which is what changes it. */
-function paintClassifierGate(state) {
-  const classifier = state.classifier;
-  const host = el("route-classifier-choices");
-  if (host && classifier) paintClassifierChoices(host, classifier);
-  // The feature is reached under every word but `off` (t-6346); the probe is
-  // a separate question neither line below asks.
-  const asks = Boolean(classifier) && (jevSeatChoice(state, classifier.gates)?.asks ?? false);
-  const notice = el("route-classifier-unreachable");
-  if (notice) notice.hidden = !(asks && !classifier.reaches);
-  // Under a word that reaches it, whether the feature is asked as well — said
-  // as the fact it is now rather than as a condition, because a feature Jev
-  // was never switched on for is off without anybody having turned it off.
-  const seat = el("route-classifier-seat");
-  if (seat) {
-    seat.hidden = !classifier?.reaches;
-    if (!seat.hidden) {
-      seat.textContent = asks
-        ? t("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.")
-        : t("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
-    }
-  }
-}
-
 async function refreshTypeSafe() {
   initTypeSafeEvents();
   const settled = (pending) => new Promise((resolve) => {
@@ -8659,7 +8597,6 @@ function paintTypeSafe(state) {
   }
   paintTypeSafeModel(state);
   paintWorkerModels(state);
-  paintClassifierGate(state);
   paintTypeSafeSave();
   // The dashboard wears the same switch and reads the same features; a press
   // made here, or a fresh count, reaches it through this one paint.
@@ -8680,9 +8617,9 @@ function paintTypeSafeStatus(text, evidence = {}) {
   paintSettingsStatus(el("typesafe-status"), judgmentProviderController.failure(text) ?? text, evidence);
 }
 
-/* The worker rows and the classifier answer beside themselves, on the
- * orchestration pane they moved to (t-75762 v2, decision 4); the rest of
- * their hands are the TypeSafe card's, whose settings answer they paint. */
+/* The worker rows answer beside themselves, on the orchestration pane they
+ * moved to (t-75762 v2, decision 4); the rest of their hands are the TypeSafe
+ * card's, whose settings answer they paint. */
 const WORKER_MODELS_CARD = {
   busy: () => typesafeBusy,
   setBusy: (busy) => {
@@ -8694,13 +8631,6 @@ const WORKER_MODELS_CARD = {
   paint: (state) => paintTypeSafe(state),
   say: (text, evidence) => paintSettingsStatus(el("orch-models-status"), judgmentProviderController.failure(text) ?? text, evidence),
   standing: (state) => typesafeStanding(state),
-};
-
-/* The classifier stands on its own card beside the worker models and
- * answers there; the rest of its hands are the TypeSafe card's. */
-const CLASSIFIER_CARD = {
-  ...WORKER_MODELS_CARD,
-  say: (text, evidence) => paintSettingsStatus(el("route-classifier-status"), judgmentProviderController.failure(text) ?? text, evidence),
 };
 
 /* The switch at the judgment card's head answers beside itself (t-75762
@@ -9142,34 +9072,22 @@ function routerSaveRefusal(error) {
     : failure.message;
 }
 
-/* ---- which shortcut rows the column shows ----
+/* ---- which marks the strip shows ----
  *
- * Orca's two are settings — `showTasksButton !== false` and
- * `showAutomationsButton !== false`, both on unless somebody turned them off —
- * and its row menu offers `Hide from sidebar`
- * (`App-BaqTRjaA.js:8683-8807`, docs/reverse/orca-ui-inventory.md 1-k).
- *
- * Both halves ship together, deliberately. A hide with no way back is not a
- * preference, it is a control that removes a destination for good — so the
- * gesture that puts a row away and the switch that brings it back are one
- * change. The answer is kept by the backend rather than here, for the reason
- * the theme is: it arrives in the boot report, so a row that was put away
- * never paints at all instead of vanishing a frame later. */
-const SHORTCUT_ROWS = [
-  { name: "tasks", id: "nav-tasks" },
-  { name: "automations", id: "nav-automations" },
-];
+ * Every mark can be put away, and all stand until somebody does. One menu holds
+ * them all, a tick for each that stands (VS Code's activity bar has the same):
+ * a right click on the strip raises it, and so does the setting's button, so the
+ * gesture that puts a mark away and the one that brings it back are one change.
+ * The answer is the backend's and comes with the boot report, so a mark that was
+ * put away never paints at all instead of vanishing a frame later. */
+const SHORTCUT_ROWS = navMarks.map((row) => ({ name: row.id.slice("nav-".length), row }));
 const hiddenShortcuts = new Set();
 
 function paintShortcuts() {
-  for (const row of SHORTCUT_ROWS) {
-    const away = hiddenShortcuts.has(row.name);
-    el(row.id).hidden = away;
-    el(`show-${row.name}`).checked = !away;
+  for (const { name, row } of SHORTCUT_ROWS) {
+    if (name !== "knowledge") writeHidden(row, hiddenShortcuts.has(name));
   }
-  // The strip itself never goes: it carries the search and every other
-  // destination too, so putting both shortcut rows away only closes their two
-  // cells (it used to hide the whole nav — inbox and search with it).
+  paintKnowledgeEntry();
 }
 
 function setShortcutHidden(name, away) {
@@ -9182,20 +9100,27 @@ function setShortcutHidden(name, away) {
   });
 }
 
-for (const row of SHORTCUT_ROWS) {
-  el(row.id).addEventListener("contextmenu", (event) => {
-    event.preventDefault();
-    openSidebarMenu(event.clientX, event.clientY, [
-      {
-        label: t("sidebar.hideFromSidebar", "사이드바에서 숨기기"),
-        run: () => setShortcutHidden(row.name, true),
-      },
-    ]);
-  });
-  el(`show-${row.name}`).addEventListener("change", (event) => {
-    setShortcutHidden(row.name, !event.target.checked);
-  });
+function openShortcutMenu(x, y, opener = null) {
+  openSidebarMenu(x, y, [
+    { caption: t("settings.sidebar.icons", "사이드바 아이콘") },
+    ...SHORTCUT_ROWS.filter(({ name }) => name !== "knowledge" || secondBrainVault !== "").map(({ name, row }) => ({
+      check: true,
+      label: navName(row),
+      checked: !hiddenShortcuts.has(name),
+      run: () => setShortcutHidden(name, !hiddenShortcuts.has(name)),
+    })),
+  ], opener);
 }
+
+navRows.addEventListener("contextmenu", (event) => {
+  if (event.target !== navRows && !event.target.closest(".nav-row")) return;
+  event.preventDefault();
+  openShortcutMenu(event.clientX, event.clientY);
+});
+el("sidebar-icons").addEventListener("click", (event) => {
+  const box = event.currentTarget.getBoundingClientRect();
+  openShortcutMenu(box.left, box.bottom + 4, event.currentTarget);
+});
 
 /* ---- how wide the columns are ----
  *
@@ -14170,13 +14095,15 @@ async function adoptAutomationRun(run, { focus }) {
   // The stage only draws the active workspace's tabs, so watching a run in
   // another checkout means going there first — the same order the board's own
   // door uses (`openPaneFromBoard`), for the same reason.
-  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return tab;
+  if (tab.worktree !== activeWorktreePath &&
+      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return tab;
   setActiveTab(tab.id);
   // A division got this shell in as a pane, and the ask was to WATCH it: the
   // keyboard follows into the run's own pane — the other half of the
   // asymmetry whose background side leaves hands exactly where they were.
   if (tab.activePane !== term && paneLeaves(tab.layout).includes(term)) {
     tab.activePane = term;
+    tab.expandedPane = null;
     renderPanes(tab);
     updateStage();
     keySink.focus();

@@ -27,7 +27,6 @@ mod server;
 mod tailscale;
 mod tls;
 mod view;
-mod voice;
 mod web_push;
 mod workspace;
 
@@ -1212,10 +1211,6 @@ impl Window for AppWindow {
     ) -> Option<Box<dyn assistant::Conversation>> {
         let state = self.app.state::<AppState>();
         assistant::start(state.config_root(), agent, model, effort).ok()
-    }
-
-    fn voice(&self, action: voice::Action<'_>) -> Option<serde_json::Value> {
-        voice::invoke(action)
     }
 
     fn history(
@@ -3877,6 +3872,7 @@ mod tests {
                 ask_from_hook,
                 approval: None,
                 autonomy: None,
+                choice: false,
             }
         };
 
@@ -4097,6 +4093,7 @@ mod tests {
             ask_from_hook: true,
             approval: None,
             autonomy,
+            choice: false,
         };
         let group = |agent: &PaneAgent| {
             super::project_agent(agent, Some("/Users/dev/checkout-a"), None).map(|view| view.group)

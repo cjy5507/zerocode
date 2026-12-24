@@ -307,7 +307,9 @@ listen("notify:activate", async (event) => {
   if (typeof said?.worktree !== "string") return;
   const rang = performance.now();
   if (said.worktree !== activeWorktreePath
-    && !(await activateWorktree(said.worktree, { answering: "notify:activate" }))) {
+    && !(await activateWorktree(said.worktree, {
+      answering: "notify:activate", navigation: beginNavigation(said.term ?? null),
+    }))) {
     return;
   }
   // The person pressed a row or a tab while the checkout answered: their move
@@ -1806,7 +1808,31 @@ function paintUsageRoster(host) {
     host.appendChild(none);
     return;
   }
-  for (const provider of providers) host.appendChild(usageRosterRow(provider));
+  for (const provider of providers) {
+    const row = usageRosterRow(provider);
+    const accounts = usageAccounts(provider);
+    if (accounts) row.append(...panesOnOldAccount(accounts).map((pane) => oldAccountPaneRow(provider, pane)));
+    host.appendChild(row);
+  }
+}
+
+/* 옛 계정으로 도는 판 하나: 이름, 왜 아직 그 계정인지, 누르면 그 판으로. */
+function oldAccountPaneRow(provider, { term, stance }) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "usage-old-pane";
+  const name = document.createElement("span");
+  name.textContent = agentRowPrimary({ term, tab: tabOfTerm(term), agent: provider.id }, "");
+  const why = document.createElement("span");
+  why.textContent = t(PANE_STANCE_WORDS[stance].tip.key, PANE_STANCE_WORDS[stance].tip.word);
+  button.append(name, why);
+  button.addEventListener("click", () => {
+    setUsageOpen(false);
+    leavePagesForStage();
+    const tab = tabOfTerm(term);
+    void focusAgentPane(tab?.worktree ?? null, tab?.id ?? null, term, provider.id);
+  });
+  return button;
 }
 
 /* 팝오버의 발 밑 두 줄이 가는 곳. 원본과 같은 두 곳이다(`:326-343`): 숫자의
@@ -4069,15 +4095,26 @@ function noteUsageMayHaveMoved() {
  * repository is real work, and the panel re-reads itself when it opens. */
 const SCM_SETTLE_MS = 1_500;
 
+/* Whether files may have changed while the file tree was out of sight: it is read when it shows again. */
+let treeOwed = false;
+
 function refreshScmIfShowing() {
+  treeOwed = !fileTreeShowing();
   // The file tree wears the same answer (t-24298): its badges, numbers and
   // head go stale exactly like the panel's list, so either one on screen is
   // somebody looking.
   if (el("activity-scm").hidden && !fileTreeShowing()) return;
-  refreshScm().catch(() => {});
+  // The folders on screen are read after git: it does not name every file that
+  // came or went (a branch switched in a terminal is clean).
+  (fileTreeShowing() ? reloadBadges() : refreshScm()).catch(() => {});
   // The panel's own refresh asks where the branch stands; with only the tree
   // up, its head asks for that alone.
   if (el("activity-scm").hidden) void askUpstream();
+}
+
+/* Called where the tree can come back into sight: its tab, its column, the search list that stood in its place. */
+function payTree() {
+  if (treeOwed && fileTreeShowing()) refreshScmIfShowing();
 }
 
 function noteScmMayHaveChanged() {
@@ -4694,8 +4731,7 @@ listen("scm:notices", (event) => paintScmNotices(event.payload));
 el("sb-scm-notices").addEventListener("click", (event) => {
   const open = (row) => {
     if (row.root !== activeWorktreePath) selectWorktree(row.root);
-    setActivityItem("checks");
-    openRailSheet("aside");
+    revealActivity("checks");
   };
   if (scmStanding.length === 1) {
     open(scmStanding[0]);
@@ -4974,7 +5010,7 @@ function buildTabNode(tab, group) {
   node.querySelector(".tab-kind").innerHTML = icon(
     tab.kind === "file" && tab.path ? fileTypeIcon(tab.path) : (TAB_GLYPH[tab.kind] ?? "terminal"),
   );
-  node.addEventListener("click", () => pickTab(id));
+  node.addEventListener("click", (event) => pressTab(id, event));
   // Double-clicking the tab keeps it: Orca's `onMakePermanent`, on the
   // label's own double-click (EditorPanel-C3Tfktqz.js:610).
   node.addEventListener("dblclick", () => keepTab(owner()));
@@ -4988,22 +5024,20 @@ function buildTabNode(tab, group) {
     if (event.button !== 1) return;
     event.preventDefault();
     if (owner()?.pinned) return;
-    closeTab(id);
+    closeTabOrPicks(id);
   });
   node.addEventListener("pointerdown", (event) => beginTabDrag(event, id));
-  // Right-click raises the tab's own menu. It stages the tab first: every
-  // row on that menu is about "this tab", and answering one about a tab
-  // the window is not showing is how a person closes the wrong thing.
+  // Right-click raises the tab's own menu.
   node.addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    setActiveTab(id);
+    stageForTabMenu(id);
     const held = owner();
     if (held) tabMenuAt(held, event.clientX, event.clientY, node);
   });
   node.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    pickTab(id);
+    pressTab(id, event);
   });
   // The keyboard's way to the same menu. Orca's rows answer the menu key
   // too, and a menu only the mouse can raise is the gap the worktree list
@@ -5011,7 +5045,7 @@ function buildTabNode(tab, group) {
   node.addEventListener("keydown", (event) => {
     if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
     event.preventDefault();
-    setActiveTab(id);
+    stageForTabMenu(id);
     const held = owner();
     if (!held) return;
     const box = node.getBoundingClientRect();
@@ -5019,7 +5053,7 @@ function buildTabNode(tab, group) {
   });
   node.querySelector(".tab-close")?.addEventListener("click", (event) => {
     event.stopPropagation();
-    closeTab(id);
+    closeTabOrPicks(id);
   });
   return node;
 }
@@ -5095,6 +5129,7 @@ function paintTabNode(node, tab) {
     said === "working" ? "is-streaming" : "",
     tab.color ? "has-color" : "",
     ago ? "has-age" : "",
+    pickedTabs.has(tab.id) ? "is-picked" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -5115,13 +5150,18 @@ function paintTabNode(node, tab) {
   // attribute or a text node set to what it already holds is still a
   // mutation record — and, for the label, a layout of the strip (the freeze
   // probe's `tab-label childList×118`, `tab-close aria-label×118`).
-  const selected = tab.id === activeTabId ? "true" : "false";
+  const selected = tab.id === activeTabId || pickedTabs.has(tab.id) ? "true" : "false";
   if (node.getAttribute("aria-selected") !== selected) node.setAttribute("aria-selected", selected);
   // Written per render rather than at build: this is words, and words change
   // when the language does.
   const close = node.querySelector(".tab-close");
-  const closing = t("tab.close", "탭 닫기");
+  const going = pickedTabs.has(tab.id) ? tabsToClose(tab).length : 1;
+  const closing = going > 1 ? t("tab.closePicked", "탭 {{n}}개 닫기", { n: going }) : t("tab.close", "탭 닫기");
+  const closeTip = going > 1 ? closing : t("tab.closeTip", "탭 닫기 · {{mod}}클릭이나 {{shift}}클릭으로 여러 개를 골라 한 번에", {
+    mod: chordLabel("mod"), shift: chordLabel("shift"),
+  });
   if (close && close.getAttribute("aria-label") !== closing) close.setAttribute("aria-label", closing);
+  if (close && close.dataset.tip !== closeTip) close.dataset.tip = closeTip;
   const label = node.querySelector(".tab-label");
   if (tab.kind === "browser") {
     let badge = node.querySelector(".browser-workspace-tab-badge");
@@ -5285,7 +5325,7 @@ function detachedHere() {
 /* 그 줄이 뭐라고 불리는가 — 터미널이 말한 제목, 없으면 에이전트 이름,
  * 그것도 없으면 셸 번호. 카드의 행이 쓰는 사다리와 같은 순서다. */
 function detachedRowLabel(term) {
-  const spoken = (termTitles.get(term) ?? "").trim();
+  const spoken = spokenTitleOf(term);
   if (spoken) return spoken;
   const agent = paneSessions.get(term)?.agent ?? paneAgents.get(term);
   if (agent) return agentName(agent);
@@ -5945,7 +5985,7 @@ function setActiveTab(id) {
   const owner = tabs.find((tab) => tab.id === id);
   // A restore is not a pick. Nor is the fallback tab selected when this
   // very gesture closes a document on the way to another workspace.
-  if (handNow() === "person" && latestNavigation?.hand !== handMoved) {
+  if (handNow() === "person" && !lettingGoOfAll && latestNavigation?.hand !== handMoved) {
     notePanePick(owner, owner?.kind === "term" ? activePaneOf(owner) : null);
   }
   if (owner) {
@@ -6056,12 +6096,19 @@ const restoredWorkspaces = new Set();
  * agent the ledger seated here, or one the person started here, is what was
  * running; a plain shell, or a stored conversation still asleep, is not. A
  * visit that raised the stored shell from before a restart and left the worker
- * that was running beside it off the stage is the case this answers (t-44057). */
+ * that was running beside it off the stage is the case this answers (t-44057).
+ *
+ * Of several: the one the press named, or the stage shows another conversation until the visit settles
+ * (547 ms in the middle of 128 presses, 2026-12-24); then the one that stood here last; then the first. */
 function livingAgentTabOf(worktree) {
-  return tabs.find((held) =>
+  const { term = null, tab = null } = latestNavigation ?? {};
+  const named = tabs.find((held) => held.id === tab) ?? (term === null ? null : tabOfTerm(term));
+  if (named?.worktree === worktree) return named;
+  const living = tabs.filter((held) =>
     held.kind === "term" && held.worktree === worktree && !held.asleep &&
     paneLeaves(held.layout).some((term) => paneAgents.has(term) || hookStates.has(term)),
-  ) ?? null;
+  );
+  return living.find((held) => held.id === activeTabByWorktree.get(worktree)) ?? living[0] ?? null;
 }
 
 /* What a visit leaves on the stage: the living agent of the checkout when it
@@ -6357,6 +6404,7 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
   const removed = tabs[at];
   const leaf = removed?.pane ?? focusedPane;
   if (at < 0) return;
+  pickedTabs.delete(id);
   cancelAutoSave(removed);
   if (removed.kind === "skills") releaseSkillsView(removed);
   const lastOfKindInPane = !tabs.some((other) => other !== removed && other.pane === removed.pane && other.kind === removed.kind);
@@ -6430,7 +6478,10 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
     // Orca's `pickNextActiveTab`: the tab seen most recently, else the
     // neighbour (next first, then previous).
     const group = folded ? focusedPane : leaf;
-    const siblings = paneTabs(group);
+    // A tab on its way out (`closeTabRun`) is not brought forward: shown, a sleeping one would wake its agent only to end it.
+    const held = paneTabs(group);
+    const staying = held.filter((tab) => !closeChecks.has(tab.id));
+    const siblings = staying.length > 0 ? staying : held.filter((tab) => !tab.asleep);
     setActiveTab(pickNextActiveTab(siblings, group, id));
   } else if (folded) {
     renderTabs();
@@ -6682,6 +6733,41 @@ async function askAboutSeats(held) {
     title: t("terminal.holdsTitle", "{{held}}가 들어 있습니다 — 닫을까요?", { held: holdingWords(held) }),
     body: "",
     confirm: t("tab.close", "탭 닫기"),
+    deny: t("app.cancel", "취소"),
+    cancel: false,
+    danger: true,
+  });
+  return answer === true;
+}
+
+/* At work, or stopped on a question its person has not answered. */
+function tabAtWork(tab) {
+  return ["working", "needs-attention"].includes(hookStateOfTab(tab));
+}
+
+/* Whether closing a run of terminals ends something worth naming first: a seat, a conversation at work or — where the
+ * running switch asks — a process. The switch speaks of the tab a person is looking at; a run takes tabs they are not, so a
+ * conversation at work is asked about whatever it says. */
+async function runEndsWork(holds) {
+  if ([...holds.values()].some(holdsSeat) || [...holds.keys()].some(tabAtWork)) return true;
+  return confirmCloseRunning && (await terminalCloseNeedsConfirmation([...holds.keys()].flatMap((tab) => paneLeaves(tab.layout))));
+}
+
+/* The one question of a run: how many tabs, the seats among them, and the conversations it would stop, by name. */
+async function askAboutRun(holds, count) {
+  const held = [...holds.values()];
+  const seats = holdingWords({
+    coordinators: held.flatMap((one) => one.coordinators), workers: held.flatMap((one) => one.workers), agents: 0, stored: false,
+  });
+  const working = [...holds.keys()].filter(tabAtWork).map(tabLabel).join(" · ");
+  const body = [
+    seats && t("terminal.runHolds", "{{held}}가 들어 있습니다.", { held: seats }),
+    working && t("terminal.runWorking", "하던 일이 멈추는 대화: {{names}}", { names: working }),
+  ].filter(Boolean).join(" ");
+  const answer = await askConfirm({
+    title: t("tab.closePickedTitle", "탭 {{n}}개를 닫을까요?", { n: count }),
+    body: body || t("terminal.stopProcessBody", "이 터미널을 닫으면 실행 중인 프로세스가 중지됩니다."),
+    confirm: t("tab.closePicked", "탭 {{n}}개 닫기", { n: count }),
     deny: t("app.cancel", "취소"),
     cancel: false,
     danger: true,
@@ -6967,12 +7053,23 @@ async function letGoOf(tab) {
 /* Let go of every document, because what they were read from is about to
  * stop being what this window is looking at. Answers false if the person
  * said no to one of them — and then nothing has moved, because this runs
- * before the checkout does. */
+ * before the checkout does.
+ *
+ * `lettingGoOfAll` while it does: 「버리기」 answers this move, and the tab that
+ * takes the dropped one's place is no new pick (`setActiveTab`). Read as one, it
+ * superseded the move, and the person stayed where they were. */
+let lettingGoOfAll = false;
+
 async function letGoOfDocuments() {
-  for (const tab of tabs.filter(isDocument)) {
-    if (!(await letGoOf(tab))) return false;
+  lettingGoOfAll = true;
+  try {
+    for (const tab of tabs.filter(isDocument)) {
+      if (!(await letGoOf(tab))) return false;
+    }
+    return true;
+  } finally {
+    lettingGoOfAll = false;
   }
-  return true;
 }
 
 el("save-keep").addEventListener("click", () => answerLosing("save"));

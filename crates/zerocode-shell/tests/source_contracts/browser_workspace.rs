@@ -158,7 +158,18 @@ fn managed_popups_use_one_deferred_backend_route_with_the_captured_revision() {
     // A popup CEF builds answers to the same reservation and captured revision.
     let hook = block_after(CEF, "fn on_before_popup(");
     assert!(hook.contains("crate::cmd::browser::admit_popup("));
+    // Chromium asks it about every window, as its own blocker would stop the ones
+    // an agent's press opens; a page that nobody pressed still opens none.
+    let line = block_after(CEF, "fn on_before_command_line_processing(");
+    assert!(line.contains("CEF_SWITCH_DISABLE_POPUP_BLOCKING"));
+    assert!(hook.contains("user_gesture != 0,"));
     let admit = block_after(BROWSER, "fn admit_popup(");
+    assert!(
+        admit
+            .find("!opens_for_a_press(&route, by_person, opener)")
+            .unwrap()
+            < admit.find(".reserve_popup(").unwrap()
+    );
     assert!(admit.find("browsable(").unwrap() < admit.find(".reserve_popup(").unwrap());
     assert!(admit.find(".reserve_popup(").unwrap() < admit.find("reserve_label(").unwrap());
     let settle = block_after(BROWSER, "fn settle_agent_popup(");
@@ -875,6 +886,10 @@ fn an_executors_refusal_before_its_first_send_keeps_control_and_one_after_it_doe
             "(\"read\", 2) | (\"read\", 3) =>",
         ),
         (
+            "(\"read\", 2) | (\"read\", 3) =>",
+            "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
+        ),
+        (
             "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
             "(\"type\", 4) =>",
         ),
@@ -1395,4 +1410,52 @@ fn the_door_logs_a_cut_off_change_on_a_work_browser_and_nothing_it_read() {
         !note.contains("answer.stdout") && !note.contains("stderr") && !note.contains("url"),
         "the line holds the tab, the verb, the cause and the exit code only"
     );
+}
+
+/// An agent's page is laid out as a desktop's however its tab came: one it
+/// opens is born at `AGENT_PAGE_SIZE`; one its page opens is built by CEF before
+/// the window hears of it and, hidden, keeps the size it was born at.
+#[test]
+fn a_tab_an_agents_page_opens_is_born_at_the_size_of_the_agents_own() {
+    let window = include_str!("../../../../ui/shell-browser.js");
+    let own = window
+        .lines()
+        .find(|line| line.starts_with("const AGENT_PAGE_SIZE = "))
+        .expect("the size an agent's own tab is born at");
+    let popup = block_after(CEF, "const POPUP_BIRTH_SEAT: Rect = Rect {");
+    for side in ["width: 1280", "height: 800"] {
+        assert!(own.contains(side), "{side}: {own}");
+        assert!(popup.contains(side), "{side}: {popup}");
+    }
+}
+
+/// A look that asked its page nothing, for its own words were wrong, or that its
+/// page answered, takes nothing from its agent and is not told of as one the
+/// page left unanswered.
+#[test]
+fn only_a_look_of_unknown_outcome_is_told_of_as_unanswered() {
+    let answer = block_after(RUNTIME, "async fn answer_browser_command(");
+    let told = answer.find(".after_failed_look(").unwrap();
+    let asked = answer[..told].rfind("} else if ").unwrap();
+    assert!(
+        answer[asked..told].contains("dispatched == crate::browser_workspace::Dispatch::Uncertain"),
+        "{}",
+        &answer[asked..told]
+    );
+    let dispatch = block_after(RUNTIME, "async fn dispatch_browser_command(");
+    for (opens, parses) in [
+        ("(\"read\", 2) | (\"read\", 3) =>", "::parse_read(argv)"),
+        ("(\"marks\", _) =>", "::parse_marks(argv)"),
+        ("(\"fields\", _) =>", "::parse_fields(argv)"),
+        ("(\"screenshot\", _) =>", "::parse_screenshot(argv)"),
+    ] {
+        let arm = &dispatch[dispatch.find(opens).unwrap()..];
+        let parsed = &arm[arm.find(parses).unwrap()..];
+        let parsed = &parsed[..parsed.find("};").unwrap()];
+        assert!(
+            parsed.contains("refused_unsent(dispatched,")
+                || parsed.contains("*dispatched = crate::browser_workspace::Dispatch::NotSent;"),
+            "{opens}"
+        );
+    }
 }
