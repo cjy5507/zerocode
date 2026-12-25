@@ -859,3 +859,55 @@ fn a_table_that_did_not_read_gives_way_only_to_one_that_does() {
         ProcessTable::unreadable("ps did not start")
     );
 }
+
+/// A `trap`'s string is not read: cleaning up behind itself is a script's own
+/// business, and its `$pid` would be asked about every time.
+#[test]
+fn a_kill_in_a_trap_is_not_asked_about() {
+    assert_eq!(kill_calls("trap 'kill $pid' EXIT"), []);
+}
+
+/// Expansions nested by the thousand end the reading, not the process.
+#[test]
+fn a_kill_behind_thousands_of_open_expansions_is_asked_about() {
+    for open in ["${", "$((", "$(", "\"${X:-"] {
+        let command = format!("kill {}", open.repeat(50_000));
+        assert!(!kill_calls(&command).is_empty(), "{open:?}");
+    }
+}
+
+/// A kill is asked about where a shell runs it, however the text hides it.
+#[test]
+fn a_kill_is_seen_where_a_shell_runs_it() {
+    for command in [
+        "true \r#; kill 1",
+        "echo \"a$\\\n(kill 1)\"",
+        "echo $(( $(kill 1) + 1 ))",
+        "echo ${X:-{}; kill 1",
+        "FOO+=1 kill 1",
+        "echo a |\nkill 1",
+        "echo $'a\\'; kill 1; echo '",
+        "((1<<2))\nkill 1",
+        "{ echo 'kill 1'; } | sh",
+        "echo \"kill $X\" | cat | sh",
+        "(sh) <<'E'\nkill 1\nE",
+    ] {
+        assert!(!kill_calls(command).is_empty(), "{command:?}");
+    }
+}
+
+/// So is one behind the options of a shell or of what starts it.
+#[test]
+fn a_kill_is_seen_behind_options() {
+    for command in [
+        "bash -o pipefail -c 'kill 1'",
+        "(sleep 1; bash $NOPE -c 'kill 1')",
+        "env -u A B=1 kill 1",
+        "timeout -k 5 10 kill 1",
+        "sudo -u root sh -c 'kill 1'",
+        "$SUDO kill 1",
+        "find . -exec kill 1 \\;",
+    ] {
+        assert!(!kill_calls(command).is_empty(), "{command:?}");
+    }
+}
