@@ -3398,8 +3398,9 @@ pub(super) async fn browser_loop(
             )
             .or_else(|| computer_use::evidence::session_dir(now_epoch_ms()));
             let mut reply = request.answer;
+            let asked = reply.person_asked();
             tokio::select! {
-                (answer, surface) = browser_step_at(&steering, request.pane.as_deref(), evidence.as_deref(), &request.argv, &request.argv, request.workspace_revision) => { let _ = reply.send_with_surface(answer, surface); }
+                (answer, surface) = browser_step_at(&steering, request.pane.as_deref(), evidence.as_deref(), &request.argv, &request.argv, request.workspace_revision, Some(&asked)) => { let _ = reply.send_with_surface(answer, surface); }
                 _ = reply.closed() => {}
             }
         });
@@ -4513,9 +4514,13 @@ pub(super) async fn browser_step(
 ) -> zerocode_hookd::TeamAnswer {
     // Nested callers carry the selected observation in the same common
     // option as the CLI. Missing input stays missing until admission.
-    browser_step_at(app, pane, dir, argv, logged, None).await.0
+    browser_step_at(app, pane, dir, argv, logged, None, None)
+        .await
+        .0
 }
 
+/// `asked` is the bridge of an agent's own command, which waits while the
+/// person is asked about its press; a walk's step has none, and nobody is.
 async fn browser_step_at(
     app: &AppHandle,
     pane: Option<&str>,
@@ -4523,6 +4528,7 @@ async fn browser_step_at(
     argv: &[String],
     logged: &[String],
     expected_revision: Option<u64>,
+    asked: Option<&zerocode_hookd::PersonAsked>,
 ) -> (
     zerocode_hookd::TeamAnswer,
     Option<zerocode_core::surface_execution::SurfaceExecution>,
@@ -4553,7 +4559,12 @@ async fn browser_step_at(
     let began = std::time::Instant::now();
     let mut control = None;
     let (answer, browser_observation) = computer_use::surface_execution::observing_browser(async {
-        answer_browser_command(app, argv, pane, expected_revision, &mut control).await
+        match asked {
+            Some(asked) => {
+                answer_asking_first(app, argv, pane, expected_revision, &mut control, asked).await
+            }
+            None => answer_browser_command(app, argv, pane, expected_revision, &mut control).await,
+        }
     })
     .await;
     let surface = surface_context.and_then(|(context, check)| {
@@ -8419,12 +8430,17 @@ impl computer_use::enter::Typer for LiveTyper<'_> {
         input_answered(&tauri::async_runtime::block_on(
             computer_use::with_code_entry_scope(
                 scope,
-                answer_browser_command(
-                    app,
-                    words,
-                    self.pane.as_deref(),
-                    workspace_revision,
-                    &mut None,
+                // Dropped but for whether it went (`input_answered`): what the
+                // page has to say stays for its agent's next answer.
+                OWN_LOOK.scope(
+                    (),
+                    answer_browser_command(
+                        app,
+                        words,
+                        self.pane.as_deref(),
+                        workspace_revision,
+                        &mut None,
+                    ),
                 ),
             ),
         ))
@@ -11068,7 +11084,7 @@ pub(super) fn found_answer(
 }
 
 tokio::task_local! {
-    /// The door's own look, whose answer its agent is not shown.
+    /// A command of the door's own, whose answer its agent is not shown.
     static OWN_LOOK: ();
 }
 
@@ -11152,6 +11168,39 @@ pub(super) fn stopped_and_read(
         refused.stderr = format!("{words}\n{CHAIN_STOPPED_SAID}\n{}", read.stdout);
     }
     refused
+}
+
+/// An agent's own command, the person asked first about a press that pays,
+/// moves money or deletes (§1.5), as they are about one in an app
+/// ([`call_with_confirmation_asker`]). The page leaves such a control
+/// unpressed; the tab is let go, for the person to take or to stop while their
+/// card stands; and on their yes the command comes a second time, judged from
+/// its start, for the page to press the control they were asked about.
+async fn answer_asking_first(
+    app: &AppHandle,
+    argv: &[String],
+    pane: Option<&str>,
+    expected_revision: Option<u64>,
+    control: &mut Option<crate::browser_workspace::StepControl>,
+    asked: &zerocode_hookd::PersonAsked,
+) -> zerocode_hookd::TeamAnswer {
+    use computer_use::confirm::{self, Decision, may_ask};
+    let command = answer_browser_command(app, argv, pane, expected_revision, control);
+    let (answer, held) = may_ask(None, Box::pin(command)).await;
+    let (Some(held), Some(label)) = (held, argv.get(1)) else {
+        return answer;
+    };
+    asked.say();
+    let card = cmd::browser::held_on_card(&held);
+    let (kind, verb) = (held.kind, argv[0].clone());
+    let decision = confirm::ask_apart(move || confirm::ask(kind, &card, &verb)).await;
+    if decision != Decision::Allowed {
+        cmd::browser::line_unread(label);
+        let why = cmd::browser::not_allowed(decision, &held);
+        return browser_refused(format!("zerocode-browser: {why}\n"));
+    }
+    let command = answer_browser_command(app, argv, pane, expected_revision, control);
+    may_ask(Some(&held), Box::pin(command)).await.0
 }
 
 pub(super) async fn answer_browser_command(
@@ -11413,15 +11462,36 @@ pub(super) async fn answer_browser_command(
     if let Some(operation) = actor_operation {
         operation.settle(dispatched);
     }
+    // Not refused yet: the person is asked, and this command comes again. What
+    // its page has to tell is told then.
+    if computer_use::confirm::waits_for_person() {
+        return answer;
+    }
     let told = computer_use::confirm::agents_own() && OWN_LOOK.try_with(|()| ()).is_err();
     if let Some(label) = label.filter(|_| told) {
         if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
             cmd::browser::shown(label);
         }
         if !answers_json(argv) && !one_object(&answer.stdout) {
+            #[cfg(any(target_os = "macos", test))]
+            if let Some(boxes) = cmd::browser::take_boxes(label) {
+                tell_boxes(&mut answer, &boxes.said(label), verb);
+            }
             let stands = |tab: &str| state.browser_records().contains_key(tab);
             name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label, stands));
         }
+    }
+    // A step of a walk or a recording whose page heard No, or was not left, did
+    // not do what it is there for. What else a page said there waits for its
+    // agent's next answer.
+    #[cfg(any(target_os = "macos", test))]
+    if let Some(label) = label
+        && answer.exit_code == 0
+        && !computer_use::confirm::agents_own()
+        && cmd::browser::boxes_heard_no(label)
+        && let Some(boxes) = cmd::browser::take_boxes(label)
+    {
+        answer = browser_refused(format!("zerocode-browser: {}", boxes.said(label)));
     }
     if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {
         answer = undone(answer);
@@ -11447,24 +11517,41 @@ pub(super) async fn answer_browser_command(
 
 /// An answer, ended with the tabs its page has opened since the last one: a
 /// page opens its links where it likes, and nothing else tells their labels.
-/// Only the revision an answer ends with stands behind them.
 pub(super) fn name_new_tabs(answer: &mut zerocode_hookd::TeamAnswer, tabs: &[String]) {
+    for tab in tabs {
+        end_with(
+            answer,
+            &format!("새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n"),
+        );
+    }
+}
+
+/// An answer that tells the boxes its page raised: a look in front of what it
+/// shows, which its agent may cut after the first lines (`read … | head`), an
+/// act and a refusal behind their own words.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn tell_boxes(answer: &mut zerocode_hookd::TeamAnswer, said: &str, verb: &str) {
+    if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
+        answer.stdout.insert_str(0, said);
+    } else {
+        end_with(answer, said);
+    }
+}
+
+/// An answer, ended with `more`: only the revision it ends with stands behind.
+pub(super) fn end_with(answer: &mut zerocode_hookd::TeamAnswer, more: &str) {
     use zerocode_core::agent_browser::WORKSPACE_REVISION_LINE;
     let said = match answer.exit_code {
         0 => &mut answer.stdout,
         _ => &mut answer.stderr,
     };
     let last = said.trim_end().rfind('\n').map_or(0, |end| end + 1);
-    let mut at = if said[last..].starts_with(WORKSPACE_REVISION_LINE) {
+    let at = if said[last..].starts_with(WORKSPACE_REVISION_LINE) {
         last
     } else {
         said.len()
     };
-    for tab in tabs {
-        let named = format!("새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n");
-        said.insert_str(at, &named);
-        at += named.len();
-    }
+    said.insert_str(at, more);
 }
 
 /// Whether an answer is one JSON object, asked for as JSON or not.

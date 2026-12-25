@@ -5208,7 +5208,7 @@
           <div data-jev-feature="step_effort">
             <span data-jev-name data-i18n="settings.typesafe.step_effort">단계별 사고 깊이</span>
             <span data-jev-summary data-i18n="settings.typesafe.step_effortSummary">zo가 한 턴 안의 단계마다 얼마나 깊이 생각할지 판단합니다. 켜면 평범한 단계에서는 덜 생각하고, 막히면 고른 깊이로 돌아옵니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.step_effortHint">zo의 한 턴 안에서 요청마다 사고 깊이(추론 노력)를 조절합니다. 기존 규칙이 직전 도구 호출들(읽기만 했는지, 같은 호출을 반복했는지, 시험이 실패했는지)을 보고 다음 요청의 깊이를 고른 깊이보다 한 단계 낮추거나 고른 깊이로 되돌리고, 규칙이 확신하지 못하는 단계와 다섯 단계마다 한 번만 판단을 요청합니다. 보내는 것은 턴 앞 2,000자와 숫자 한 줄뿐입니다. 설정하지 않으면 규칙만 돌아가며 기록하고 아무것도 보내지 않습니다.</p>
+            <p data-jev-hint data-i18n="settings.typesafe.step_effortHint">zo의 한 턴 안에서 요청마다 사고 깊이(추론 노력)를 조절합니다. 기존 규칙이 직전 도구 호출들(읽기만 했는지, 같은 호출을 반복했는지, 시험이 실패했는지)을 보고 다음 요청의 깊이를 고른 깊이보다 한 단계 낮추거나 고른 깊이로 되돌리고, 규칙이 확신하지 못하는 단계와 다섯 단계마다 한 번만 판단을 요청합니다. 보내는 것은 턴 앞 2,000자와 숫자 한 줄뿐입니다. 설정하지 않으면 규칙만 돌아가며 기록하고 아무것도 보내지 않습니다. Claude · GPT · Gemini · Grok에서는 켜도 깊이를 바꾸지 않고 기록만 합니다.</p>
           </div>
           <div data-jev-feature="agent_tool">
             <span data-jev-name data-i18n="settings.typesafe.agent_tool">에이전트용 판단 도구</span>
@@ -6322,7 +6322,7 @@
           <div class="settings-subhead">
             <h3 class="settings-subhead-title" data-i18n="computerUse.confirmTitle">마지막 한 번은 사람이</h3>
             <p class="settings-subhead-desc" data-i18n="computerUse.confirmAbout">
-              에이전트가 결제·이체·삭제 단추에 닿으면 창이 한 줄 묻고, 사람이 누른 뒤에만 보냅니다. 끄면 묻지 않습니다.
+              에이전트가 앱이나 내장 브라우저에서 결제·이체·삭제 단추를 누르려 하면 창이 한 줄 묻고, 허용한 뒤에만 누릅니다. 단추에 적힌 글로 알아보므로 글이 없는 단추, 창이 모르는 말로 적힌 단추, 스크립트가 하는 일은 묻지 못합니다. 웹에서 다른 페이지를 열거나 고르기만 하는 것, 이 컴퓨터의 페이지(localhost), 저장한 레시피의 웹 단추는 묻지 않습니다. 끄면 묻지 않습니다.
             </p>
           </div>
           <label class="settings-check" data-person-only>
