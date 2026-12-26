@@ -101,8 +101,34 @@ fn a_bill_a_top_up_a_withdrawal_and_an_application_are_held() {
     for (label, kind) in [
         ("납부하기", ConfirmKind::Payment),
         ("충전", ConfirmKind::Payment),
+        ("포인트충전", ConfirmKind::Payment),
+        ("충전하기", ConfirmKind::Payment),
+        ("충전할게요", ConfirmKind::Payment),
+        ("충전할래요", ConfirmKind::Payment),
+        ("충전해요", ConfirmKind::Payment),
+        ("충전합니다", ConfirmKind::Payment),
+        ("충전받기", ConfirmKind::Payment),
+        ("충전금 보내기", ConfirmKind::Payment),
+        ("충전권 등록", ConfirmKind::Payment),
+        ("충전신청", ConfirmKind::Payment),
+        ("충전요청", ConfirmKind::Payment),
+        ("자동충전등록", ConfirmKind::Payment),
+        ("충전시작", ConfirmKind::Payment),
+        ("충전확인", ConfirmKind::Payment),
+        ("충전진행하기", ConfirmKind::Payment),
+        ("충전계속", ConfirmKind::Payment),
+        ("충전완료", ConfirmKind::Payment),
+        ("충전승인", ConfirmKind::Payment),
+        ("충전실행", ConfirmKind::Payment),
+        ("충전예약", ConfirmKind::Payment),
+        ("충전취소", ConfirmKind::Payment),
+        ("충전추가", ConfirmKind::Payment),
+        ("충전 완료하기", ConfirmKind::Payment),
+        ("바로충전", ConfirmKind::Payment),
+        ("자동충전 켜기", ConfirmKind::Payment),
         ("Top up", ConfirmKind::Payment),
         ("후원하기", ConfirmKind::Payment),
+        ("기부하기", ConfirmKind::Payment),
         ("출금하기", ConfirmKind::Transfer),
         ("Withdraw", ConfirmKind::Transfer),
         ("입금하기", ConfirmKind::Transfer),
@@ -110,6 +136,7 @@ fn a_bill_a_top_up_a_withdrawal_and_an_application_are_held() {
         ("채우기", ConfirmKind::Payment),
         ("구독하기", ConfirmKind::Payment),
         ("Subscribe", ConfirmKind::Payment),
+        ("Start subscription", ConfirmKind::Payment),
         ("지불하기", ConfirmKind::Payment),
     ] {
         assert_eq!(confirm_kind_of(label), Some(kind), "{label}");
@@ -123,7 +150,9 @@ fn a_bill_a_top_up_a_withdrawal_and_an_application_are_held() {
 #[test]
 fn a_shops_last_button_is_a_payment_however_it_says_so() {
     for label in [
+        "구입하기",
         "Place your order",
+        "Order",
         "Order now",
         "Submit order",
         "Complete order",
@@ -140,7 +169,18 @@ fn a_shops_last_button_is_a_payment_however_it_says_so() {
             "{label}"
         );
     }
-    for label in ["Your orders", "Order history", "Mis pedidos", "Submit"] {
+    for label in [
+        "Your orders",
+        "Your order",
+        "Order history",
+        "Mis pedidos",
+        "Submit",
+        "고속충전기",
+        "충전선 1m",
+        "충전지 4개",
+        "기부금 영수증",
+        "구입처",
+    ] {
         assert_eq!(confirm_kind_of(label), None, "{label}");
     }
 }
