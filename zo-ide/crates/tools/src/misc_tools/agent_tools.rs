@@ -1122,12 +1122,14 @@ fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolE
 }
 
 /// Whether the agent's own file holds it to a tool list, permission rules or a
-/// mode below full access, or cannot be read, so that nobody knows.
+/// mode below full access, or cannot be read, so that nobody knows. The helper
+/// of a skill is held to its place inside zo.
 fn limited_by_its_file(input: &AgentInput) -> bool {
     let (_, agent) = resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref());
     custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
         || agent.is_some_and(|agent| {
-            agent.tools.is_some()
+            agent.of_a_skill
+                || agent.tools.is_some()
                 || agent.permission.is_some()
                 || agent.permission_mode.is_some_and(|mode| mode != PermissionMode::DangerFullAccess)
         })
@@ -1170,6 +1172,11 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
         })
 }
 
+/// Whether the agent a launch names is a helper a skill brings.
+fn is_of_a_skill(input: &AgentInput) -> bool {
+    input.subagent_type.as_deref().and_then(load_custom_agent).is_some_and(|agent| agent.of_a_skill)
+}
+
 /// Start one sub-agent, in whichever world this launch runs them.
 ///
 /// THE one place the two executors are chosen between. Both build the same
@@ -1190,7 +1197,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
         return Err(ledger::unavailable_launch());
     }
-    match runtime::subagent_panes::mode() {
+    match runtime::subagent_panes::mode(is_of_a_skill(&input)) {
         runtime::subagent_panes::SubagentMode::Panes => {
             execute_agent_with_spawn_and_parent_model_and_hooks(
                 input,
@@ -1218,17 +1225,26 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 /// polling multiplied foreground provider requests and, sharing the
 /// sub-agent's account quota, tripped the rate limit even though Claude Code
 /// runs the same work fine.
+///
+/// At `turn_stop` the call lets go of its helper, which goes on. The helper of a
+/// skill does what the turn itself would have done: it ends with the turn, and
+/// the call waits for that.
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
     handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, handed_on)?;
+    let ends_with = turn_stop.filter(|_| is_of_a_skill(&input));
+    let lets_go_at = turn_stop.filter(|_| ends_with.is_none());
+    let ending = ends_with
+        .map(|stop| HandedOn { ends_with: Some(stop.clone()), ..handed_on.cloned().unwrap_or_default() });
+    let manifest =
+        execute_agent_with_parent_model_and_hooks(input, parent_model, ending.as_ref().or(handed_on))?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
-        turn_stop,
+        lets_go_at,
     );
     Ok((manifest, completion))
 }
@@ -1354,6 +1370,18 @@ fn ensure_agent_store_writable(output_dir: &std::path::Path) -> Result<(), ToolE
     }
 }
 
+/// What a call is told whose turn stopped before its helper was started.
+pub(super) const TURN_STOPPED_FIRST: &str = "the turn stopped before this agent was spawned";
+
+/// A helper that would end with a turn that has stopped is not started: a
+/// worker of the window's ledger opens its pane before it hears a stop.
+fn refuse_after_the_turn(handed_on: Option<&HandedOn>) -> Result<(), ToolError> {
+    if handed_on.is_some_and(HandedOn::turn_stopped) {
+        return Err(ToolError::Execution(TURN_STOPPED_FIRST.to_string()));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)] // single spawn→wait→report pipeline kept in execution order
 pub(crate) fn execute_agent_with_spawn_and_parent_model_and_hooks<F>(
     mut input: AgentInput,
@@ -1372,6 +1400,7 @@ where
     if input.prompt.trim().is_empty() {
         return Err(ToolError::InvalidInput("prompt must not be empty".into()));
     }
+    refuse_after_the_turn(handed_on)?;
 
     let agent_id = make_agent_id();
     // The store is the SESSION's, fixed when it opened — never re-derived from
@@ -1707,7 +1736,7 @@ where
             ..AgentLifecycle::default()
         },
     };
-    let cancel_signal = runtime::HookAbortSignal::new();
+    let cancel_signal = handed_on.helper_cancel();
     register_agent_cancel_signal(
         manifest.agent_id.clone(),
         manifest.run_generation,
@@ -1988,6 +2017,7 @@ where
     if message.trim().is_empty() {
         return Err(ToolError::InvalidInput("message must not be empty".into()));
     }
+    refuse_after_the_turn(handed_on)?;
     let transcript_path =
         resume::transcript_path_for(manifest).map_err(ToolError::Execution)?;
     if !transcript_path.is_file() {
@@ -2089,7 +2119,7 @@ where
     // Like the mode: what the resuming session turned off is a fact about now,
     // so a stored list does not bring it back.
     allowed_tools.retain(|tool| !handed_on.turns_off(tool));
-    let cancel_signal = runtime::HookAbortSignal::new();
+    let cancel_signal = handed_on.helper_cancel();
     let steering = runtime::SteeringQueue::default();
     let next_manifest = manifest::persist_agent_resumed_state_with(
         manifest,
@@ -2936,6 +2966,21 @@ pub fn agent_worker_is_live(agent_id: &str) -> bool {
         .is_ok_and(|signals| signals.keys().any(|(id, _)| id == agent_id))
 }
 
+/// Whether every run of `agent_id` that still stands in this process was told
+/// to stop. Such a run begins nothing more, but its record says `running` until
+/// the call it is in has come back.
+#[must_use]
+pub fn agent_was_told_to_stop(agent_id: &str) -> bool {
+    agent_cancel_signals().lock().is_ok_and(|signals| {
+        let mut runs = signals
+            .iter()
+            .filter(|((id, _), _)| id == agent_id)
+            .map(|(_, signal)| signal.is_aborted())
+            .peekable();
+        runs.peek().is_some() && runs.all(|stopped| stopped)
+    })
+}
+
 /// Whether the worker for *this exact* `(agent_id, generation)` is still live.
 ///
 /// The registry keys each generation separately, so a same-id resume coexists
@@ -3022,7 +3067,8 @@ pub(super) fn unregister_agent_steering(agent_id: &str, generation: u64) {
     }
 }
 
-/// Push `message` onto the newest in-process run for this agent id.
+/// Push `message` onto the newest in-process run for this agent id, unless that
+/// run was told to stop: it asks its model nothing more and would never read it.
 pub(crate) fn steer_agent(agent_id: &str, message: String) -> bool {
     let Ok(queues) = agent_steering_queues().lock() else {
         return false;
@@ -3030,6 +3076,14 @@ pub(crate) fn steer_agent(agent_id: &str, message: String) -> bool {
     let Some(entry) = queues.get(agent_id) else {
         return false;
     };
+    let told_to_stop = agent_cancel_signals().lock().is_ok_and(|signals| {
+        signals
+            .get(&(agent_id.to_string(), entry.generation))
+            .is_some_and(runtime::HookAbortSignal::is_aborted)
+    });
+    if told_to_stop {
+        return false;
+    }
     if let Ok(mut pending) = entry.queue.lock() {
         pending.push(message);
         return true;
@@ -3298,13 +3352,14 @@ mod agent_manifest_tests {
     };
     use super::{
         abort_agent_cancel_signal, abort_and_unregister_agent_cancel_signal, agent_live_brief,
-        cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
-        ensure_agent_store_writable, is_background_agent,
+        agent_was_told_to_stop, cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
+        ensure_agent_store_writable, execute_agent_with_spawn_and_parent_model_and_hooks,
+        is_background_agent, make_agent_id,
         persist_agent_terminal_state_with_history, record_current_tool,
         register_agent_cancel_signal, register_agent_steering, resume_agent_with_spawn,
         steer_agent, stop_agent_for_session_in,
-        unregister_agent_cancel_signal, unregister_agent_steering, AgentJob, AgentOutput,
-        AgentStopOutcome, StopReason,
+        unregister_agent_cancel_signal, unregister_agent_steering, AgentInput, AgentJob, AgentOutput,
+        AgentRegistry, AgentStopOutcome, StopReason,
     };
     use crate::ToolError;
     use serde_json::json;
@@ -3323,6 +3378,24 @@ mod agent_manifest_tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// A helper is one that was told to stop while every run of it here was. A
+    /// run that took over from it works, and one that has ended is no run.
+    #[test]
+    fn a_helper_was_told_to_stop_only_while_each_run_of_it_here_was() {
+        let id = "agent-told-to-stop";
+        register_agent_cancel_signal(id.to_string(), 1, runtime::HookAbortSignal::new());
+        let before = agent_was_told_to_stop(id);
+        assert!(abort_agent_cancel_signal(id, 1));
+        let told = agent_was_told_to_stop(id);
+        register_agent_cancel_signal(id.to_string(), 2, runtime::HookAbortSignal::new());
+        let taken_over = agent_was_told_to_stop(id);
+        unregister_agent_cancel_signal(id, 2);
+        unregister_agent_cancel_signal(id, 1);
+        let ended = agent_was_told_to_stop(id);
+
+        assert_eq!([before, told, taken_over, ended], [false, true, false, false]);
     }
 
     fn write_agent_for_stop_test(
@@ -3843,6 +3916,71 @@ mod agent_manifest_tests {
         assert!(!after.allowed_tools.contains("WebSearch"));
         assert!(after.allowed_tools.contains("WebFetch"));
         assert!(after.handed_on.turns_off("web_search"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where no host brings a helper's result back, the turn's stop is the
+    /// helper's cancel too, and a turn that has stopped starts nobody. Where one
+    /// does, the stop leaves the helper alone. No stop ends a helper the person
+    /// continues themselves, or one whose work somebody else takes. Helpers of
+    /// every kind start or go on here.
+    #[test]
+    fn a_helper_ends_with_its_turn_only_where_nobody_would_hear_it() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_dir("ends-with-its-turn");
+        let registry = AgentRegistry::at_root_for_tests("session-ends", &dir);
+        // Starts a helper, or continues one that ended, and gives its cancel.
+        let helper = |goes_on: bool, handed_on: &crate::HandedOn| {
+            let mut cancel = None;
+            let spawn = |job: AgentJob| {
+                cancel = Some(job.cancel_signal);
+                Ok(())
+            };
+            let running = if goes_on {
+                let ended = seed_terminal_agent(&dir, &make_agent_id(), true);
+                resume_agent_with_spawn(None, &ended, "go on", Some(handed_on), None, None, false, spawn)
+                    .map(|resumed| resumed.manifest)
+            } else {
+                let mut input: AgentInput = serde_json::from_value(
+                    json!({"description": "survey", "prompt": "look around", "subagent_type": "Explore"}),
+                )
+                .expect("agent input");
+                input.registry = Some(std::sync::Arc::clone(&registry));
+                execute_agent_with_spawn_and_parent_model_and_hooks(input, spawn, None, Some(handed_on))
+            };
+            running.map(|helper| {
+                clear_background_agent(&helper.agent_id);
+                unregister_agent_cancel_signal(&helper.agent_id, helper.run_generation);
+                unregister_agent_steering(&helper.agent_id, helper.run_generation);
+                cancel.expect("a job")
+            })
+        };
+        for goes_on in [false, true] {
+            for results_come_back in [false, true] {
+                let case = format!("goes on: {goes_on}, results come back: {results_come_back}");
+                let context = crate::ToolContext::new();
+                context.set_background_agent_default(results_come_back);
+                let stop = runtime::HookAbortSignal::new();
+                context.set_turn_stop(Some(stop.clone()));
+                let cancel = helper(goes_on, &context.handed_on()).expect(&case);
+                let member = helper(goes_on, &context.handed_on().without_a_stop()).expect(&case);
+                assert!(!cancel.is_aborted(), "{case}");
+
+                stop.abort();
+
+                assert_eq!(cancel.is_aborted(), !results_come_back, "{case}");
+                assert!(!member.is_aborted(), "{case}");
+                match helper(goes_on, &context.handed_on()) {
+                    Ok(late) => assert!(results_come_back && !late.is_aborted(), "{case}"),
+                    Err(refused) => {
+                        assert!(!results_come_back && refused.to_string().contains("turn stopped"), "{case}: {refused}");
+                    }
+                }
+                registry.set_handed_on(context.handed_on());
+                let by_the_person = helper(goes_on, &registry.handed_on()).expect(&case);
+                assert!(!by_the_person.is_aborted(), "{case}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

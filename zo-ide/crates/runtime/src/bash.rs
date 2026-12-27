@@ -383,7 +383,7 @@ mod transport_tests {
     fn a_complete_transport_larger_than_the_stream_cap_preserves_one_calls_metadata() {
         let _environment = crate::test_env_lock();
         let directory = tempfile::tempdir().unwrap();
-        let expected = envelope("fixture content ".repeat(3_000));
+        let expected = envelope("fixture content ".repeat(MAX_OUTPUT_BYTES / 15));
         let captured = capture_once(directory.path(), &serde_json::to_string(&expected).unwrap());
         assert!(captured.raw_output_path.is_some(), "the transport must actually exceed the in-memory stream cap");
         let (decoded, surface) = replace_bash_transport_output(captured);
@@ -1794,6 +1794,10 @@ static FOREGROUND_BASH_GROUPS: OnceLock<ForegroundBashGroups> = OnceLock::new();
 #[cfg(unix)]
 static ENDING: AtomicBool = AtomicBool::new(false);
 
+/// The same for a command of a conversation, a helper's included.
+#[cfg(unix)]
+static CONVERSATIONS_ENDING: AtomicBool = AtomicBool::new(false);
+
 #[cfg(unix)]
 fn foreground_bash_groups() -> &'static ForegroundBashGroups {
     FOREGROUND_BASH_GROUPS.get_or_init(|| Mutex::new(Vec::new()))
@@ -1818,7 +1822,9 @@ impl ForegroundBashGroup {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             groups.push((owner.map(ToOwned::to_owned), pid, GroupTermination::Running));
-            if ENDING.load(Ordering::Relaxed) {
+            if ENDING.load(Ordering::Relaxed)
+                || owner.is_some() && CONVERSATIONS_ENDING.load(Ordering::Relaxed)
+            {
                 let _ = end_group(pid, Group::Kill);
             }
         }
@@ -1884,6 +1890,14 @@ pub fn end_foreground_commands() {
     let _ = interrupt_foreground_bash_of(|_| true);
 }
 
+/// The same for the commands of conversations alone, where the end has begun and
+/// zo is still at work: a workflow records what its check command said.
+#[cfg(unix)]
+pub fn end_conversation_commands() {
+    CONVERSATIONS_ENDING.store(true, Ordering::Relaxed);
+    let _ = interrupt_foreground_bash_of(|owner| owner.is_some());
+}
+
 #[cfg(unix)]
 fn interrupt_foreground_bash_of(whose: impl Fn(Option<&str>) -> bool) -> usize {
     let owned: Vec<u32> = {
@@ -1896,11 +1910,17 @@ fn interrupt_foreground_bash_of(whose: impl Fn(Option<&str>) -> bool) -> usize {
             .map(|(_, pid, _)| *pid)
             .collect()
     };
-    for pid in &owned {
-        if let Some(end) = terminate_registered(*pid) {
-            std::thread::sleep(BASH_GROUP_GRACE);
-            finish_registered(*pid, &end);
-        }
+    // One grace for all of them: a window that closes a tab may end this process
+    // by force 200 ms after it has told it.
+    let told: Vec<(u32, GroupEnd)> = owned
+        .iter()
+        .filter_map(|pid| terminate_registered(*pid).map(|end| (*pid, end)))
+        .collect();
+    if !told.is_empty() {
+        std::thread::sleep(BASH_GROUP_GRACE);
+    }
+    for (pid, end) in &told {
+        finish_registered(*pid, end);
     }
     owned.len()
 }
@@ -2288,13 +2308,13 @@ mod tests {
     /// every line the capped `stdout` elided.
     #[test]
     fn a_run_past_the_cap_keeps_its_whole_output_in_the_spill() {
-        let output = execute_bash(input("seq 1 5000", Some(20_000))).expect("bash runs");
+        let output = execute_bash(input("seq 1 20000", Some(20_000))).expect("bash runs");
         assert!(output.stdout.contains("[output truncated"), "{}", output.stdout);
         let path = output.raw_output_path.expect("a spill path");
         let raw = std::fs::read_to_string(&path).expect("spill readable");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(raw.lines().count(), 5000);
-        assert!(raw.contains("\n2500\n"), "the middle the cap dropped is in the spill");
+        assert_eq!(raw.lines().count(), 20_000);
+        assert!(!output.stdout.contains("\n18000\n") && raw.contains("\n18000\n"), "the middle the cap dropped is in the spill");
         let short = execute_bash(input("printf 'hi'", Some(20_000))).expect("bash runs");
         assert_eq!(short.raw_output_path, None, "a short run never touches the disk");
     }
@@ -3175,18 +3195,67 @@ mod tests {
         wait_for(Duration::from_secs(20), || (live.load() == 0).then_some(()));
     }
 
+    /// The commands of several helpers are told to end at once and share one
+    /// grace. Run in a process of its own: from then on every command in it ends
+    /// as it starts.
+    #[cfg(unix)]
+    #[test]
+    fn commands_that_end_together_share_one_grace() {
+        const COMMANDS: u32 = 10;
+        if !alone_in_its_process("commands_that_end_together_share_one_grace") {
+            return;
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let runs: Vec<_> = (0..COMMANDS)
+            .map(|index| {
+                // Deaf to SIGTERM, so each one lasts to the end of its grace.
+                let command = format!("trap '' TERM; : > ready-{index}; while :; do sleep 0.2; done");
+                let mut request = unsandboxed(&command, SPAWN_TEST_TIMEOUT_MS);
+                request.cwd = Some(cwd.path().to_path_buf());
+                std::thread::spawn(move || super::execute_bash_with_tasks(request, None, Some("a-conversation")))
+            })
+            .collect();
+        let ready = |index: u32| cwd.path().join(format!("ready-{index}")).exists();
+        wait_for(Duration::from_secs(20), || (0..COMMANDS).all(ready).then_some(()));
+
+        let began = Instant::now();
+        super::end_conversation_commands();
+        let took = began.elapsed();
+
+        for run in runs {
+            let output = run.join().unwrap().expect("bash runs");
+            assert!(output.interrupted, "{output:?}");
+        }
+        assert!(took < super::BASH_GROUP_GRACE * COMMANDS, "a grace for each command: {took:?}");
+    }
+
     /// A helper whose command ends with the process goes on to its next one,
-    /// and nobody is left to end that. Run in a process of its own: from then
-    /// on every command in it ends as it starts.
+    /// and nobody is left to end that. The check command of a workflow goes on
+    /// until zo itself leaves. Run in a process of its own: from then on every
+    /// command in it ends as it starts.
     #[cfg(unix)]
     #[test]
     fn a_command_that_starts_while_the_process_ends_is_ended_too() {
         if !alone_in_its_process("a_command_that_starts_while_the_process_ends_is_ended_too") {
             return;
         }
+        let ending_of = |command: &str, owner: Option<&str>| {
+            let request = unsandboxed(command, SPAWN_TEST_TIMEOUT_MS);
+            super::execute_bash_with_tasks(request, None, owner).expect("bash runs").return_code_interpretation
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        let started = cwd.path().join("started");
+        let check = format!(": > '{}'; sleep 2", started.display());
+        let running = std::thread::spawn(move || ending_of(&check, None));
+        wait_for(Duration::from_secs(20), || started.exists().then_some(()));
+        // The file can be there a moment before the command is on the list.
+        std::thread::sleep(Duration::from_millis(200));
+        super::end_conversation_commands();
+        assert_eq!(running.join().unwrap(), None, "a check that runs goes on");
+        assert_eq!(ending_of("sleep 60", Some("a-conversation")).as_deref(), Some("signal"));
+        assert_eq!(ending_of("sleep 0.3", None), None, "a check runs to its end");
         super::end_foreground_commands();
-        let output = execute_bash(unsandboxed("sleep 60", SPAWN_TEST_TIMEOUT_MS)).expect("bash runs");
-        assert_eq!(output.return_code_interpretation.as_deref(), Some("signal"), "{output:?}");
+        assert_eq!(ending_of("sleep 60", None).as_deref(), Some("signal"));
     }
 
     /// Run `test` once more in a process of its own and hold it to that run;
@@ -3874,8 +3943,11 @@ mod tests {
     }
 }
 
-/// Maximum output bytes before truncation (16 KiB, matching upstream).
-const MAX_OUTPUT_BYTES: usize = 16_384;
+/// How much of a stream a run holds: as many bytes as the longest result a
+/// model is handed whole takes when all of it is Hangul. What is cut is so
+/// decided in characters, once the run is over. At 16,384 bytes a Korean
+/// answer lost its middle here after 5,461.
+const MAX_OUTPUT_BYTES: usize = crate::tool_output_truncation::RESULT_MAX_CHARS * 3;
 
 /// When output overflows `MAX_OUTPUT_BYTES`, this many bytes from the END are
 /// preserved alongside the head. A command's actual failure — the compiler
@@ -4083,7 +4155,7 @@ impl CappedStream {
 ///
 /// Trade-off: we still pay the kernel-side I/O of reading every byte, but
 /// the heap footprint stays bounded at `cap`. For a `find /` style output
-/// this turns a multi-GB resident-set spike into ~16 KiB.
+/// this turns a multi-GB resident-set spike into ~90 KB.
 async fn read_capped<R>(
     reader: &mut R,
     into: &mut CappedStream,
@@ -4249,7 +4321,7 @@ mod truncation_tests {
     #[test]
     fn a_cut_run_says_so_first_and_names_the_whole_output() {
         let output = execute_bash(BashCommandInput {
-            command: String::from("seq 1 5000"),
+            command: String::from("seq 1 20000"),
             timeout: Some(20_000),
             description: None,
             run_in_background: Some(false),

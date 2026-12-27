@@ -5041,6 +5041,107 @@ async fn e2e_esc_on_a_blocking_agent_call_keeps_the_helper_working_and_its_resul
     );
 }
 
+/// How many helpers [`errands_at_work`] has.
+const ERRANDS: usize = 6;
+
+/// A session whose turn waits for six helpers a skill brought, each in its one
+/// call of `tool`.
+async fn errands_at_work(layout: &Layout, tool: &str) -> (e2e::measure::MeasureService, StopSession) {
+    let skill = layout.cwd.join(".zo/skills/errands");
+    fs::create_dir_all(&skill).expect("the skill's folder");
+    let errand = format!("---\ndescription: One errand\ntools: {tool}\n---\nRun it.\n");
+    for (file, text) in [
+        ("SKILL.md", "---\nname: errands\ndescription: Errands\n---\nRun them.\n"),
+        ("errand.agent.md", errand.as_str()),
+    ] {
+        fs::write(skill.join(file), text).expect("the skill");
+    }
+    let service = e2e::measure::MeasureService::start(e2e::measure::Plan {
+        children: ERRANDS,
+        child_kind: "errand",
+        child_sleep_secs: 20,
+        ..e2e::measure::Plan::default()
+    })
+    .await
+    .expect("start the errands' provider");
+    let mut session = stop_session(layout, service.base_url()).await;
+    session.run.send(b"R23_SPAWN delegate the errands\r").expect("send the errands");
+    let asked = Instant::now();
+    while helper_requests(&service.recorded().await, "R23_SLEEP") < ERRANDS {
+        assert!(asked.elapsed() < TEST_TIMEOUT, "the six helpers never worked at once");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The list of running helpers is looked at once a second: by now it names them.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    (service, session)
+}
+
+/// Esc, and the turn it ends says it left nothing running: on the row it ends
+/// on, and in the frame by which the window would hold the pane at work.
+async fn esc_leaves_nothing_running(session: &mut StopSession, service: &e2e::measure::MeasureService) {
+    session.run.send(b"\x1b").expect("Esc while they work");
+    session.run.wait_for_history_row(strings::TURN_STOPPED_IN, TEST_TIMEOUT);
+    let left = wait_for_state("the end of the stopped turn", TEST_TIMEOUT, session, service, || {
+        let frames = session.frames.lock().unwrap();
+        let end = frames.iter().find(|frame| frame["type"] == "turn" && frame["outcome"] == "cancelled")?;
+        Some(end["background"].clone())
+    })
+    .await;
+    let row = history_rows_raw(&session.run.snapshot_output())
+        .iter()
+        .map(|row| String::from_utf8_lossy(row).into_owned())
+        .find(|row| row.contains(strings::TURN_STOPPED_IN))
+        .expect("the row the turn ends on");
+    assert!(!row.contains(strings::STILL_RUNNING), "{row}");
+    assert!(left.is_null(), "the window hears of {left} still at work");
+}
+
+/// Esc on the helpers a skill brought. They do what the conversation would have
+/// done itself, so the one key ends all six, and none of their results opens a
+/// turn later. Any other helper goes on: the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_esc_ends_every_helper_a_skill_brought_and_no_result_opens_a_turn() {
+    let layout = Layout::new();
+    let (service, mut session) = errands_at_work(&layout, "Bash").await;
+
+    esc_leaves_nothing_running(&mut session, &service).await;
+    let stopped = session.run.output_len();
+    // Esc ends the command each was in, so one that went on would ask at once.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    session.run.send(b"what now?\r").expect("the person's next words");
+    session.run.wait_for_after(e2e::measure::TURN_SETTLED, stopped, TEST_TIMEOUT);
+    let recorded = service.recorded().await;
+    let _ = session.run.finish();
+    session.watcher.abort();
+
+    assert_eq!(helper_requests(&recorded, "R23_SLEEP"), ERRANDS, "a helper went on after Esc");
+    let conversation = recorded
+        .iter()
+        .rev()
+        .find(|row| !row.opens_with("R23_SLEEP"))
+        .map(e2e::measure::Recorded::messages_json)
+        .expect("the conversation asked");
+    assert!(conversation.contains("what now?"), "{conversation}");
+    assert!(
+        !conversation.contains(e2e::measure::HELPER_NOTICE_HEAD),
+        "a helper's result opened a turn of its own: {conversation}"
+    );
+}
+
+/// A helper that was told to stop and is still in its last program is no work
+/// the turn left, though its record says `running` until the program is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_stopped_turn_does_not_count_helpers_that_are_in_their_last_program() {
+    let layout = Layout::new();
+    let (service, mut session) = errands_at_work(&layout, "REPL").await;
+
+    esc_leaves_nothing_running(&mut session, &service).await;
+
+    fs::write(layout.cwd.join(e2e::measure::PROGRAMS_OVER), "").expect("end the programs");
+    let _ = session.run.finish();
+    session.watcher.abort();
+}
+
 /// The channel method the window stops ONE helper by id with (t-16031), as zo's
 /// catalog row spells it (`AgentVoice::helper_stop`).
 const HELPER_STOP: &str = "helper.stop";
@@ -8702,15 +8803,13 @@ async fn e2e_sigterm_ends_a_plain_session_as_an_interrupted_run() {
     assert_eq!(run.exit_code(TEST_TIMEOUT), Some(3));
 }
 
-/// A helper's command ends with zo: nobody is left to read what it says.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_exit_ends_the_command_a_helper_waits_for() {
+/// A session at its prompt whose helper waits for a command, and that command.
+async fn helper_in_its_command(layout: &Layout) -> (e2e::measure::MeasureService, PtyRun, nix::unistd::Pid) {
     let plan = e2e::measure::Plan { child_steps: 1, child_sleep_secs: 30, ..e2e::measure::Plan::default() };
-    let layout = Layout::new();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start the talk provider");
-    let (mut run, _promised) = talk_session(&layout, &service);
+    let (run, _promised) = talk_session(layout, &service);
     let zo = run.pid().to_string();
     let asked = Instant::now();
     let command = loop {
@@ -8724,9 +8823,41 @@ async fn e2e_exit_ends_the_command_a_helper_waits_for() {
         assert!(asked.elapsed() < TEST_TIMEOUT, "the helper's command never ran");
         std::thread::sleep(Duration::from_millis(20));
     };
+    (service, run, command)
+}
+
+/// A helper's command ends with zo: nobody is left to read what it says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_exit_ends_the_command_a_helper_waits_for() {
+    let layout = Layout::new();
+    let (_service, mut run, command) = helper_in_its_command(&layout).await;
     run.send(b"/exit\r").expect("send /exit");
     assert_eq!(run.exit_code(TEST_TIMEOUT), Some(0));
     assert!(!outlives(command, CHILD_GONE), "the helper's command goes on without zo");
+}
+
+/// The window ends a closed tab by force soon after its SIGHUP, so the helper's
+/// command ends with the signal. It does not wait for the end hooks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_closed_tab_ends_the_command_a_helper_waits_for_before_the_end_hooks() {
+    let layout = Layout::new();
+    let [begun, release] = ["end-hook-begun", "end-hook-release"].map(|name| layout.root.path().join(name));
+    let hook = format!(
+        ": > '{}'; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done",
+        begun.display(),
+        release.display()
+    );
+    layout.with_hooks(&serde_json::json!({ "SessionEnd": [hook] }));
+    let (_service, mut run, command) = helper_in_its_command(&layout).await;
+
+    let zo = nix::unistd::Pid::from_raw(i32::try_from(run.pid()).expect("pid fits"));
+    nix::sys::signal::kill(zo, nix::sys::signal::Signal::SIGHUP).expect("close the tab");
+    wait_for_path(&begun, TEST_TIMEOUT);
+
+    assert!(!outlives(command, CHILD_GONE), "the helper's command waits for the end hook");
+    assert_eq!(run.exit_code(Duration::ZERO), None, "the end hook did not hold zo, so this test says nothing");
+    fs::write(&release, b"").expect("let the end hook go");
+    assert_eq!(run.exit_code(TEST_TIMEOUT), Some(0));
 }
 
 /// (e) t-148834 (the person, 12-04: 「비활성화 오래된 모델은 아애 표시

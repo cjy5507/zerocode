@@ -815,6 +815,23 @@ impl PtyLane {
         kill_known_child(self.child.as_mut()).map_err(PtyError::Io)
     }
 
+    /// Ask the child to leave, as its terminal going away does, and use no
+    /// force. Windows has no such asking: there this is [`Self::kill`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::kill`], with the same rule for a reaped child.
+    pub fn hang_up(&mut self) -> Result<(), PtyError> {
+        // `portable-pty`'s cloned killer answers an ended process with an error on Windows.
+        if cfg!(not(unix)) {
+            return self.kill();
+        }
+        match self.child.try_wait().map_err(PtyError::Io)? {
+            Some(_) => Ok(()),
+            None => self.child.clone_killer().kill().map_err(PtyError::Io),
+        }
+    }
+
     /// When the child last wrote, if it ever has.
     #[must_use]
     pub const fn last_output_at(&self) -> Option<Instant> {

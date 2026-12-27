@@ -98,7 +98,9 @@ pub use bash::{
     BashCommandOutput, CommandEnding, BASH_TRANSPORT_MAX_BYTES,
 };
 #[cfg(unix)]
-pub use bash::{end_foreground_commands, end_terminal_background_groups, track_terminal_background_groups};
+pub use bash::{
+    end_conversation_commands, end_foreground_commands, end_terminal_background_groups, track_terminal_background_groups,
+};
 #[cfg(windows)]
 pub use bash::end_process_tree_command;
 pub use bash::TOOL_CHILD_ENV;
@@ -325,7 +327,7 @@ pub use sandbox::{
 };
 mod tool_output_truncation;
 pub use tool_output_truncation::{
-    truncate_tool_output, TruncatedOutput, TruncationConfig, SKILL_RESULT_CHARS, SKILL_TOOL,
+    cut_inline_output, truncate_tool_output, TruncatedOutput, TruncationConfig, SKILL_RESULT_CHARS, SKILL_TOOL,
 };
 mod skill_range;
 pub use skill_range::SkillRange;
