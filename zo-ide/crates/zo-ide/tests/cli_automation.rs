@@ -444,6 +444,8 @@ async fn a_pipe_with_no_prompt_beside_it_is_one_prompt() {
 
     let command = f.run(OPTIONS, "/model\n", Some(&service)).await; success(&command);
     assert!(String::from_utf8_lossy(&command.stdout).contains("바꾸려면 /model"), "{}", diagnostic(&command));
+    let refused = f.run(OPTIONS, "/model gpt-5.5\n", Some(&service)).await; success(&refused);
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("Sign in to ChatGPT"), "{}", diagnostic(&refused));
     failed(&f.run(OPTIONS, "/model claude-sonnet-4-6\na question\n", Some(&service)).await, "--stdin-lines");
     failed(&f.run(OPTIONS, "a question\nn\n", Some(&service)).await, "--stdin-lines");
     success(&f.run(OPTIONS, "\n", Some(&service)).await);
@@ -2786,7 +2788,7 @@ async fn tty_json_one_shot_cancel_emits_only_json_lines_when_stderr_redirects_to
     assert!(!status.success(), "cancelled TTY --json must fail:\n{stdout_text}");
     assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
     assert!(
-        !stdout_text.contains("zo could not start"),
+        !stdout_text.contains("zo stopped"),
         "TTY --json must not append prose error to stdout:\n{stdout_text}"
     );
     assert!(
@@ -2867,6 +2869,10 @@ async fn tty_plain_one_shot_cancel_restores_paste_mode_on_error() {
         .rfind("\u{1b}[?2004l")
         .expect("TTY --plain must restore bracketed paste on cancel error");
     assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout_text:?}");
+    assert!(
+        stdout_text.contains("zo stopped in ") && stdout_text.contains(": turn cancelled by user"),
+        "the run had begun: {stdout_text:?}"
+    );
     assert_eq!(requests.lock().await.len(), 1);
 }
 

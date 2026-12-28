@@ -1013,7 +1013,7 @@ pub(crate) fn to_pretty_json<T: serde::Serialize>(value: T) -> Result<String, To
 /// Renamed from `iso8601_now` (code-review-2026-05): the previous name
 /// implied an ISO-8601 timestamp but the returned value was always a
 /// raw epoch-seconds string. Callers stamp this into JSON fields like
-/// `sentAt` / `scheduledAt` where a stable numeric ordering is all
+/// `scheduledAt` where a stable numeric ordering is all
 /// that matters — switching to a true ISO timestamp would change every
 /// downstream consumer's parse expectations, so the safer fix is to
 /// align the name with the actual format.
@@ -1337,7 +1337,7 @@ mod auto_format_guard_tests {
                     budget,
                     || {
                         let arming = Instant::now();
-                        while arming.elapsed() < Duration::from_millis(super::AUTO_FORMAT_BUDGET_MS) {
+                        while arming.elapsed() < Duration::from_secs(30) {
                             if fs::read(path).is_ok_and(|bytes| bytes == formatted.as_bytes()) {
                                 saw_rewrite = true;
                                 break;

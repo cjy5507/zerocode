@@ -10,6 +10,8 @@ use core_types::retry_signal::{
     is_unsupported_vision_text, is_usage_limit_text, machine_readable_head,
 };
 
+use crate::providers::{EXPERIMENTAL_PROVIDERS_ENV, ProviderKind};
+
 #[derive(Debug)]
 pub enum ApiError {
     /// A saved connection changed while this client was being constructed.
@@ -28,10 +30,8 @@ pub enum ApiError {
         provider: &'static str,
         env_vars: &'static [&'static str],
     },
-    UnsupportedProvider {
-        provider: &'static str,
-        gate_env: &'static str,
-    },
+    /// Nothing that opens this provider is set up on this machine.
+    UnsupportedProvider(ProviderKind),
     MissingAuthRouteCredentials {
         provider: &'static str,
         route: &'static str,
@@ -199,11 +199,6 @@ impl ApiError {
         env_vars: &'static [&'static str],
     ) -> Self {
         Self::MissingCredentials { provider, env_vars }
-    }
-
-    #[must_use]
-    pub const fn unsupported_provider(provider: &'static str, gate_env: &'static str) -> Self {
-        Self::UnsupportedProvider { provider, gate_env }
     }
 
     #[must_use]
@@ -911,10 +906,35 @@ impl Display for ApiError {
                     )
                 }
             }
-            Self::UnsupportedProvider { provider, gate_env } => write!(
-                f,
-                "{provider} adapter is present but disabled in Claude-first mode; configure {provider} (set its API key or base URL) or set {gate_env}=1 to enable the experimental provider path"
-            ),
+            Self::UnsupportedProvider(provider) => {
+                let setting = provider.metadata();
+                let (key, url) = (setting.auth_env, setting.base_url_env);
+                // zo reads the window's accounts anew each time, and a variable only when it starts. A word stands
+                // behind each value that is copied: a double click takes a full stop along with it.
+                let way = match provider {
+                    ProviderKind::Anthropic => format!("Sign in to Claude: {}, then retry.", crate::sign_in::CLAUDE.road),
+                    ProviderKind::OpenAi => format!(
+                        "Sign in to ChatGPT in the window's Settings › Codex accounts and choose that account, then \
+                         retry. Or start zo again with {key} set, with {url} set to a server of your own, or, after \
+                         `codex login`, with CODEX_HOME set to its folder (~/.codex)."
+                    ),
+                    // The key first: an agent in zo's own process cannot run on an Antigravity login, and zo takes
+                    // that login before a key.
+                    ProviderKind::Google => format!(
+                        "Start zo again with {key} set, or with {url} set to a server of your own. The \
+                         conversation itself, though not all of its agents, can also run on an Antigravity account: \
+                         choose one in the window's Settings › Antigravity accounts, then retry."
+                    ),
+                    // The Grok CLI's login does not pass here by itself: the switch lets it speak.
+                    ProviderKind::Xai => format!(
+                        "Start zo again with {key} set, with {url} set to a server of your own, or, after \
+                         `grok login`, with {EXPERIMENTAL_PROVIDERS_ENV}=1 set."
+                    ),
+                    // It asks for no key, only for its address.
+                    ProviderKind::Ollama => format!("Start zo again with {url}={} set.", setting.default_base_url),
+                };
+                write!(f, "{provider} is not set up on this machine.{HINT_SEPARATOR}{way}")
+            }
             Self::MissingAuthRouteCredentials { provider, route } => write!(
                 f,
                 "missing {provider} {route} credentials; authenticate that exact route and retry (automatic credential fallback is disabled for this model)"
