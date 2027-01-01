@@ -348,27 +348,6 @@ impl ApiError {
         }
     }
 
-    /// The prompt-token ceiling this error named, when it named one.
-    ///
-    /// See [`context_overflow_ceiling_tokens`]: the provider's own number is the
-    /// only authority on what the wire allows, and a client window guessed above
-    /// it disables every compaction threshold derived from it.
-    #[must_use]
-    pub fn context_overflow_ceiling(&self) -> Option<u64> {
-        match self {
-            Self::Api { message, body, .. } => message
-                .as_deref()
-                .and_then(context_overflow_ceiling_tokens)
-                .or_else(|| context_overflow_ceiling_tokens(body)),
-            Self::StreamApi { message, body, .. } => message
-                .as_deref()
-                .and_then(context_overflow_ceiling_tokens)
-                .or_else(|| context_overflow_ceiling_tokens(body)),
-            Self::RetriesExhausted { last_error, .. } => last_error.context_overflow_ceiling(),
-            _ => None,
-        }
-    }
-
     /// True when this error indicates the model does not support image (vision) inputs.
     #[must_use]
     pub fn is_unsupported_vision(&self) -> bool {
@@ -1379,7 +1358,7 @@ mod tests {
 
     /// A 413 is a BYTE-size rejection, and the only lever the stack has is to
     /// shrink the body — so it must classify as `ContextOverflow`, which is
-    /// what drives `recover_provider_context_overflow` (compact, then re-send).
+    /// what drives `recover_provider_context_overflow_streaming` (compact, then re-send).
     /// It previously matched no classifier arm and fell through to
     /// `NonRetryable`, killing the turn with a raw transport error.
     #[test]
@@ -1880,17 +1859,6 @@ mod tests {
     fn the_stated_ceiling_is_read_from_the_overflow_message() {
         assert_eq!(
             context_overflow_ceiling_tokens("prompt is too long: 211352 tokens > 200000 maximum"),
-            Some(200_000)
-        );
-        assert_eq!(
-            api_error(
-                StatusCode::BAD_REQUEST,
-                Some("invalid_request_error"),
-                Some("prompt is too long: 2082664 tokens > 200000 maximum"),
-                "",
-                false,
-            )
-            .context_overflow_ceiling(),
             Some(200_000)
         );
         // No ceiling stated → the caller keeps its own window rather than

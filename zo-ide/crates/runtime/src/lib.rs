@@ -84,16 +84,15 @@ pub mod trust_resolver;
 pub mod verified_state;
 
 // Re-export modules from core-types so that `crate::json`, `crate::session`,
-// `crate::usage`, `crate::lane_events`, and `crate::sse` still resolve for
-// internal consumers within this crate.
+// `crate::usage`, and `crate::lane_events` still resolve for internal
+// consumers within this crate.
 pub use core_types::json;
 pub use core_types::lane_events;
 pub use core_types::session;
-pub use core_types::sse;
 pub use core_types::usage;
 
 pub use bash::{
-    dedicated_read_note, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash,
+    dedicated_read_note, default_bash_timeout_ms, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash,
     split_dedicated_read, timeout_stderr, timeout_stderr_with_background_advice, BashCommandInput,
     BashCommandOutput, CommandEnding,
 };
@@ -105,7 +104,7 @@ pub use bash::{
 pub use bash::end_process_tree_command;
 pub use bash::TOOL_CHILD_ENV;
 pub use tool_cancel::{
-    ToolCancelSignal, ToolCancelWatch, ToolDispatchOutcome, CANCELLED_TOOL_RESULT,
+    ToolCancelSignal, ToolCancelWatch, CANCELLED_TOOL_RESULT,
 };
 
 #[must_use]
@@ -175,7 +174,7 @@ pub use conversation::{
     NETWORK_WAIT_MAX_BACKOFF,
 };
 pub use conversation::{
-    auto_compaction_tail_budget, auto_compaction_threshold_for_model, auto_compaction_threshold_from_env, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
+    auto_compaction_tail_budget, auto_compaction_threshold_for_model, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
     format_kilo_tokens, COMPACTION_SUMMARY_DEADLINE,
     declare_attendance, declare_classifier_fallback, declared_attendance,
     declared_classifier_fallback, env_deadline_extension, env_turn_budgets,
@@ -207,10 +206,10 @@ pub use picture_budget::{
     PictureBudget, PictureShedPlan, KEEP_NEWEST_PICTURES, SHED_START_PERCENT, SHED_STEP_PERCENT,
 };
 pub use core_types::{
-    ContentBlock, ConversationMessage, IncrementalSseParser, JsonError, JsonValue,
+    ContentBlock, ConversationMessage, JsonError, JsonValue,
     LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
     MemoryHit, MemoryRetriever, MessageRole, OutputTokensDetails, Session,
-    SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
+    SessionCompaction, SessionError, SessionFork, TokenUsage, UsageTracker,
 };
 pub use file_ops::{
     edit_file, glob_search, grep_search, process_alive, read_file, replace_file_atomic, write_file,

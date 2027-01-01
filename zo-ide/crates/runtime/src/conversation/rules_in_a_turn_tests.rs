@@ -57,7 +57,7 @@ pub(super) fn turn<C: ApiClient, T: ToolExecutor>(
     streamed: bool,
 ) -> Vec<RenderBlock> {
     if !streamed {
-        runtime.run_turn("do the work", None).expect("the headless turn ends");
+        runtime.run_turn("do the work").expect("the headless turn ends");
         return Vec::new();
     }
     let screen = tokio::runtime::Builder::new_current_thread()
@@ -319,7 +319,12 @@ fn calls_made_together_run_together_with_hooks_behind_them() {
             over.1.notify_all();
             if tool == "TaskOutput" { Err(ToolError::new("no such task")) } else { Ok(format!("found by {tool}")) }
         }));
-        let screen = turn(&mut runtime, streamed);
+        // A dispatcher asks for a runtime, and a helper's turn brings none.
+        let screen = if streamed {
+            turn(&mut runtime, true)
+        } else {
+            ::api::sync_bridge::run_blocking(async { turn(&mut runtime, false) })
+        };
 
         let heard = std::fs::read_to_string(&heard).expect("the hooks ran");
         assert_eq!(heard, "WebFetch WebSearch TaskOutput ", "streamed: {streamed}");

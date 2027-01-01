@@ -100,7 +100,7 @@ async fn conversation_streaming_emits_same_logical_sequence_as_sync() {
     crate::trace_root::isolate();
     // Sync baseline.
     let mut sync_runtime = make_runtime();
-    let sync_summary = sync_runtime.run_turn("hello", None).expect("sync turn");
+    let sync_summary = sync_runtime.run_turn("hello").expect("sync turn");
 
     // Streaming run with a no-op prompter (policy is DangerFullAccess so
     // no prompt is needed).
@@ -1015,7 +1015,7 @@ fn set_deadline_stops_a_runaway_agent_at_the_next_iteration() {
     // the marker set (the old rollback-and-Err vaporized a cut-off agent's
     // partial work) — the loop still STOPS, which is this test's point.
     let summary = runtime
-        .run_turn("go", None)
+        .run_turn("go")
         .expect("a passed deadline must stop the loop gracefully");
     assert_eq!(
         summary.budget_exhausted,
@@ -1076,7 +1076,7 @@ fn turn_output_token_budget_stops_a_nonconverging_loop() {
     runtime.set_turn_output_token_budget(Some(1000));
 
     let summary = runtime
-        .run_turn("go", None)
+        .run_turn("go")
         .expect("an over-budget loop must stop gracefully");
     assert_eq!(
         summary.budget_exhausted,
@@ -1146,7 +1146,7 @@ fn turn_input_token_budget_stops_a_cache_dead_loop() {
     runtime.set_turn_input_token_budget(Some(500_000));
 
     let summary = runtime
-        .run_turn("go", None)
+        .run_turn("go")
         .expect("an over-budget cache-dead loop must stop gracefully");
     assert_eq!(
         summary.budget_exhausted,
@@ -1203,7 +1203,7 @@ fn cached_input_does_not_count_toward_the_input_token_budget() {
     runtime.set_max_iterations(3);
 
     let summary = runtime
-        .run_turn("go", None)
+        .run_turn("go")
         .expect("a healthy cached loop must stop on the iteration cap");
     assert_eq!(
         summary.budget_exhausted,
@@ -1229,7 +1229,7 @@ fn zero_turn_output_token_budget_is_unbounded_and_never_trips() {
     runtime.set_max_iterations(3);
 
     let summary = runtime
-        .run_turn("go", None)
+        .run_turn("go")
         .expect("loop must stop on the iteration cap, not the disabled token budget");
     assert_eq!(
         summary.budget_exhausted,
@@ -1257,7 +1257,7 @@ fn set_max_iterations_caps_the_agentic_loop() {
     // boundary — but the turn now ends Ok with the marker and every completed
     // iteration's work (tool results included) preserved instead of rolled back.
     let summary = runtime
-        .run_turn("go", None)
+        .run_turn("go")
         .expect("an endless tool loop must trip the iteration cap gracefully");
     assert_eq!(
         summary.budget_exhausted,
@@ -1355,12 +1355,11 @@ async fn streaming_stop_hook_followup_reinjects_until_bounded() {
     );
 }
 
-/// Sync/headless `run_turn` path: a Fable safety-classifier refusal
+/// A helper's turn (`run_turn`): a Fable safety-classifier refusal
 /// (`stop_reason: "refusal"`, category `cyber`) is retried once on the same
 /// model, then continued on the category's route, the refused partial dropped
-/// from history and the route's answer recorded (t-6747). This mirrors the
-/// streaming-seam coverage for the non-TUI loop (headless `-p` and spawned
-/// sub-agents both drive `run_turn`), where nobody is asked.
+/// from history and the route's answer recorded (t-6747). Nobody is asked
+/// there.
 #[test]
 fn sync_refusal_on_fable_retries_once_then_continues_on_the_route() {
     crate::trace_root::isolate();
@@ -1406,7 +1405,7 @@ fn sync_refusal_on_fable_retries_once_then_continues_on_the_route() {
     runtime.set_classifier_fallback(runtime::ClassifierFallback::Auto);
 
     let summary = runtime
-        .run_turn("hi", None)
+        .run_turn("hi")
         .expect("fable refusal should fall back to opus and complete");
 
     // Three calls: the declined Fable turn, its same-model retry, the route.
@@ -1477,7 +1476,7 @@ fn sync_refusal_on_opus_retries_once_then_surfaces() {
     runtime.set_context_model(api::latest_anthropic_model());
 
     let summary = runtime
-        .run_turn("hi", None)
+        .run_turn("hi")
         .expect("an opus refusal should surface, not error");
 
     assert_eq!(

@@ -33,9 +33,7 @@ pub use smart_router::{
 pub use smart_router::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
-    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,
-    TOOL_GUARD_OUTCOME_ANSWERED,
-    TOOL_TEXT_GUARD_FILE,
+    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, TOOL_GUARD_OUTCOME_ANSWERED,
 };
 pub use smart_router::{
     note_recall_read, rerank_shadow_mode_from, rerank_shadow_path,
@@ -129,11 +127,11 @@ pub(crate) struct ToolSearchInput {
 pub(crate) struct SleepInput {
     pub duration_ms: u64,
     /// 런타임이 이미 비차단 `tokio::time::sleep` 으로 대기했음을 표시한다.
-    /// live 디스패치(`conversation::run_turn`)는 `sleep_tool_execution_input`
+    /// live 디스패치(세션의 차례)는 `sleep_tool_execution_input`
     /// 이 이 플래그를 주입한 뒤 `tokio::time::sleep` 으로 먼저 잔다. set 이면
     /// `execute_sleep` 이 동기 `std::thread::sleep` 을 건너뛰어 ① 대기 2배,
     /// ② `block_in_place` 로 인한 spinner/elapsed freeze 를 막는다. 플래그가
-    /// 없는 비-live 경로(테스트·직접 dispatch)에서는 종전대로 동기 슬립한다.
+    /// 없는 경로(도우미의 차례·테스트·직접 dispatch)에서는 동기 슬립한다.
     #[serde(default, rename = "__zo_already_slept")]
     pub already_slept: bool,
 }
@@ -541,9 +539,7 @@ pub(crate) fn effective_spawn_window(requested: Option<usize>, agent_count: usiz
 /// running, a provider request open, or a watcher of its own that judges it —
 /// starts the window again, without a cap, so a helper that is implementing is
 /// never cut for its age; a member finishing starts it again too. Only a
-/// member that shows none is cut, and the cut names this window. A limit
-/// somebody names lives on the member (`time_budget`), where its own watcher
-/// enforces it.
+/// member that shows none is cut, and the cut names this window.
 pub(crate) const SPAWN_MULTI_AGENT_WAIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// Deserialize `agents`, tolerating the stringified-JSON form some models
@@ -1419,7 +1415,6 @@ pub(crate) fn run_spawn_multi_agent(
                 // concurrency via the adaptive governor, not just OS-thread spawn
                 // windowing — so a tighter value genuinely throttles the API.
                 api_concurrency: input.concurrency,
-                time_budget: None,
                 prior_failures: 0,
                 route_reason,
                 route_model,

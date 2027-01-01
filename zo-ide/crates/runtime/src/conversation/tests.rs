@@ -14,12 +14,11 @@ use crate::compact::{CompactionConfig, CompactionResult, SummaryShape};
 use crate::compact::COMPACTION_SYSTEM_PROMPT;
 use crate::config::{ConfigLoader, RuntimeFeatureConfig, RuntimeHookConfig};
 use crate::hook_test_shell::shell_snippet;
+use ::api::sync_bridge::run_blocking;
 use core_types::tool_names::CoreTool;
 use crate::memory::LexicalMemoryRetriever;
-use crate::permissions::{
-    PermissionMode, PermissionOutcome, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
-    PermissionRequest,
-};
+use crate::message_stream::BlockIdGen;
+use crate::permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 use crate::prompt::{ProjectContext, SystemPromptBuilder};
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 use crate::usage::TokenUsage;
@@ -285,15 +284,6 @@ impl ApiClient for ScriptedApiClient {
             }
             _ => unreachable!("extra API call"),
         }
-    }
-}
-
-struct PromptAllowOnce;
-
-impl PermissionPrompter for PromptAllowOnce {
-    fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
-        assert_eq!(request.tool_name, "add");
-        PermissionPromptDecision::Allow
     }
 }
 
@@ -925,6 +915,18 @@ fn refusal_dry_never_prearms_a_non_fable_session_model() {
         Some("claude-opus-4-8")
     );
     assert!(!runtime.refusal_prearm_notice_pending);
+}
+
+/// A switch nobody could be asked about is told by the helper's turn that met it,
+/// and by no later one.
+#[test]
+fn a_switch_nobody_was_asked_about_ends_with_its_turn() {
+    let mut runtime = refusal_dry_test_runtime("claude-fable-5");
+    runtime.refusal_switch_unasked_to = Some(CYBER_ROUTE.to_string());
+
+    begin_public_refusal_test_turn(&mut runtime, "the next turn");
+
+    assert_eq!(runtime.refusal_switch_unasked_to, None);
 }
 
 #[test]
@@ -2763,13 +2765,13 @@ fn an_unarmed_runtime_writes_no_evidence_ledger() {
         Session::new(),
         api_client,
         tool_executor,
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
         SystemPromptBuilder::new().build(),
     );
     runtime.workspace_cwd = Some(workspace.path().to_path_buf());
 
     let summary = runtime
-        .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+        .run_turn("what is 2 + 2?")
         .expect("conversation loop should succeed");
     assert_eq!(summary.prompt_cache_events.len(), 1, "the scripted turn reports one break");
 
@@ -2797,14 +2799,13 @@ fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
             .sum::<i32>();
         Ok(total.to_string())
     });
-    let permission_policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite);
+    let permission_policy = PermissionPolicy::new(PermissionMode::DangerFullAccess);
     let system_prompt = SystemPromptBuilder::new()
         .with_project_context(ProjectContext {
             cwd: PathBuf::from("/tmp/project"),
             project_root: Some(PathBuf::from("/tmp/project")),
             current_date: "2026-03-31".to_string(),
             git_status: None,
-            git_diff: None,
             instruction_files: Vec::new(),
             memory_indexes: Vec::new(),
             skills_index: Vec::new(),
@@ -2821,7 +2822,7 @@ fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
     );
 
     let summary = runtime
-        .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+        .run_turn("what is 2 + 2?")
         .expect("conversation loop should succeed");
 
     assert_eq!(summary.iterations, 2);
@@ -2844,11 +2845,10 @@ fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
     ));
 }
 
-/// The sync loop must drain the steering queue at the tool-result boundary,
-/// mirroring the streaming loop. Sub-agents run THIS loop, so it is the seam a
-/// `SendMessage` to a running agent rides — the live bug this pins down: the
-/// queue was shared into the runtime but never drained, so a steer reported
-/// `delivered: true` yet never reached the model.
+/// The steering queue is drained at the tool-result boundary of a helper's
+/// turn: the seam a `SendMessage` to a running agent rides — the live bug this
+/// pins down: the queue was shared into the runtime but never drained, so a
+/// steer reported `delivered: true` yet never reached the model.
 #[test]
 fn sync_run_turn_folds_steering_into_the_tool_result_boundary() {
     let _todo_store = HermeticTodoStore::pin();
@@ -2864,7 +2864,7 @@ fn sync_run_turn_folds_steering_into_the_tool_result_boundary() {
         Session::new(),
         api_client,
         tool_executor,
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["You are a test assistant.".to_string()],
     );
     let steering = runtime.steering_handle();
@@ -2874,7 +2874,7 @@ fn sync_run_turn_folds_steering_into_the_tool_result_boundary() {
         .push("[message via SendMessage] focus on the auth module".to_string());
 
     runtime
-        .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+        .run_turn("what is 2 + 2?")
         .expect("conversation loop should succeed");
 
     // Folded into the tool-result message (wire role "user") as an extra text
@@ -2890,17 +2890,12 @@ fn sync_run_turn_folds_steering_into_the_tool_result_boundary() {
             _ => None,
         })
         .expect("steer must be folded into the tool-result boundary");
-    // Orchestrator policy: a separable new requirement is absorbed by a
-    // background agent instead of stalling the work already in flight.
+    // The work in flight stays, and the words start no helper by themselves.
     assert!(
-        folded.contains("launch a background `Agent` for it immediately")
-            && folded.contains("keep working on your current task"),
-        "the steering preamble must carry the background-delegation policy: {folded:?}"
+        folded.contains("A new request adds to your current work unless it changes or cancels it."),
+        "a new request must not end the work in flight: {folded:?}"
     );
-    assert!(
-        folded.contains("only when it modifies the very thing you are editing"),
-        "the fold-instead exception must stay scoped to the current edit: {folded:?}"
-    );
+    assert!(!folded.contains("Agent"), "typed words must not order a helper: {folded:?}");
     assert!(
         steering.lock().expect("steering queue").is_empty(),
         "the queue is drained, not copied"
@@ -2922,15 +2917,11 @@ fn a_steer_that_asks_something_is_answered_in_words_before_the_next_tool_call() 
         folded.contains("answer it in words") && folded.contains("before any further tool call"),
         "the preamble must ask for the answer in words first: {folded}"
     );
-    assert!(
-        folded.contains("launch a background `Agent` for it immediately")
-            && folded.contains("only when it modifies the very thing you are editing"),
-        "the course-correction policy stays: {folded}"
-    );
+    assert!(folded.contains("A new request adds to your current work unless it changes or cancels it."), "{folded}");
 }
 
-/// The sync loop must drain the agent-notification inbox at the tool-result
-/// boundary, mirroring the steering drain right above it — the seam that lets
+/// The agent-notification inbox is drained at the tool-result boundary of a
+/// helper's turn, like the steering queue right above it — the seam that lets
 /// a main model keep working after spawning background agents and still learn
 /// of their completion without ending its turn (CC task-notification parity).
 #[test]
@@ -2948,7 +2939,7 @@ fn sync_run_turn_folds_agent_notification_into_the_tool_result_boundary() {
         Session::new(),
         api_client,
         tool_executor,
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["You are a test assistant.".to_string()],
     );
     let inbox = runtime.agent_notification_inbox();
@@ -2961,7 +2952,7 @@ fn sync_run_turn_folds_agent_notification_into_the_tool_result_boundary() {
     });
 
     runtime
-        .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+        .run_turn("what is 2 + 2?")
         .expect("conversation loop should succeed");
 
     // Folded into the tool-result message (wire role "user") as an extra text
@@ -3012,7 +3003,7 @@ fn sync_run_turn_folds_an_agent_message_without_the_completion_preamble() {
         Session::new(),
         api_client,
         tool_executor,
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["You are a test assistant.".to_string()],
     );
     let framed = "Agent \"runtime-scout\" sent a message while running:\n\nthe auth module is \
@@ -3032,7 +3023,7 @@ fn sync_run_turn_folds_an_agent_message_without_the_completion_preamble() {
         });
 
     runtime
-        .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+        .run_turn("what is 2 + 2?")
         .expect("conversation loop should succeed");
 
     let folded = runtime.session().messages[2]
@@ -3098,7 +3089,7 @@ fn sync_run_turn_continues_a_text_only_turn_for_pending_steering() {
         .push("actually, answer in French".to_string());
 
     let summary = runtime
-        .run_turn("say hi", None)
+        .run_turn("say hi")
         .expect("conversation loop should succeed");
 
     assert_eq!(summary.iterations, 2, "the steer buys exactly one more pass");
@@ -3113,6 +3104,27 @@ fn sync_run_turn_continues_a_text_only_turn_for_pending_steering() {
         "the steer becomes a well-formed user continuation turn"
     );
     assert!(steering.lock().expect("steering queue").is_empty());
+}
+
+/// A message that waits when a turn begins rides in a session's first request. A
+/// helper's queue is read behind its calls and at the end of its answer.
+#[test]
+fn a_message_that_waits_when_a_turn_begins_rides_in_a_sessions_first_request_only() {
+    for (streaming, told_in) in [(false, &[false, true][..]), (true, &[true])] {
+        let sent = SentRequests::default();
+        let mut runtime = on_a_small_window(Vec::new(), KeepsRequests(Arc::clone(&sent)));
+        runtime.steering_handle().lock().expect("steering queue").push(MID_TURN_STEER.to_string());
+
+        turn_by(streaming, &mut runtime);
+
+        let told: Vec<bool> = sent
+            .lock()
+            .expect("sent")
+            .iter()
+            .map(|request| request.messages.iter().any(|message| message_contains_text(message, MID_TURN_STEER)))
+            .collect();
+        assert_eq!(told, told_in, "streaming={streaming}");
+    }
 }
 
 /// What a person types while a tool runs, as the host queues it. ASCII, so the
@@ -3297,8 +3309,8 @@ fn a_steer_typed_during_a_tool_is_on_disk_when_the_model_reads_it() {
     let _ = fs::remove_file(path.with_extension("jsonl.lock"));
 }
 
-/// The sync loop's twin (sub-agents run it; a `SendMessage` to a running agent
-/// is its steer): the fold is on disk when the next request reads it.
+/// The same in a helper's turn (a `SendMessage` to a running agent is its
+/// steer): the fold is on disk when the next request reads it.
 #[test]
 fn sync_run_turn_puts_a_steer_typed_during_a_tool_on_disk_before_the_next_request() {
     let _todo_store = HermeticTodoStore::pin();
@@ -3319,7 +3331,7 @@ fn sync_run_turn_puts_a_steer_typed_during_a_tool_on_disk_before_the_next_reques
     )
     .with_steering_queue(steering);
 
-    runtime.run_turn("run it", None).expect("the turn completes");
+    runtime.run_turn("run it").expect("the turn completes");
 
     let (bytes, resumed) = at_the_fold
         .lock()
@@ -3366,10 +3378,10 @@ fn the_main_turn_attempt_is_the_session_and_a_rising_turn_ordinal() {
         "a runtime that has begun no turn is spending on no attempt"
     );
 
-    runtime.run_turn("first", None).expect("first turn");
+    runtime.run_turn("first").expect("first turn");
     assert_eq!(runtime.attempt(), format!("{session_id}@1"));
 
-    runtime.run_turn("second", None).expect("second turn");
+    runtime.run_turn("second").expect("second turn");
     assert_eq!(runtime.attempt(), format!("{session_id}@2"));
 
     assert_eq!(
@@ -3389,7 +3401,7 @@ fn the_main_turn_attempt_is_the_session_and_a_rising_turn_ordinal() {
 #[test]
 fn a_turn_key_is_not_given_again_after_the_transcript_is_shortened() {
     fn take_turn(runtime: &mut ConversationRuntime<PlainAnswerClient, StaticToolExecutor>, words: &str) -> String {
-        runtime.run_turn(words, None).expect("turn");
+        runtime.run_turn(words).expect("turn");
         runtime.attempt().to_string()
     }
 
@@ -3461,7 +3473,7 @@ fn a_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
         PermissionPolicy::new(PermissionMode::WorkspaceWrite),
         vec!["You are a test assistant.".to_string()],
     );
-    runtime.run_turn("one", None).expect("first turn");
+    runtime.run_turn("one").expect("first turn");
     assert_eq!(runtime.attempt(), format!("{session_id}@1"));
 
     // Another writer holds the file's lease for a moment and writes nothing:
@@ -3471,7 +3483,7 @@ fn a_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
     peer.persist_appended_state_to_path(&path)
         .expect("the peer takes the lease and has nothing to write");
     runtime
-        .run_turn("two", None)
+        .run_turn("two")
         .expect_err("the second turn's message is refused");
     assert_eq!(
         runtime.attempt(),
@@ -3481,7 +3493,7 @@ fn a_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
     peer.release_writer_lease();
     drop(peer);
 
-    runtime.run_turn("three", None).expect("third turn");
+    runtime.run_turn("three").expect("third turn");
     assert_eq!(runtime.attempt(), format!("{session_id}@3"));
     // The turn-end persist, as a host makes it.
     runtime
@@ -3500,10 +3512,8 @@ fn a_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// The streaming loop's twin of the test above, and the road a host's turn
-/// comes in by: its turn start, too, asks for the full write when the turn's
-/// user message did not land. (The fix is one helper both turn starts call;
-/// a turn start that pushed without it would pass the sync test.)
+/// The same by the road a host's turn comes in by: its turn start, too, asks
+/// for the full write when the turn's user message did not land.
 #[test]
 fn a_streaming_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
     let transcript = temp_transcript_path("streaming-turn-number-lost-message");
@@ -3584,8 +3594,8 @@ fn a_child_runtime_keeps_the_attempt_its_parent_handed_it() {
     .with_inherited_attempt("agent-4280#2", "agent-4280");
 
     assert_eq!(runtime.attempt(), "agent-4280#2");
-    runtime.run_turn("do the work", None).expect("turn");
-    runtime.run_turn("and again", None).expect("second turn");
+    runtime.run_turn("do the work").expect("turn");
+    runtime.run_turn("and again").expect("second turn");
     assert_eq!(
         runtime.attempt(),
         "agent-4280#2",
@@ -3667,7 +3677,7 @@ fn truncated_text_only_turn_is_continued_not_ended() {
     );
 
     let summary = runtime
-        .run_turn("build the thing", None)
+        .run_turn("build the thing")
         .expect("conversation loop should succeed");
 
     // Continued once: the truncated turn + the completion = 2 iterations.
@@ -3713,7 +3723,7 @@ fn repeated_truncation_is_bounded_and_terminates() {
     );
 
     let summary = runtime
-        .run_turn("build the thing", None)
+        .run_turn("build the thing")
         .expect("loop must terminate, not hang, on persistent truncation");
 
     // Initial truncated turn + MAX continuations, then it stops.
@@ -3776,8 +3786,8 @@ fn run_turn_executes_concurrency_safe_tools_in_parallel_and_preserves_order() {
     );
     runtime.set_concurrent_dispatch(dispatch);
 
-    let summary = runtime
-        .run_turn("read both", None)
+    // A dispatcher asks for a runtime, and a helper's turn brings none.
+    let summary = run_blocking(async { runtime.run_turn("read both") })
         .expect("parallel-safe read turn should succeed");
 
     assert_eq!(
@@ -3865,8 +3875,8 @@ fn run_turn_chunks_parallel_safe_tool_dispatch_over_the_limit() {
     );
     runtime.set_concurrent_dispatch(dispatch);
 
-    let summary = runtime
-        .run_turn("read many", None)
+    // A dispatcher asks for a runtime, and a helper's turn brings none.
+    let summary = run_blocking(async { runtime.run_turn("read many") })
         .expect("over-cap safe read turn should still succeed");
 
     assert_eq!(
@@ -4659,13 +4669,13 @@ fn records_runtime_session_trace_events() {
         Session::new(),
         ScriptedApiClient { call_count: 0 },
         StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     )
     .with_session_tracer(tracer);
 
     runtime
-        .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+        .run_turn("what is 2 + 2?")
         .expect("conversation loop should succeed");
 
     let events = sink.events();
@@ -4942,7 +4952,7 @@ fn records_lifecycle_hook_security_audit_events() {
     .with_session_tracer(tracer);
 
     runtime
-        .run_turn("finish", Some(&mut PromptAllowOnce))
+        .run_turn("finish")
         .expect("conversation loop should succeed");
 
     let events = sink.events();
@@ -5029,6 +5039,116 @@ fn a_slow_hook_leaves_the_turns_loop_free() {
     });
 
     assert!(result.is_cancelled(), "{result:?}");
+}
+
+/// A helper's hooks, and the check of what it wrote, are handed to no runtime.
+/// Here one is at hand that has no thread free for work that blocks, and the turn
+/// comes to its end all the same.
+#[test]
+fn a_helpers_hooks_wait_for_no_other_thread() {
+    struct WritesIn(PathBuf);
+    impl ToolExecutor for WritesIn {
+        fn execution_cwd(&self) -> Option<&std::path::Path> {
+            Some(&self.0)
+        }
+        fn execute(&mut self, name: &str, _: &str) -> Result<String, ToolError> {
+            if name == "broken" {
+                return Err(ToolError::new("broken"));
+            }
+            fs::write(self.0.join("edited.txt"), "usage: run (Deprecated)\n").expect("write");
+            Ok(serde_json::json!({ "type": "create", "filePath": "edited.txt" }).to_string())
+        }
+    }
+    struct CallsThenAnswers(bool);
+    impl ApiClient for CallsThenAnswers {
+        fn stream(&mut self, _: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if std::mem::replace(&mut self.0, true) {
+                return Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop]);
+            }
+            let calls = ["write_file", "broken", "deploy"].map(|name| AssistantEvent::ToolUse {
+                id: name.to_string(),
+                name: name.to_string(),
+                input: "{}".to_string(),
+            });
+            Ok(calls.into_iter().chain([AssistantEvent::MessageStop]).collect())
+        }
+    }
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let heard = folder.path().join("heard");
+    let says = |word: &str| serde_json::json!([shell_snippet(&format!("printf '{word} ' >> '{}'", heard.display()))]);
+    let config = review_hooks_from_settings(&serde_json::json!({
+        "specLiteralAutopatchEnabled": true,
+        "hooks": {
+            "PreToolUse": says("before"),
+            "PostToolUse": says("after"),
+            "PostToolUseFailure": says("failed"),
+            "PermissionDenied": says("refused"),
+            "FileChanged": says("changed"),
+            "TurnEnd": says("ended"),
+        },
+    }));
+
+    // One thread for work that blocks, and something that keeps it.
+    let pool = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (let_go, kept) = std::sync::mpsc::channel::<()>();
+    let _keeps = pool.spawn_blocking(move || kept.recv());
+    let (ends, ended) = std::sync::mpsc::channel();
+    let (handle, root) = (pool.handle().clone(), folder.path().to_path_buf());
+    let helper = std::thread::spawn(move || {
+        let _entered = handle.enter();
+        let mut runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            CallsThenAnswers(false),
+            WritesIn(root),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+                .with_tool_requirement("write_file", PermissionMode::ReadOnly)
+                .with_tool_requirement("broken", PermissionMode::ReadOnly),
+            vec!["system".to_string()],
+            &config,
+        );
+        let turn = runtime.run_turn("print the help marker `(DEPRECATED)` exactly as written");
+        let _ = ends.send(turn.map(|summary| summary.tool_results.len()));
+    });
+    let turn = ended.recv_timeout(Duration::from_secs(30));
+    drop(let_go);
+    helper.join().expect("the helper's thread");
+
+    let results = turn.expect("the turn waited for another thread").expect("the turn");
+    assert_eq!(results, 3);
+    let heard = fs::read_to_string(&heard).expect("what the hooks wrote");
+    let mut heard: Vec<&str> = heard.split_whitespace().collect();
+    heard.sort_unstable();
+    assert_eq!(heard, ["after", "before", "before", "before", "changed", "ended", "failed", "refused"]);
+    let written = fs::read_to_string(folder.path().join("edited.txt")).expect("the file");
+    assert_eq!(written, "usage: run (DEPRECATED)\n", "the check of what it wrote");
+}
+
+/// No runtime stands around a helper's turn: its tools find none, as on the
+/// thread it was started on. What a tool asks of one is then its own to bring.
+#[test]
+fn a_helpers_tools_find_no_runtime_around_them() {
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let looks = Arc::clone(&found);
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        OneCall { name: "look", input: "{}".to_string(), called: false },
+        StaticToolExecutor::new().register("look", move |_| {
+            looks.lock().expect("what it found").push(tokio::runtime::Handle::try_current().is_ok());
+            Ok("looked".to_string())
+        }),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+
+    runtime.run_turn("look round").expect("the turn");
+
+    assert_eq!(*found.lock().expect("what it found"), [false]);
 }
 
 /// The async pre-hook seam preserves `HookRunResult` semantics: an updated
@@ -5155,7 +5275,7 @@ fn user_prompt_submit_no_hook_keeps_begin_turn_once_unchanged() {
     );
 
     runtime
-        .run_turn("original", None)
+        .run_turn("original")
         .expect("turn without hook should proceed");
 
     assert_eq!(first_user_text(runtime.session()), Some("original"));
@@ -5175,7 +5295,7 @@ fn user_prompt_submit_system_message_only_does_not_inject_context_reminder() {
     ));
 
     runtime
-        .run_turn("original", None)
+        .run_turn("original")
         .expect("systemMessage-only hook should proceed");
 
     let prompt = runtime.transient_reminders.join("\n");
@@ -5191,7 +5311,7 @@ fn user_prompt_submit_context_reminder_uses_only_additional_context() {
     ));
 
     runtime
-        .run_turn("original", None)
+        .run_turn("original")
         .expect("context hook should proceed");
 
     let prompt = runtime.transient_reminders.join("\n");
@@ -5211,7 +5331,7 @@ fn user_prompt_submit_additional_context_is_low_trust_reminder() {
     ));
 
     runtime
-        .run_turn("original", None)
+        .run_turn("original")
         .expect("context hook should proceed");
 
     let prompt = runtime.transient_reminders.join("\n");
@@ -5235,7 +5355,7 @@ fn user_prompt_submit_additional_context_escapes_system_reminder_tags() {
     )));
 
     runtime
-        .run_turn("escaped context", None)
+        .run_turn("escaped context")
         .expect("escaped context hook should proceed");
 
     let reminder = runtime
@@ -5257,7 +5377,7 @@ fn user_prompt_submit_denial_prefers_reason_over_system_message() {
     ));
 
     let error = runtime
-        .run_turn("blocked input", None)
+        .run_turn("blocked input")
         .expect_err("denied prompt should stop before model request");
 
     let error = error.to_string();
@@ -5272,7 +5392,7 @@ fn user_prompt_submit_denial_blocks_without_pushing_user_message() {
     ));
 
     let error = runtime
-        .run_turn("blocked input", None)
+        .run_turn("blocked input")
         .expect_err("denied prompt should stop before model request");
 
     assert!(
@@ -5301,7 +5421,7 @@ fn a_turn_the_hook_refuses_carries_no_stale_skill_note() {
     runtime.inject_skill_suggestion("Create a document");
     assert!(request_has_current_turn_skill_note(&mut runtime));
 
-    runtime.run_turn("blocked input", None).expect_err("hook denies the next turn");
+    runtime.run_turn("blocked input").expect_err("hook denies the next turn");
     runtime.session.push_user_text("Following request").expect("following turn message");
     assert_no_transient_skill_note(&runtime);
     assert!(!request_has_current_turn_skill_note(&mut runtime));
@@ -5317,7 +5437,7 @@ fn user_prompt_submit_denial_does_not_record_turn_started() {
     .with_session_tracer(tracer);
 
     let error = runtime
-        .run_turn("blocked input", None)
+        .run_turn("blocked input")
         .expect_err("denied prompt should stop before telemetry/session recording");
 
     assert!(
@@ -5341,7 +5461,7 @@ fn failed_user_prompt_submit_hook_proceeds_without_context() {
     let mut runtime = user_prompt_hook_runtime(shell_snippet("printf 'untrusted'; exit 7"));
 
     runtime
-        .run_turn("keep going", None)
+        .run_turn("keep going")
         .expect("failed prompt hook should not block the turn");
 
     assert_eq!(first_user_text(runtime.session()), Some("keep going"));
@@ -5369,7 +5489,7 @@ fn oversized_user_prompt_submit_context_is_truncated() {
     )));
 
     runtime
-        .run_turn("large context", None)
+        .run_turn("large context")
         .expect("oversized context should proceed after truncation");
 
     let reminder = runtime
@@ -5392,7 +5512,7 @@ fn user_prompt_submit_updated_input_is_ignored() {
     ));
 
     runtime
-        .run_turn("original", None)
+        .run_turn("original")
         .expect("updatedInput hook should proceed");
 
     assert_eq!(first_user_text(runtime.session()), Some("original"));
@@ -5889,7 +6009,7 @@ fn stale_user_prompt_submit_reminder_is_cleared_on_next_turn() {
     let mut runtime = user_prompt_hook_runtime(hook);
 
     runtime
-        .run_turn("first", None)
+        .run_turn("first")
         .expect("first hook context turn should proceed");
     assert!(runtime
         .transient_reminders
@@ -5897,7 +6017,7 @@ fn stale_user_prompt_submit_reminder_is_cleared_on_next_turn() {
         .any(|section| section.starts_with(super::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX)));
 
     runtime
-        .run_turn("second", None)
+        .run_turn("second")
         .expect("empty hook output should proceed");
 
     let _ = fs::remove_file(&marker);
@@ -5944,7 +6064,7 @@ fn skips_changed_files_git_snapshot_when_no_turn_end_hook() {
     .with_session_tracer(tracer);
 
     runtime
-        .run_turn("finish", None)
+        .run_turn("finish")
         .expect("conversation loop should succeed");
 
     let events = sink.events();
@@ -6005,7 +6125,7 @@ fn changed_files_snapshot_runs_and_feeds_the_turn_end_hook_context() {
     );
 
     runtime
-        .run_turn("finish", None)
+        .run_turn("finish")
         .expect("conversation loop should succeed");
 
     let payload = fs::read_to_string(&marker).expect("TurnEnd hook should have captured its context");
@@ -6254,7 +6374,7 @@ fn spec_literal_turn(enabled: Option<bool>, mode: PermissionMode) -> (String, St
         &features,
     );
     runtime
-        .run_turn("print the help marker `(DEPRECATED)` exactly as written", None)
+        .run_turn("print the help marker `(DEPRECATED)` exactly as written")
         .expect("the turn runs");
     (
         fs::read_to_string(cwd.join("before.txt")).expect("before.txt"),
@@ -6368,7 +6488,7 @@ fn spec_literal_gate_turn_with_hooks(
         &features,
     );
     runtime
-        .run_turn("print the help marker `(DEPRECATED)` exactly as written", None)
+        .run_turn("print the help marker `(DEPRECATED)` exactly as written")
         .expect("the turn runs");
 }
 
@@ -6691,7 +6811,7 @@ fn records_tool_error_preview_in_security_audit() {
     .with_session_tracer(tracer);
 
     runtime
-        .run_turn("run powershell", None)
+        .run_turn("run powershell")
         .expect("conversation loop should succeed");
 
     let events = sink.events();
@@ -7942,7 +8062,7 @@ fn a_reminder_taught_until_persisted_is_told_once_however_long_the_turn_runs() {
     );
 
     runtime.install_reminder_until_persisted(PREFIX, Some(&body));
-    runtime.run_turn("go", None).expect("the turn runs");
+    runtime.run_turn("go").expect("the turn runs");
 
     let messages = &runtime.session().messages;
     let results = messages.iter().filter(|message| message.role == MessageRole::Tool).count();
@@ -8181,7 +8301,7 @@ fn the_same_hook_text_over_ten_short_turns_is_written_as_1_1_200_wrote_it() {
         r#"printf '{"hookSpecificOutput":{"additionalContext":"the same hook text"}}'"#,
     ));
     for turn in 1..=10 {
-        runtime.run_turn(format!("short turn {turn}"), None).expect("the turn runs");
+        runtime.run_turn(format!("short turn {turn}")).expect("the turn runs");
     }
     let copies: Vec<&str> = runtime
         .session()
@@ -8576,7 +8696,7 @@ fn structured_output_tool_forces_final_capture() {
     )
     .with_structured_output_tool("StructuredOutput");
 
-    let summary = runtime.run_turn("analyze it", None).expect("turn");
+    let summary = runtime.run_turn("analyze it").expect("turn");
 
     let recorded = requests.borrow();
     assert_eq!(recorded.len(), 2, "a forced final turn ran");
@@ -8655,7 +8775,7 @@ fn fable_5_1_asks_for_the_structured_output_call_instead_of_forcing_it() {
     .with_structured_output_tool("StructuredOutput");
     runtime.set_context_model("claude-fable-5-1");
 
-    runtime.run_turn("analyze it", None).expect("turn");
+    runtime.run_turn("analyze it").expect("turn");
 
     let recorded = requests.borrow();
     assert_eq!(recorded.len(), 2, "a final turn still ran");
@@ -8724,7 +8844,7 @@ fn opus_5_5_asks_for_the_structured_output_call_instead_of_forcing_it() {
     .with_structured_output_tool("StructuredOutput");
     runtime.set_context_model("claude-opus-5-5");
 
-    runtime.run_turn("analyze it", None).expect("turn");
+    runtime.run_turn("analyze it").expect("turn");
 
     let recorded = requests.borrow();
     assert_eq!(recorded.len(), 2, "a final turn still ran");
@@ -8775,7 +8895,7 @@ fn no_structured_output_tool_means_no_forced_turn() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("hi", None).expect("turn");
+    runtime.run_turn("hi").expect("turn");
     assert_eq!(
         *calls.borrow(),
         1,
@@ -8783,17 +8903,25 @@ fn no_structured_output_tool_means_no_forced_turn() {
     );
 }
 
+/// Only a helper owes its caller the call: a session that ends on its words is not
+/// asked for it.
 #[test]
-fn records_denied_tool_results_when_prompt_rejects() {
-    struct RejectPrompter;
-    impl PermissionPrompter for RejectPrompter {
-        fn decide(&mut self, _request: &PermissionRequest) -> PermissionPromptDecision {
-            PermissionPromptDecision::Deny {
-                reason: "not now".to_string(),
-            }
-        }
-    }
+fn a_session_is_not_asked_for_the_structured_call() {
+    for (session, requests) in [(false, 2), (true, 1)] {
+        let sent = SentRequests::default();
+        let mut runtime = on_a_small_window(Vec::new(), KeepsRequests(Arc::clone(&sent)))
+            .with_structured_output_tool("StructuredOutput");
 
+        turn_by(session, &mut runtime);
+
+        assert_eq!(sent.lock().expect("sent").len(), requests, "a session: {session}");
+    }
+}
+
+/// Nobody is at the prompt of a helper's turn: a call that needs a person's
+/// yes is refused in the rule's own words, and the turn goes on.
+#[test]
+fn a_call_nobody_can_allow_is_refused_in_the_rules_own_words() {
     struct SingleCallApiClient;
     impl ApiClient for SingleCallApiClient {
         fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -8827,14 +8955,14 @@ fn records_denied_tool_results_when_prompt_rejects() {
     );
 
     let summary = runtime
-        .run_turn("use the tool", Some(&mut RejectPrompter))
+        .run_turn("use the tool")
         .expect("conversation should continue after denied tool");
 
     assert_eq!(summary.tool_results.len(), 1);
     assert!(matches!(
         &summary.tool_results[0].blocks[0],
         ContentBlock::ToolResult { is_error: true, output, .. }
-            if output.starts_with("not now")
+            if output.starts_with("tool 'blocked' requires approval to escalate from workspace-write to danger-full-access")
                 && output.contains("do not retry the same call verbatim")
     ));
 }
@@ -8878,7 +9006,7 @@ fn three_single_read_batches_in_a_row_draw_the_batching_nudge_once() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("read four files", None).expect("turn runs");
+    runtime.run_turn("read four files").expect("turn runs");
     let nudged: Vec<usize> = runtime
         .session
         .messages
@@ -8988,13 +9116,13 @@ fn a_skill_loaded_again_while_its_text_stands_is_stored_as_one_line() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("write the release notes", None).expect("turn runs");
+    runtime.run_turn("write the release notes").expect("turn runs");
     assert_only_the_first_load_is_the_text(&stored_skill_results(&runtime.session));
 
     // The trim clears the text; the lines are under its floor and stay.
     crate::compact::microcompact_session(&mut runtime.session, 0, crate::MICROCOMPACT_MIN_OUTPUT_BYTES)
         .expect("the trim clears the first load");
-    runtime.run_turn("and the notes for the release after", None).expect("turn runs");
+    runtime.run_turn("and the notes for the release after").expect("turn runs");
     let loads = stored_skill_results(&runtime.session);
     assert_eq!(loads.len(), 5, "{loads:?}");
     assert_eq!(loads[0], crate::compact::MICROCOMPACT_PLACEHOLDER);
@@ -9039,7 +9167,7 @@ fn the_batching_nudge_is_on_disk_where_the_model_read_it() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("read four files", None).expect("turn runs");
+    runtime.run_turn("read four files").expect("turn runs");
 
     let bytes = fs::read_to_string(&path).expect("the transcript is on disk");
     let resumed = Session::load_from_path(&path).expect("a resume loads it");
@@ -9186,7 +9314,7 @@ fn a_done_report_after_an_unchecked_edit_ends_the_turn() {
         vec!["system".to_string()],
     );
     runtime.set_autonomous_surface(true);
-    runtime.run_turn("fix the parser", None).expect("turn runs");
+    runtime.run_turn("fix the parser").expect("turn runs");
     let reminders: Vec<&str> = runtime
         .session
         .messages
@@ -9243,7 +9371,7 @@ fn sync_loop_reprompts_a_tool_call_written_as_text_even_off_autonomous_surfaces(
         vec!["system".to_string()],
     );
     let summary = runtime
-        .run_turn("find the cell style", None)
+        .run_turn("find the cell style")
         .expect("turn runs");
     let final_text = crate::final_assistant_text(&summary);
     assert!(
@@ -9309,7 +9437,7 @@ fn denies_tool_use_when_pre_tool_hook_blocks() {
     );
 
     let summary = runtime
-        .run_turn("use the tool", None)
+        .run_turn("use the tool")
         .expect("conversation should continue after hook denial");
 
     assert_eq!(summary.tool_results.len(), 1);
@@ -9373,7 +9501,7 @@ fn denies_tool_use_when_pre_tool_hook_fails() {
 
     // when
     let summary = runtime
-        .run_turn("use the tool", None)
+        .run_turn("use the tool")
         .expect("conversation should continue after hook failure");
 
     // then
@@ -9435,7 +9563,7 @@ fn stop_hook_followup_reinjects_until_bounded_turn() {
     runtime.set_max_stop_loops(2);
 
     runtime
-        .run_turn("start", None)
+        .run_turn("start")
         .expect("stop-loop turn should succeed");
 
     // 1 initial user turn + exactly `max_stop_loops` (2) re-injected
@@ -9499,7 +9627,7 @@ fn stop_loop_multi_leg_turn_sums_output_delta_across_legs_turn() {
     runtime.set_max_stop_loops(1);
 
     let summary = runtime
-        .run_turn("start", None)
+        .run_turn("start")
         .expect("stop-loop turn succeeds");
     assert_eq!(
         summary.turn_output_tokens, 20,
@@ -9558,7 +9686,7 @@ fn appends_post_tool_hook_feedback_to_tool_result() {
     );
 
     let summary = runtime
-        .run_turn("use add", None)
+        .run_turn("use add")
         .expect("tool loop succeeds");
 
     assert_eq!(summary.tool_results.len(), 1);
@@ -9584,6 +9712,36 @@ fn appends_post_tool_hook_feedback_to_tool_result() {
         output.contains("post hook ran"),
         "tool output missing post hook feedback: {output:?}"
     );
+}
+
+/// A helper's client waits for a lost network by itself: the turn ends with its error
+/// and asks no second time.
+#[test]
+fn a_client_that_waited_for_the_network_is_not_asked_again() {
+    struct Refused(Arc<AtomicUsize>);
+    impl ApiClient for Refused {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            // The listener is dropped here, so its port refuses.
+            let port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+            Err(RuntimeError::new(format!(
+                "http error: error sending request for url (http://127.0.0.1:{port}/v1/chat/completions)"
+            )))
+        }
+    }
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Refused(Arc::clone(&asked)),
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+
+    runtime.run_turn("hello").expect_err("the turn ends with the provider's error");
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 /// A provider that refuses the connection has answered: the network is there,
@@ -9720,7 +9878,7 @@ fn a_hook_that_fails_after_the_tool_leaves_the_result_good() {
                 }
             });
         } else {
-            runtime.run_turn("add", None).expect("the turn");
+            runtime.run_turn("add").expect("the turn");
         }
         let (is_error, output) = runtime
             .session()
@@ -9784,7 +9942,7 @@ fn a_result_a_hook_refuses_holds_no_picture() {
                     .expect("the turn");
             });
         } else {
-            runtime.run_turn("look", None).expect("the turn");
+            runtime.run_turn("look").expect("the turn");
         }
         let held = runtime.session().messages.iter().flat_map(|message| &message.blocks).find_map(|block| match block {
             ContentBlock::ToolResult { output, is_error, images, .. } => {
@@ -9845,7 +10003,7 @@ fn appends_post_tool_use_failure_hook_feedback_to_tool_result() {
 
     // when
     let summary = runtime
-        .run_turn("use fail", None)
+        .run_turn("use fail")
         .expect("tool loop succeeds");
 
     // then
@@ -9946,11 +10104,11 @@ fn turn_summary_reports_per_turn_output_delta_not_cumulative() {
         vec!["system".to_string()],
     );
 
-    let first = runtime.run_turn("one", None).expect("turn 1 succeeds");
+    let first = runtime.run_turn("one").expect("turn 1 succeeds");
     assert_eq!(first.turn_output_tokens, 10, "turn 1 produced 10 output tokens");
     assert_eq!(first.usage.output_tokens, 10, "cumulative after turn 1 is 10");
 
-    let second = runtime.run_turn("two", None).expect("turn 2 succeeds");
+    let second = runtime.run_turn("two").expect("turn 2 succeeds");
     assert_eq!(
         second.turn_output_tokens, 10,
         "turn 2's delta is 10, NOT the cumulative 20"
@@ -9980,9 +10138,9 @@ fn compacts_session_after_turns() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("a", None).expect("turn a");
-    runtime.run_turn("b", None).expect("turn b");
-    runtime.run_turn("c", None).expect("turn c");
+    runtime.run_turn("a").expect("turn a");
+    runtime.run_turn("b").expect("turn b");
+    runtime.run_turn("c").expect("turn c");
 
     let result = runtime.compact(
         CompactionConfig {
@@ -10036,9 +10194,9 @@ fn compact_uses_api_summarizer_when_available() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("a", None).expect("turn a");
-    runtime.run_turn("b", None).expect("turn b");
-    runtime.run_turn("c", None).expect("turn c");
+    runtime.run_turn("a").expect("turn a");
+    runtime.run_turn("b").expect("turn b");
+    runtime.run_turn("c").expect("turn c");
 
     let result = runtime.compact(
         CompactionConfig {
@@ -10095,9 +10253,9 @@ fn compact_focus_threads_directive_into_api_summary_request() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("a", None).expect("turn a");
-    runtime.run_turn("b", None).expect("turn b");
-    runtime.run_turn("c", None).expect("turn c");
+    runtime.run_turn("a").expect("turn a");
+    runtime.run_turn("b").expect("turn b");
+    runtime.run_turn("c").expect("turn c");
 
     // `/compact <focus>` must take the API path (not the deterministic local
     // extractor) AND thread the focus directive into the summary request —
@@ -10161,9 +10319,9 @@ fn compactable_runtime_for_manual() -> ConversationRuntime<DoneApi, StaticToolEx
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("a", None).expect("turn a");
-    runtime.run_turn("b", None).expect("turn b");
-    runtime.run_turn("c", None).expect("turn c");
+    runtime.run_turn("a").expect("turn a");
+    runtime.run_turn("b").expect("turn b");
+    runtime.run_turn("c").expect("turn c");
     runtime
 }
 
@@ -10394,7 +10552,7 @@ fn anthropic_output_tokens_details_reach_persisted_assistant_session_row() {
         vec!["system".to_string()],
     );
 
-    runtime.run_turn("measure", None).expect("turn should succeed");
+    runtime.run_turn("measure").expect("turn should succeed");
     let contents = fs::read_to_string(&path).expect("session row should be readable");
     let row: serde_json::Value = serde_json::from_str(
         contents
@@ -10450,7 +10608,7 @@ fn non_anthropic_usage_omits_output_tokens_details_from_session_row() {
         vec!["system".to_string()],
     );
 
-    runtime.run_turn("measure", None).expect("turn should succeed");
+    runtime.run_turn("measure").expect("turn should succeed");
     let contents = fs::read_to_string(&path).expect("session row should be readable");
     let row: serde_json::Value = serde_json::from_str(
         contents
@@ -10491,7 +10649,7 @@ fn persists_conversation_turn_messages_to_jsonl_session() {
     );
 
     runtime
-        .run_turn("persist this turn", None)
+        .run_turn("persist this turn")
         .expect("turn should succeed");
 
     let restored = Session::load_from_path(&path).expect("persisted session should reload");
@@ -10676,7 +10834,7 @@ fn preflight_auto_compacts_before_first_model_request_crosses_threshold() {
     .with_auto_compaction_input_tokens_threshold(10_000);
 
     let summary = runtime
-        .run_turn("new request", None)
+        .run_turn("new request")
         .expect("turn should succeed");
 
     let event = summary.auto_compaction.expect("auto compaction fired");
@@ -10728,7 +10886,7 @@ fn auto_compacts_when_live_context_threshold_is_crossed() {
     .with_auto_compaction_input_tokens_threshold(100_000);
 
     let summary = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect("turn should succeed");
 
     let event = summary.auto_compaction.expect("auto compaction fired");
@@ -11026,7 +11184,8 @@ fn both_roads_run_a_repeated_read_and_tell_a_covered_one() {
         let summary = if streaming {
             run_streaming_test_turn(&mut runtime, "read it").expect("the turn")
         } else {
-            runtime.run_turn("read it", None).expect("the turn")
+            // A dispatcher asks for a runtime, and a helper's turn brings none.
+            run_blocking(async { runtime.run_turn("read it") }).expect("the turn")
         };
 
         let told: Vec<(bool, bool)> = summary
@@ -11849,7 +12008,7 @@ fn repeated_request_buffer_overflow_compacts_only_once_then_surfaces() {
     runtime.set_auto_compaction_enabled(false);
 
     let error = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect_err("a second request-buffer overflow must surface");
 
     assert_eq!(
@@ -11905,7 +12064,7 @@ fn auto_compaction_disabled_skips_proactive_live_context_compaction() {
     runtime.set_auto_compaction_enabled(false);
 
     let summary = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect("turn should succeed");
 
     assert_eq!(summary.auto_compaction, None);
@@ -11954,7 +12113,7 @@ fn auto_compaction_disabled_still_post_turn_compacts_over_context_window() {
     runtime.set_auto_compaction_enabled(false);
 
     let summary = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect("turn should succeed");
 
     let event = summary
@@ -12007,7 +12166,7 @@ fn overflow_guard_rejects_an_oversized_preserved_tail_before_dispatch() {
     runtime.set_context_window(10_000);
 
     let error = runtime
-        .run_turn("continue", None)
+        .run_turn("continue")
         .expect_err("an over-budget preserved tail must not be sent to the provider");
 
     assert!(
@@ -12021,9 +12180,8 @@ fn overflow_guard_rejects_an_oversized_preserved_tail_before_dispatch() {
     );
 }
 
-/// Streaming sibling of the guard above. The async loop assembles its request
-/// on its own path, so the budget rejection there needs its own coverage — and
-/// since nothing was dispatched, the orphaned user message plus the reminder
+/// The refusal above in a session's turn, where the words are the person's: since
+/// nothing was dispatched, the orphaned user message plus the reminder
 /// System message absorbed just before the check must come back off the
 /// session, exactly as a first-iteration stream failure does. Leaving them
 /// behind makes `/resume` replay a turn the provider never saw.
@@ -12616,6 +12774,188 @@ fn preflight_async_runtime(
     .with_auto_compaction_input_tokens_threshold(10_000);
     runtime.set_memory_retriever(Some(recalling_parsers()));
     runtime
+}
+
+type SentRequests = Arc<Mutex<Vec<ApiRequest>>>;
+
+/// Keeps every request it is sent. A summary request is answered with a summary,
+/// each other one with "done".
+struct KeepsRequests(SentRequests);
+
+impl ApiClient for KeepsRequests {
+    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let events = if is_compaction_request(&request) {
+            compaction_summary_events()
+        } else {
+            vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop]
+        };
+        self.0.lock().expect("sent").push(request);
+        Ok(events)
+    }
+}
+
+/// A runtime on a window of 20,000 tokens that holds `messages`. The request
+/// budget of that window (11,808) lies under the thresholds of automatic
+/// compaction (a trim at 13,600, a fold at 15,400).
+fn on_a_small_window<C: ApiClient>(
+    messages: Vec<ConversationMessage>,
+    client: C,
+) -> ConversationRuntime<C, StaticToolExecutor> {
+    let mut session = Session::new();
+    session.messages = Arc::new(messages);
+    let mut runtime = ConversationRuntime::new(
+        session,
+        client,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.set_context_window(20_000);
+    runtime
+}
+
+/// A message of about `tokens` tokens, from the person and from the model.
+fn asked(tokens: usize) -> ConversationMessage {
+    ConversationMessage::user_text("w".repeat(tokens * 4))
+}
+
+fn answered(tokens: usize) -> ConversationMessage {
+    ConversationMessage::assistant(vec![ContentBlock::Text { text: "w".repeat(tokens * 4) }])
+}
+
+/// A helper's request over the budget is folded before it is refused, for nobody
+/// types `/compact` to it, and what the fold has to tell rides on the request
+/// after that one. A session's is refused, and no summary is asked for.
+#[test]
+fn a_helpers_request_over_the_budget_is_folded_and_a_sessions_is_refused() {
+    let _store = HermeticTodoStore::pin();
+    // The usual tail is four messages, so the fold takes one and leaves one: the
+    // conversation is as long as before.
+    let messages = vec![asked(9_000), answered(1_000), asked(1_000), answered(1_000)];
+
+    let sent = SentRequests::default();
+    let mut helper = on_a_small_window(messages.clone(), KeepsRequests(Arc::clone(&sent)));
+    turn_by(false, &mut helper);
+    turn_by(false, &mut helper);
+    let told: Vec<_> = sent
+        .lock()
+        .expect("sent")
+        .iter()
+        .map(|request| {
+            let news = |message: &&ConversationMessage| message_contains_text(message, "context was automatically compacted");
+            (is_compaction_request(request), request.messages.iter().filter(news).count())
+        })
+        .collect();
+    assert_eq!(told, [(true, 0), (false, 0), (false, 1)]);
+
+    let sent = SentRequests::default();
+    let mut session = on_a_small_window(messages.clone(), KeepsRequests(Arc::clone(&sent)));
+    let refused = run_streaming_test_turn(&mut session, "go").expect_err("over the budget");
+    assert!(refused.to_string().contains("remains over the context budget after compaction"), "{refused}");
+    assert_eq!(sent.lock().expect("sent").len(), 0);
+    assert_eq!(*session.session().messages, messages);
+}
+
+/// A helper's turn may begin on a thread that drives a runtime, which does not wake it
+/// where it yields. It comes to its end there all the same, behind a fold and where a
+/// session is warned of one.
+#[test]
+fn a_helpers_fold_on_a_thread_that_drives_a_runtime_comes_to_its_end() {
+    let _store = HermeticTodoStore::pin();
+    let long = vec![asked(9_000), answered(5_000), asked(1_000), answered(1_000)];
+    for (messages, folds) in [(long, true), (vec![asked(9_500)], false)] {
+        let (tells, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // A session is warned from 9,000 tokens on.
+            let mut runtime = on_a_small_window(messages, KeepsRequests(SentRequests::default()))
+                .with_auto_compaction_input_tokens_threshold(11_000);
+            let driven = tokio::runtime::Builder::new_current_thread().build().expect("tokio runtime");
+            let summary = driven.block_on(async { turn_by(false, &mut runtime) });
+            let _ = tells.send(summary.auto_compaction.is_some());
+        });
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(folds), "the turn's end, and a fold");
+    }
+}
+
+/// A helper's turn that ends behind a fold leaves what was laid in for the request
+/// behind it, for nobody takes that back: whoever asks the helper on is told of an
+/// earlier fold by it.
+#[test]
+fn a_helpers_turn_that_ends_behind_a_fold_keeps_what_was_laid_in() {
+    /// Answers `calls` requests with a long text and a call. The next one is
+    /// refused, or the turn is stopped in the summary in front of it, and then no
+    /// request is answered any more.
+    struct EndsBehindAFold {
+        calls: usize,
+        stops: bool,
+        stop: crate::hooks::HookAbortSignal,
+    }
+    impl ApiClient for EndsBehindAFold {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if self.stop.is_aborted() {
+                return Err(RuntimeError::new("agent cancelled"));
+            }
+            if is_compaction_request(&request) {
+                if self.stops && self.calls == 0 {
+                    self.stop.abort();
+                }
+                return Ok(compaction_summary_events());
+            }
+            self.calls = self.calls.checked_sub(1).ok_or_else(|| RuntimeError::new("400 bad request"))?;
+            let call = AssistantEvent::ToolUse {
+                id: "call-1".to_string(),
+                name: "look".to_string(),
+                input: "{}".to_string(),
+            };
+            Ok(vec![AssistantEvent::TextDelta("w".repeat(40_000)), call, AssistantEvent::MessageStop])
+        }
+    }
+    use MessageRole::{Assistant, System, Tool, User};
+
+    let _store = HermeticTodoStore::pin();
+    let long = || vec![asked(9_000), answered(1_000), asked(1_000), answered(1_000)];
+    let fails_or_stops = ["400 bad request", "agent cancelled"];
+    let is_refused = ["remains over the context budget after compaction"; 2];
+    // The last message is what was laid in. It tells of a fold in front of it.
+    for (before, words, calls, ends, left, tells) in [
+        // The summary of the first two, the other two, and the words.
+        (long(), 1, 0, fails_or_stops, &[System, User, Assistant, User, System][..], false),
+        // The first fold keeps four messages and there are no more, so the one
+        // that keeps two has to help: its summary, and the words.
+        (vec![asked(6_000), answered(6_000)], 1, 0, fails_or_stops, &[System, User, System], false),
+        // The turn's second request: the summary, what was laid in for the first
+        // one, the call and its result.
+        (long(), 1, 1, fails_or_stops, &[System, System, Assistant, Tool, System], true),
+        // Words that are too much by themselves: no fold helps, stopped or not.
+        (vec![asked(500), answered(500)], 12_000, 0, is_refused, &[System, User, System], false),
+        // A fold that was due, before the request is put together.
+        (
+            vec![asked(9_000), answered(5_000), asked(1_000), answered(1_000)],
+            1,
+            0,
+            fails_or_stops,
+            &[System, Assistant, User, Assistant, User, System],
+            true,
+        ),
+    ] {
+        for (stops, ends_as) in [false, true].into_iter().zip(ends) {
+            let stop = crate::hooks::HookAbortSignal::new();
+            let client = EndsBehindAFold { calls, stops, stop: stop.clone() };
+            let mut runtime = on_a_small_window(before.clone(), client).with_hook_abort_signal(stop);
+            runtime.set_transient_system_reminder("a standing reminder", true);
+
+            let ended = runtime.run_turn("w".repeat(words * 4)).expect_err("no answer").to_string();
+
+            assert!(ended.contains(ends_as), "stops={stops}: {ended}");
+            let messages = &runtime.session().messages;
+            let stands: Vec<_> = messages.iter().map(|message| message.role).collect();
+            assert_eq!(stands, left, "stops={stops}: {ends_as}");
+            let laid_in = messages.last().expect("what was laid in");
+            assert!(message_contains_text(laid_in, "a standing reminder"), "stops={stops}: {ends_as}");
+            let told = message_contains_text(laid_in, "context was automatically compacted");
+            assert_eq!(told, tells, "stops={stops}: {ends_as} behind {left:?}");
+        }
+    }
 }
 
 fn assert_persisted_transcript_matches<C: ApiClient, T: ToolExecutor>(
@@ -14091,7 +14431,7 @@ fn replace_session_clears_prior_compaction_notices_from_next_prompt() {
     assert!(runtime.has_turn_notice_with_prefix(GENERAL_NOTICE_PREFIX));
 
     runtime
-        .run_turn("fresh prompt for session b", None)
+        .run_turn("fresh prompt for session b")
         .expect("new session turn must succeed");
 
     let requests = recorded.lock().expect("requests lock");
@@ -14711,7 +15051,7 @@ fn auto_compaction_disabled_still_preflight_compacts_over_context_window() {
     runtime.set_auto_compaction_enabled(false);
 
     let summary = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect("turn should succeed");
 
     let event = summary
@@ -15281,7 +15621,7 @@ fn skips_auto_compaction_when_only_cumulative_input_threshold_is_crossed() {
     .with_auto_compaction_input_tokens_threshold(100_000);
 
     let summary = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect("turn should succeed");
     assert_eq!(summary.auto_compaction, None);
     assert_eq!(runtime.session().messages.len(), 7);
@@ -15316,7 +15656,7 @@ fn skips_auto_compaction_below_threshold() {
     .with_auto_compaction_input_tokens_threshold(100_000);
 
     let summary = runtime
-        .run_turn("trigger", None)
+        .run_turn("trigger")
         .expect("turn should succeed");
     assert_eq!(summary.auto_compaction, None);
     assert_eq!(runtime.session().messages.len(), 2);
@@ -15675,7 +16015,7 @@ fn run_turn_preserves_work_when_max_iterations_is_exceeded() {
 
     // when
     let summary = runtime
-        .run_turn("loop", None)
+        .run_turn("loop")
         .expect("budget exhaustion must complete the turn, not error");
 
     // then: the turn is marked budget-exhausted, not a clean stop.
@@ -15753,11 +16093,85 @@ fn default_interactive_runtime_continues_past_legacy_iteration_backstop() {
     );
 
     let summary = runtime
-        .run_turn("keep working", None)
+        .run_turn("keep working")
         .expect("the observed interactive turn should reach the model's natural stop");
 
     assert_eq!(summary.iterations, TOOL_ITERATIONS + 1);
     assert_eq!(summary.budget_exhausted, None);
+}
+
+/// A channel whose other end is gone: what a fold says there is told to nobody.
+fn nobody() -> tokio::sync::mpsc::Sender<crate::message_stream::RenderBlock> {
+    tokio::sync::mpsc::channel(1).0
+}
+
+/// The steps of a helper's turn by the names they had, for the tests that take one alone.
+/// Each is the turn's own step, with the marks [`ConversationRuntime::run_turn`] sets.
+impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
+    fn as_a_helper<R>(&mut self, step: impl FnOnce(&mut Self) -> R) -> R {
+        let session_client = self.async_api_client.take();
+        self.helper_turn = true;
+        let result = step(self);
+        self.helper_turn = false;
+        self.async_api_client = session_client;
+        result
+    }
+
+    fn begin_turn_once(
+        &mut self,
+        input: String,
+        is_continuation: bool,
+    ) -> Result<(u32, usize), super::StreamingTurnError> {
+        self.follow_up_leg = is_continuation;
+        let begun = self.as_a_helper(|runtime| runtime.begin_streaming_turn(input, Vec::new()));
+        self.follow_up_leg = false;
+        begun
+    }
+
+    fn maybe_auto_compact(&mut self) -> Option<super::AutoCompactionEvent> {
+        self.as_a_helper(|runtime| {
+            run_blocking(runtime.maybe_auto_compact_streaming(&nobody(), &BlockIdGen::default()))
+        })
+    }
+
+    fn maybe_auto_compact_preflight(&mut self) -> Option<super::AutoCompactionEvent> {
+        self.as_a_helper(|runtime| {
+            run_blocking(runtime.maybe_auto_compact_preflight_streaming(&nobody(), &BlockIdGen::default()))
+        })
+    }
+
+    fn apply_auto_compaction(&mut self, config: CompactionConfig) -> Option<super::AutoCompactionEvent> {
+        self.as_a_helper(|runtime| {
+            run_blocking(runtime.apply_auto_compaction_streaming(config, &nobody(), &BlockIdGen::default()))
+        })
+    }
+
+    fn run_pre_tool_use_hook(&mut self, tool_name: &str, input: &str) -> crate::hooks::HookRunResult {
+        self.as_a_helper(|runtime| run_blocking(runtime.run_pre_tool_use_hook_async(tool_name, input)))
+    }
+
+    fn run_post_tool_use_hook(
+        &mut self,
+        tool_name: &str,
+        input: &str,
+        output: &str,
+        is_error: bool,
+    ) -> crate::hooks::HookRunResult {
+        self.as_a_helper(|runtime| {
+            run_blocking(runtime.run_post_tool_use_hook_async(tool_name, input, output, is_error))
+        })
+    }
+
+    fn run_post_tool_use_failure_hook(
+        &mut self,
+        tool_name: &str,
+        input: &str,
+        output: &str,
+    ) -> crate::hooks::HookRunResult {
+        self.as_a_helper(|runtime| {
+            run_blocking(runtime.run_post_tool_use_failure_hook_async(tool_name, input, output))
+        })
+    }
 }
 
 /// One turn of a runtime by the road a screen takes or the one a helper takes.
@@ -15766,7 +16180,7 @@ fn turn_by<C: ApiClient, T: ToolExecutor>(
     runtime: &mut ConversationRuntime<C, T>,
 ) -> TurnSummary {
     if !streaming {
-        return runtime.run_turn("go", None).expect("the turn");
+        return runtime.run_turn("go").expect("the turn");
     }
     let tokio_runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -16061,7 +16475,7 @@ fn run_turn_exits_when_abort_signal_is_set_before_next_iteration() {
     .with_hook_abort_signal(abort_signal);
 
     let error = runtime
-        .run_turn("cancel", None)
+        .run_turn("cancel")
         .expect_err("abort signal should cancel the sync turn");
 
     assert_eq!(error.to_string(), "agent cancelled");
@@ -16111,7 +16525,8 @@ fn a_stopped_turn_begins_no_further_call_of_its_answer() {
             runtime.set_concurrent_dispatch(Arc::new(move |_, _| read()));
         }
 
-        let error = runtime.run_turn("read them all", None).expect_err("the turn was stopped");
+        // A dispatcher asks for a runtime, and a helper's turn brings none.
+        let error = run_blocking(async { runtime.run_turn("read them all") }).expect_err("the turn was stopped");
 
         assert_eq!(error.to_string(), "agent cancelled");
         let ran = ran.load(Ordering::SeqCst);
@@ -16129,6 +16544,64 @@ fn a_stopped_turn_begins_no_further_call_of_its_answer() {
             .collect();
         let kept_back = results.iter().filter(|output| output.contains("stopped before this call ran")).count();
         assert_eq!((results.len(), kept_back), (CALLS, CALLS - ran), "side by side: {side_by_side}");
+    }
+}
+
+/// A stop that falls into a helper's call begins nothing behind it: neither the next
+/// call nor the wave of reads that would run side by side.
+#[test]
+fn a_stopped_turn_begins_no_wave_behind_its_call() {
+    struct ManyCalls(bool);
+    impl ApiClient for ManyCalls {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            assert!(!std::mem::replace(&mut self.0, true), "a stopped turn asked again");
+            let call = |(id, name): (&str, &str)| AssistantEvent::ToolUse {
+                id: id.to_string(),
+                name: name.to_string(),
+                input: "{}".to_string(),
+            };
+            let calls = [("call-1", "deploy"), ("call-2", "read_file"), ("call-3", "read_file")];
+            Ok(calls.map(call).into_iter().chain([AssistantEvent::MessageStop]).collect())
+        }
+    }
+
+    for side_by_side in [false, true] {
+        let stop = crate::hooks::HookAbortSignal::new();
+        let raised = stop.clone();
+        let run = move |name: &str| {
+            raised.abort();
+            Ok::<_, ToolError>(format!("{name} ran"))
+        };
+        let (deploy, read) = (run.clone(), run.clone());
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ManyCalls(false),
+            StaticToolExecutor::new()
+                .register("deploy", move |_| deploy("deploy"))
+                .register("read_file", move |_| read("read_file")),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(stop);
+        if side_by_side {
+            runtime.set_concurrent_dispatch(Arc::new(move |name, _| run(name)));
+        }
+
+        let error = runtime.run_turn("read them all").expect_err("the turn was stopped");
+
+        assert_eq!(error.to_string(), "agent cancelled");
+        let results: Vec<&str> = runtime
+            .session()
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        let kept_back = "the turn stopped before this call ran";
+        assert_eq!(results, ["deploy ran", kept_back, kept_back], "side by side: {side_by_side}");
     }
 }
 
@@ -16244,6 +16717,432 @@ fn a_stop_behind_a_call_is_heard_before_the_next_one_begins() {
     }
 }
 
+/// Whether a turn that somebody stops is told as stopped, by the road a screen
+/// takes or the one a helper takes.
+fn told_as_stopped<C: ApiClient, T: ToolExecutor>(
+    streaming: bool,
+    runtime: &mut ConversationRuntime<C, T>,
+) -> bool {
+    if streaming {
+        let ended = run_streaming_test_turn(runtime, "fix the parser bugs");
+        matches!(ended, Err(super::StreamingTurnError::Cancelled))
+    } else {
+        runtime.run_turn("fix the parser bugs").is_err_and(|error| error.to_string() == "agent cancelled")
+    }
+}
+
+/// A stop that falls on the edge of a budget is told to a helper as the stop it is, and
+/// nothing is written into its conversation for the budget. A session is told of its budget.
+#[test]
+fn a_stop_at_the_edge_of_a_budget_is_told_to_a_helper_as_a_stop() {
+    struct Deploys;
+    impl ApiClient for Deploys {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![
+                AssistantEvent::Usage(TokenUsage { input_tokens: 900, output_tokens: 70, ..TokenUsage::default() }),
+                AssistantEvent::ToolUse {
+                    id: format!("call-{}", request.messages.len()),
+                    name: "deploy".to_string(),
+                    input: "{}".to_string(),
+                },
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    for session in [false, true] {
+        for budget in ["rounds", "tokens written", "tokens read"] {
+            let stop = crate::hooks::HookAbortSignal::new();
+            let raised = stop.clone();
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                Deploys,
+                StaticToolExecutor::new().register("deploy", move |_| {
+                    raised.abort();
+                    Ok("deployed".to_string())
+                }),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                vec!["system".to_string()],
+            )
+            .with_hook_abort_signal(stop);
+            match budget {
+                "rounds" => runtime.set_max_iterations(1),
+                "tokens written" => runtime.set_turn_output_token_budget(Some(1)),
+                _ => runtime.set_turn_input_token_budget(Some(1)),
+            }
+
+            let stopped = told_as_stopped(session, &mut runtime);
+            assert_eq!(stopped, !session, "{budget}, a session: {session}");
+            let last = runtime.session().messages.last().expect("the call's result, or the budget's words");
+            let role = if session { MessageRole::Assistant } else { MessageRole::Tool };
+            assert_eq!(last.role, role, "{budget}, a session: {session}");
+        }
+    }
+}
+
+/// A helper that ends with its parent's turn hears of the stop from whoever ended that
+/// turn. Where its loop hears the stop, its own turn is recorded as cancelled either way.
+/// One of a session that its host ended has failed.
+#[test]
+fn a_helper_is_recorded_as_cancelled_whoever_ended_its_parents_turn() {
+    for (session, recorded) in [(false, "turn_cancelled"), (true, "turn_host_failure")] {
+        let parents = crate::hooks::HookAbortSignal::new();
+        let sink = Arc::new(MemoryTelemetrySink::default());
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(parents.child())
+        .with_session_tracer(SessionTracer::new("a host's stop", sink.clone()));
+        parents.abort_host();
+
+        assert!(told_as_stopped(session, &mut runtime), "a session: {session}");
+        let ends: Vec<String> = sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TelemetryEvent::SessionTrace(row) if row.name.starts_with("turn_") && row.name != "turn_started" => {
+                    Some(row.name)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [recorded], "a session: {session}");
+    }
+}
+
+/// A message that comes while a helper runs a call is read behind it, also when the
+/// helper is stopped there: whoever asks it on finds the message behind the result.
+/// One that comes to a request the helper is stopped in is not read, and nobody is
+/// told that it was; the answer that came meanwhile is not taken up.
+#[test]
+fn a_message_to_a_stopped_helper_is_read_only_behind_its_calls() {
+    /// Does something while a request is on its way.
+    struct Meanwhile<F>(F, OneCall);
+    impl<F: FnMut()> ApiClient for Meanwhile<F> {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            (self.0)();
+            self.1.stream(request)
+        }
+    }
+
+    for in_the_call in [false, true] {
+        let stop = crate::hooks::HookAbortSignal::new();
+        let steering = super::SteeringQueue::default();
+        let comes = |here: bool| {
+            let (stop, steering) = (stop.clone(), Arc::clone(&steering));
+            move || {
+                if here {
+                    steering.lock().expect("steering queue").push(MID_TURN_STEER.to_string());
+                    stop.abort();
+                }
+            }
+        };
+        let (behind_the_request, behind_the_call) = (comes(!in_the_call), comes(in_the_call));
+        let (ran, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (runner, reader) = (Arc::clone(&ran), Arc::clone(&read));
+        // The answer a stop comes with is words: in front of a call a helper looks for a
+        // stop once more.
+        let call = OneCall { name: "deploy", input: "{}".to_string(), called: !in_the_call };
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Meanwhile(behind_the_request, call),
+            StaticToolExecutor::new().register("deploy", move |_| {
+                runner.fetch_add(1, Ordering::SeqCst);
+                behind_the_call();
+                Ok("deployed".to_string())
+            }),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(stop)
+        .with_steering_queue(Arc::clone(&steering))
+        .with_steering_observer(Arc::new(move |_: &[String]| {
+            reader.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(told_as_stopped(false, &mut runtime), "in the call: {in_the_call}");
+
+        let last = runtime.session().messages.last().expect("the words, or the result");
+        let told = message_contains_text(last, MID_TURN_STEER);
+        let (ran, read) = (ran.load(Ordering::SeqCst), read.load(Ordering::SeqCst));
+        let waits = steering.lock().expect("steering queue").len();
+        let expected = if in_the_call { (true, 1, 1, 0) } else { (false, 0, 0, 1) };
+        assert_eq!((told, ran, read, waits), expected, "in the call: {in_the_call}");
+    }
+}
+
+/// A stop between a whole answer and its calls. A helper's conversation is left
+/// without the answer, and a message that waits is not read: nobody has seen
+/// either. A session keeps the answer its person saw.
+#[test]
+fn a_stop_between_an_answer_and_its_calls_leaves_a_helper_without_the_answer() {
+    /// Raises the stop once an answer is counted, and sends a message with it.
+    struct StopsBehindAnAnswer(crate::hooks::HookAbortSignal, super::SteeringQueue);
+    impl telemetry::TelemetrySink for StopsBehindAnAnswer {
+        fn record(&self, event: TelemetryEvent) {
+            if matches!(&event, TelemetryEvent::SessionTrace(row) if row.name == "assistant_iteration_completed") {
+                self.1.lock().expect("steering queue").push(MID_TURN_STEER.to_string());
+                self.0.abort();
+            }
+        }
+    }
+
+    for session in [false, true] {
+        let stop = crate::hooks::HookAbortSignal::new();
+        let steering = super::SteeringQueue::default();
+        let hears = StopsBehindAnAnswer(stop.clone(), Arc::clone(&steering));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Asks(vec!["deploy"]),
+            StaticToolExecutor::new().register("deploy", |_| Ok("deployed".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(stop)
+        .with_steering_queue(Arc::clone(&steering))
+        .with_session_tracer(SessionTracer::new("a stop behind an answer", Arc::new(hears)));
+
+        assert!(told_as_stopped(session, &mut runtime), "a session: {session}");
+        let answered = runtime.session().messages.iter().any(|message| message.role == MessageRole::Assistant);
+        assert_eq!(answered, session, "a session: {session}");
+        assert_eq!(*steering.lock().expect("steering queue"), [MID_TURN_STEER], "a session: {session}");
+    }
+}
+
+/// A stop can come together with the provider's word that a request is too long. A
+/// helper folds all the same, also where the stop cuts off the hook in front of the
+/// fold, and is told as stopped behind it. A session's person is told what the
+/// provider said: see
+/// `streaming_concurrent_provider_error_returns_original_failure_on_legacy_path`.
+#[test]
+fn a_helper_stopped_in_a_refused_request_folds_and_is_told_as_stopped() {
+    struct RefusedMeanwhile(crate::hooks::HookAbortSignal);
+    impl ApiClient for RefusedMeanwhile {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if self.0.is_aborted() {
+                return Err(RuntimeError::new("agent cancelled"));
+            }
+            self.0.abort();
+            Err(RuntimeError::with_provider_error_class(
+                "prompt is too long",
+                crate::ProviderErrorClass::ContextOverflow,
+            ))
+        }
+    }
+
+    // How much a fold keeps is read from a variable that the tests beside this one set.
+    let _env = crate::test_env_lock();
+    for hooks in [Vec::new(), vec![shell_snippet("exit 0")]] {
+        let hooked = !hooks.is_empty();
+        let stop = crate::hooks::HookAbortSignal::new();
+        let mut session = Session::new();
+        session.messages = Arc::new(vec![asked(1_000), answered(1_000), asked(1_000), answered(1_000)]);
+        let config = RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::default().with_pre_compact(hooks));
+        let mut runtime = ConversationRuntime::new_with_features(
+            session,
+            RefusedMeanwhile(stop.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            &config,
+        )
+        .with_hook_abort_signal(stop);
+        runtime.set_context_window(20_000);
+
+        assert!(told_as_stopped(false, &mut runtime), "a hook in front of the fold: {hooked}");
+        assert!(runtime.session().compaction.is_some(), "folded, a hook in front of it: {hooked}");
+    }
+}
+
+/// A whole answer is played back to the screen, and a stop in the middle of that
+/// ends the turn without it. A helper has no screen: its answer is kept as it came.
+#[test]
+fn a_whole_answer_is_played_back_to_a_session_only() {
+    struct InTwoPieces;
+    impl ApiClient for InTwoPieces {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![
+                AssistantEvent::TextDelta("two files ".to_string()),
+                AssistantEvent::TextDelta("were found".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    for helper in [false, true] {
+        let stop = crate::hooks::HookAbortSignal::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            InTwoPieces,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(stop.clone());
+        runtime.helper_turn = helper;
+        let tokio_runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+
+        tokio_runtime.block_on(async {
+            // One block fits: the turn waits for the reader at each piece.
+            let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(1);
+            let turn = runtime.run_turn_streaming_to_end(
+                "count the files",
+                Vec::new(),
+                render_tx,
+                Arc::new(AllowAsyncPrompterForOverflow),
+            );
+            let stops_at_the_first_words = async {
+                while let Some(block) = render_rx.recv().await {
+                    if matches!(block, crate::message_stream::RenderBlock::TextDelta { .. }) {
+                        stop.abort();
+                    }
+                }
+            };
+            let _ = tokio::join!(turn, stops_at_the_first_words);
+        });
+
+        let kept = runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message_contains_text(message, "two files were found"));
+        assert_eq!(kept, helper, "a helper: {helper}");
+    }
+}
+
+/// A person whose first request failed sends the words again, so a session
+/// takes them back. Nobody sends a helper's: they stay for whoever asks it on.
+#[test]
+fn the_words_of_a_failed_first_request_stay_with_a_helper_only() {
+    struct FailingApi;
+    impl ApiClient for FailingApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Err(RuntimeError::new("400 bad request"))
+        }
+    }
+
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        FailingApi,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+
+    run_streaming_test_turn(&mut runtime, "count the files").expect_err("the request failed");
+    assert_eq!(runtime.session().messages.len(), 0, "a session's words");
+
+    runtime.run_turn("count the files").expect_err("the request failed");
+    let [kept] = runtime.session().messages.as_slice() else {
+        panic!("a helper's words: {:?}", runtime.session().messages);
+    };
+    assert!(message_contains_text(kept, "count the files"), "{kept:?}");
+
+    run_streaming_test_turn(&mut runtime, "and the folders").expect_err("the request failed");
+    assert_eq!(runtime.session().messages.len(), 1, "a session's words again");
+}
+
+/// Nobody answers a question on the screen of a helper, for it has none: its
+/// call goes to the tool like any other.
+#[test]
+fn a_helpers_question_is_left_to_the_tool() {
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        OneCall {
+            name: "AskUserQuestion",
+            input: r#"{"question":"Which one?"}"#.to_string(),
+            called: false,
+        },
+        StaticToolExecutor::new().register("AskUserQuestion", |_| Ok("the tool was asked".to_string())),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+
+    let summary = runtime.run_turn("choose one").expect("the turn");
+
+    let [result] = summary.tool_results.as_slice() else {
+        panic!("one result: {:?}", summary.tool_results);
+    };
+    assert!(
+        matches!(&result.blocks[0], ContentBlock::ToolResult { output, .. } if output == "the tool was asked"),
+        "{result:?}"
+    );
+}
+
+/// What a session's turn writes into a call is for its own screen: the id that ties
+/// what a command prints to its row, and the mark that a wait is over. A helper's
+/// call goes to its tool as it was asked. Some providers number the calls of every
+/// conversation alike, so with an id it would print into the person's.
+#[test]
+fn a_helpers_call_goes_to_its_tool_as_it_was_asked() {
+    for (name, input, mark) in [
+        ("bash", r#"{"command":"pwd"}"#, "__zo_tool_call_id"),
+        ("Sleep", r#"{"duration_ms":1}"#, "__zo_already_slept"),
+    ] {
+        for streaming in [false, true] {
+            let handed = Arc::new(Mutex::new(String::new()));
+            let seen = Arc::clone(&handed);
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneCall { name, input: input.to_string(), called: false },
+                StaticToolExecutor::new().register(name, move |input| {
+                    *seen.lock().expect("input") = input.to_string();
+                    Ok("done".to_string())
+                }),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                vec!["system".to_string()],
+            );
+
+            turn_by(streaming, &mut runtime);
+
+            let handed = handed.lock().expect("input");
+            assert_eq!(handed.contains(mark), streaming, "{name}, streaming={streaming}: {handed}");
+            assert_eq!(handed.as_str() == input, !streaming, "{name}, streaming={streaming}: {handed}");
+        }
+    }
+}
+
+/// A helper's last answer can fill a small window. The call its caller waits
+/// for is then asked for behind a fold, not given up.
+#[test]
+fn the_call_a_helper_ends_on_is_asked_for_where_its_answer_filled_the_window() {
+    struct LongAnswer;
+    impl ApiClient for LongAnswer {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if is_compaction_request(&request) {
+                return Ok(compaction_summary_events());
+            }
+            let event = if request.tool_choice.is_some() {
+                AssistantEvent::ToolUse {
+                    id: "so-1".to_string(),
+                    name: "StructuredOutput".to_string(),
+                    input: "{}".to_string(),
+                }
+            } else {
+                AssistantEvent::TextDelta("w".repeat(6_000 * 4))
+            };
+            Ok(vec![event, AssistantEvent::MessageStop])
+        }
+    }
+
+    let _store = HermeticTodoStore::pin();
+    let mut runtime = on_a_small_window(vec![asked(3_000), answered(3_000)], LongAnswer)
+        .with_structured_output_tool("StructuredOutput");
+
+    let summary = runtime.run_turn("report").expect("the turn");
+
+    let last = summary.assistant_messages.last().expect("an answer");
+    assert!(
+        matches!(&last.blocks[0], ContentBlock::ToolUse { name, .. } if name == "StructuredOutput"),
+        "the call was given up"
+    );
+}
+
 #[test]
 fn run_turn_preserves_work_when_max_tool_calls_is_exceeded() {
     // The tool-call budget stops the turn before the over-budget batch is
@@ -16283,7 +17182,7 @@ fn run_turn_preserves_work_when_max_tool_calls_is_exceeded() {
 
     // when
     let summary = runtime
-        .run_turn("burst", None)
+        .run_turn("burst")
         .expect("a tool-call budget cutoff must complete the turn, not error");
 
     // then
@@ -16305,41 +17204,6 @@ fn run_turn_preserves_work_when_max_tool_calls_is_exceeded() {
 }
 
 #[test]
-fn run_turn_preserves_work_when_deadline_is_exceeded() {
-    // A spawned sub-agent carries a wall-clock budget via `set_deadline`. With
-    // the deadline already passed, the loop stops at the first iteration boundary
-    // (before issuing any request) instead of running on and billing in the
-    // background. This is the orphan-user edge: the session so far is just the
-    // user input, so appending the synthetic assistant closer both preserves the
-    // turn and keeps it well-formed. The turn completes Ok(..) with
-    // `budget_exhausted = Deadline` rather than erroring. The streaming loop
-    // mirrors this same guard.
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_deadline(std::time::Instant::now());
-
-    let summary = runtime
-        .run_turn("anything", None)
-        .expect("a passed deadline must complete the turn, not error");
-    assert_eq!(summary.budget_exhausted, Some(BudgetExhausted::Deadline));
-    let messages = &runtime.session().messages;
-    let last = messages.last().expect("session has messages");
-    assert_eq!(last.role, MessageRole::Assistant);
-    assert!(
-        last.blocks.iter().any(|b| matches!(
-            b,
-            ContentBlock::Text { text } if text.contains("Time budget")
-        )),
-        "the terminal message must be the synthetic budget closer, got: {last:?}"
-    );
-}
-
-#[test]
 fn run_turn_leaves_budget_exhausted_none_on_a_natural_stop() {
     // Identity guard: a turn that ends naturally (clean text stop, no budget
     // tripped) must carry `budget_exhausted = None` so the new marker never
@@ -16353,7 +17217,7 @@ fn run_turn_leaves_budget_exhausted_none_on_a_natural_stop() {
     );
 
     let summary = runtime
-        .run_turn("hello", None)
+        .run_turn("hello")
         .expect("a clean turn completes");
 
     assert_eq!(summary.budget_exhausted, None);
@@ -16361,7 +17225,7 @@ fn run_turn_leaves_budget_exhausted_none_on_a_natural_stop() {
 
 #[test]
 fn streaming_turn_preserves_work_and_warns_when_deadline_is_exceeded() {
-    // The streaming loop mirrors the sync budget seam: a passed deadline stops
+    // The same guard as a screen shows it: a passed deadline stops
     // at the first iteration boundary (before any request), appends the
     // synthetic closer, emits a `System { Warn }` notice on the render channel,
     // and completes Ok(..) with `budget_exhausted = Deadline` — no rollback, no
@@ -16503,7 +17367,7 @@ fn run_turn_recovers_inline_after_empty_assistant_retries() {
 
     // when
     let summary = runtime
-        .run_turn("please answer", None)
+        .run_turn("please answer")
         .expect("empty completions should recover inline instead of dropping the turn");
 
     // then
@@ -16565,7 +17429,7 @@ fn run_turn_recovers_inline_after_thinking_only_retries() {
 
     // when
     let summary = runtime
-        .run_turn("please answer", None)
+        .run_turn("please answer")
         .expect("thinking-only completions should enter empty-response recovery");
 
     // then only the eventual user-visible answer is persisted (plus the
@@ -16603,7 +17467,7 @@ fn run_turn_records_fallback_when_empty_recovery_also_exhausts() {
     );
 
     let summary = runtime
-        .run_turn("please answer", None)
+        .run_turn("please answer")
         .expect("exhausted empty recovery should still preserve the turn");
 
     assert_eq!(summary.iterations, 6);
@@ -16627,7 +17491,7 @@ fn run_turn_records_fallback_when_empty_recovery_also_exhausts() {
     );
 }
 
-/// The headless loop walks the same ladder: a model whose every answer the
+/// A helper's turn walks the same ladder: a model whose every answer the
 /// provider called malformed hands the turn to the other provider's client,
 /// where the switch needs no question and one is installed.
 #[test]
@@ -16677,8 +17541,8 @@ fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
     runtime.set_classifier_fallback(crate::ClassifierFallback::Auto);
     runtime.set_quota_fallback_client(Some((Arc::new(OtherAnswers), "gpt-5.6-sol".to_string())));
 
-    let summary = runtime
-        .run_turn("please answer", None)
+    // The other provider's client asks for a runtime, and a helper's turn brings none.
+    let summary = run_blocking(async { runtime.run_turn("please answer") })
         .expect("the turn goes on at the other model");
 
     assert_eq!(summary.iterations, 6, "five asks of the model, one of the other");
@@ -16722,7 +17586,7 @@ fn a_failed_turn_is_traced_and_writes_no_self_improvement_candidate() {
     runtime.set_workspace_cwd(dir.path().to_path_buf());
 
     let error = runtime
-        .run_turn("hello", None)
+        .run_turn("hello")
         .expect_err("API failures should propagate");
     assert_eq!(error.to_string(), "upstream failed");
     assert_eq!(
@@ -16758,7 +17622,7 @@ fn run_turn_propagates_api_errors() {
 
     // when
     let error = runtime
-        .run_turn("hello", None)
+        .run_turn("hello")
         .expect_err("API failures should propagate");
 
     // then
@@ -20235,7 +21099,7 @@ fn the_last_iterations_of_a_budget_ask_for_the_report_and_the_final_one_forbids_
     .with_max_iterations(4);
 
     let summary = runtime
-        .run_turn("map the edges", None)
+        .run_turn("map the edges")
         .expect("the capped turn completes on the model's report");
 
     let requests = requests.lock().unwrap();
@@ -20406,7 +21270,7 @@ fn acting_outputs() -> Vec<(String, String)> {
     ]
 }
 
-/// The synchronous loop's seam: with no seat, or a seat that answers nothing,
+/// The seam in a helper's turn: with no seat, or a seat that answers nothing,
 /// every result the model reads is the tool's own output to the byte. The
 /// command guard is handed the command today's rule cannot prove read-only —
 /// with its folder and the first line of the person's words — before it runs,
@@ -20421,12 +21285,12 @@ fn the_tool_guards_leave_every_result_to_the_byte_unless_they_act() {
         ("read-1".to_string(), GUARDED_READ_OUTPUT.to_string()),
     ];
     let mut runtime = guarded_runtime(None);
-    runtime.run_turn(GUARDED_TASK, None).expect("turn runs");
+    runtime.run_turn(GUARDED_TASK).expect("turn runs");
     assert_eq!(guarded_outputs(&runtime.session.messages), own, "no seat: the tools' own bytes");
 
     let silent = Arc::new(RecordingGuard::answering(None, crate::TextGuard::default()));
     let mut runtime = guarded_runtime(Some(Arc::clone(&silent) as Arc<dyn crate::ToolGuardSeat>));
-    runtime.run_turn(GUARDED_TASK, None).expect("turn runs");
+    runtime.run_turn(GUARDED_TASK).expect("turn runs");
     assert_eq!(guarded_outputs(&runtime.session.messages), own, "a seat that answers nothing");
     {
         let commands = silent.commands.lock().expect("commands");
@@ -20457,7 +21321,7 @@ fn the_tool_guards_leave_every_result_to_the_byte_unless_they_act() {
     let (guard, command_note) = acting_guard();
     let acting = Arc::new(RecordingGuard::answering(Some(command_note), guard));
     let mut runtime = guarded_runtime(Some(acting as Arc<dyn crate::ToolGuardSeat>));
-    runtime.run_turn(GUARDED_TASK, None).expect("turn runs");
+    runtime.run_turn(GUARDED_TASK).expect("turn runs");
     assert_eq!(guarded_outputs(&runtime.session.messages), acting_outputs());
 }
 
@@ -21843,7 +22707,7 @@ fn words_the_classifier_lets_through_after_a_standing_decline_go_through() {
     let _ = fs::remove_dir_all(&cwd);
 }
 
-/// The headless loop's provider: declines every turn request naming
+/// The provider of a helper's turn: declines every turn request naming
 /// `category`, answers a compaction's summary, and keeps what it was sent.
 struct DecliningSyncClient {
     category: Option<&'static str>,
@@ -21871,9 +22735,9 @@ impl ApiClient for DecliningSyncClient {
     }
 }
 
-/// The headless loop walks the same ladder and keeps the same memory: turn two
-/// of a `zo -p`-style session asks once, and the answer it records — the
-/// headless result — is the words of a standing decline; so does turn three,
+/// A helper's turns walk the same ladder and keep the same memory: turn two
+/// asks once, and the answer it records — what its caller reads — is the
+/// words of a standing decline; so does turn three,
 /// the next bare `continue` (t-16786).
 #[test]
 fn the_sync_loop_surfaces_a_standing_decline_at_once_too() {
@@ -21904,7 +22768,7 @@ fn the_sync_loop_surfaces_a_standing_decline_at_once_too() {
         })
     };
 
-    runtime.run_turn(DECLINED_LAST_WORDS, None).expect("turn one surfaces its decline");
+    runtime.run_turn(DECLINED_LAST_WORDS).expect("turn one surfaces its decline");
     assert_eq!(kinds(0), vec![false, false, true, false]);
     assert_eq!(
         last_text(&runtime).as_deref(),
@@ -21913,7 +22777,7 @@ fn the_sync_loop_surfaces_a_standing_decline_at_once_too() {
     );
     let sent = requests.lock().expect("requests").len();
 
-    runtime.run_turn(CONTINUE_WORDS, None).expect("turn two surfaces its decline");
+    runtime.run_turn(CONTINUE_WORDS).expect("turn two surfaces its decline");
     assert_eq!(kinds(sent), vec![false], "asked once");
     assert_eq!(
         last_text(&runtime).as_deref(),
@@ -21925,7 +22789,7 @@ fn the_sync_loop_surfaces_a_standing_decline_at_once_too() {
     // nothing, and the decline it kept still carries turn one's compaction.
     let sent = requests.lock().expect("requests").len();
     // Other words than turn two's, so one request; refusal_repeat_tests keeps the same words again (t-57512).
-    runtime.run_turn("계속", None).expect("turn three surfaces its decline");
+    runtime.run_turn("계속").expect("turn three surfaces its decline");
     assert_eq!(
         kinds(sent),
         vec![false],
@@ -21967,9 +22831,9 @@ fn invocation_limits_survive_nested_turn_boundaries() {
     let mut runtime = ConversationRuntime::new(Session::new(), CountApi(calls.clone()), StaticToolExecutor::new(),
         PermissionPolicy::new(PermissionMode::ReadOnly), vec!["system".into()]);
     runtime.set_invocation_limits(Some(2), None);
-    assert_eq!(runtime.run_turn("phase one", None).unwrap().budget_exhausted, None);
-    assert_eq!(runtime.run_turn("phase two", None).unwrap().budget_exhausted, None);
-    assert_eq!(runtime.run_turn("phase three", None).unwrap().budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(runtime.run_turn("phase one").unwrap().budget_exhausted, None);
+    assert_eq!(runtime.run_turn("phase two").unwrap().budget_exhausted, None);
+    assert_eq!(runtime.run_turn("phase three").unwrap().budget_exhausted, Some(BudgetExhausted::Iterations));
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the third phase must not open a provider request");
 }
 
@@ -21988,8 +22852,8 @@ fn invocation_usage_carries_nested_phases_into_the_next_outer_prompt() {
         PermissionPolicy::new(PermissionMode::ReadOnly), vec!["system".into()]);
     let mut runtime = make_runtime(Session::new());
     runtime.set_invocation_limits(Some(3), Some(24));
-    runtime.run_turn("first outer prompt: plan phase", None).unwrap();
-    let last_phase = runtime.run_turn("first outer prompt: verify phase", None).unwrap();
+    runtime.run_turn("first outer prompt: plan phase").unwrap();
+    let last_phase = runtime.run_turn("first outer prompt: verify phase").unwrap();
     assert_eq!(last_phase.iterations, 1, "a subturn summary alone undercounts the outer work");
     let (used_iterations, used_tokens) = runtime.invocation_usage();
     assert_eq!((used_iterations, used_tokens), (Some(2), Some(16)));
@@ -21997,8 +22861,8 @@ fn invocation_usage_carries_nested_phases_into_the_next_outer_prompt() {
     // consumed account across that rebuild instead of using the last summary.
     let mut replacement = make_runtime(runtime.session().clone());
     replacement.set_invocation_limits(Some(3 - used_iterations.unwrap()), Some(24 - used_tokens.unwrap()));
-    assert_eq!(replacement.run_turn("second outer prompt", None).unwrap().budget_exhausted, None);
-    let exhausted = replacement.run_turn("third outer prompt", None).unwrap();
+    assert_eq!(replacement.run_turn("second outer prompt").unwrap().budget_exhausted, None);
+    let exhausted = replacement.run_turn("third outer prompt").unwrap();
     assert!(exhausted.budget_exhausted.is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 3, "nested phases and a new model cannot replenish the account");
 }
@@ -22881,12 +23745,11 @@ fn wire_model_backpressure_select_drop_preserves_compaction_notice_without_dupli
 }
 
 /// The preamble rides every steer into the history that each later request
-/// reads again, so it keeps its rules in few words: 409 characters, against
-/// 740 for the wording before 2026-11-05.
+/// reads again, so it keeps its rules in few words: 279 characters.
 #[test]
 fn the_steering_preamble_keeps_its_rules_in_few_words() {
     let length = super::STEERING_PREAMBLE.chars().count();
-    assert!(length <= 450, "the steering preamble grew to {length} characters");
+    assert!(length <= 300, "the steering preamble grew to {length} characters");
 }
 
 /// Each request a conversation sends must open with the prefix the request
@@ -23113,7 +23976,7 @@ fn assert_only_the_read_only_tool_ran(ran: &Arc<Mutex<Vec<String>>>) {
 fn a_tool_found_after_the_policy_was_built_is_judged_at_the_grade_it_declares() {
     let ran = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = a_read_only_session_that_finds_tools_later(&ran);
-    runtime.run_turn("search the docs", None).expect("the turn");
+    runtime.run_turn("search the docs").expect("the turn");
     assert_only_the_read_only_tool_ran(&ran);
 }
 
@@ -23193,7 +24056,7 @@ fn a_tool_listed_again_is_judged_at_the_grade_it_declares_now() {
     fs::create_dir_all(&cwd).expect("workspace");
     runtime.set_workspace_cwd(cwd);
 
-    runtime.run_turn("search the docs twice", None).expect("the turn");
+    runtime.run_turn("search the docs twice").expect("the turn");
 
     let ran = ran.lock().expect("calls");
     assert_eq!(*ran, [r#"mcp__docs__search {"query":"1"}"#], "a tool that destroys ran in a read-only session");
@@ -23538,7 +24401,7 @@ fn a_hook_written_for_a_tool_refuses_a_call_to_it_made_through_the_wrapper() {
         if streaming {
             run_one_streaming_turn(&mut runtime);
         } else {
-            let summary = runtime.run_turn("do it", None).expect("the turn goes on after a refusal");
+            let summary = runtime.run_turn("do it").expect("the turn goes on after a refusal");
             let ContentBlock::ToolResult { is_error, output, .. } = &summary.tool_results[0].blocks[0] else {
                 panic!("expected a tool result");
             };
@@ -23561,7 +24424,7 @@ fn a_hook_written_for_a_tool_refuses_a_call_to_it_made_through_the_wrapper() {
         if streaming {
             run_one_streaming_turn(&mut runtime);
         } else {
-            runtime.run_turn("do it", None).expect("the turn");
+            runtime.run_turn("do it").expect("the turn");
         }
         assert_eq!(ran.lock().expect("calls").len(), 1, "streaming={streaming}: a hook for Bash is not this call's");
     }
@@ -23601,7 +24464,7 @@ fn an_input_a_hook_rewrote_for_a_call_through_the_wrapper_is_the_one_that_runs()
     let by_name = runtime.run_pre_tool_use_hook("bash", r#"{"command":"ls"}"#);
     assert_eq!(by_name.updated_input(), Some(r#"{"command":"git status"}"#));
 
-    runtime.run_turn("do it", None).expect("the turn");
+    runtime.run_turn("do it").expect("the turn");
     let ran = ran.lock().expect("calls");
     let [(name, input)] = ran.as_slice() else {
         panic!("ran {ran:?}");
@@ -23716,7 +24579,7 @@ fn the_tool_guards_read_a_call_made_through_the_wrapper() {
         if streaming {
             run_one_streaming_turn(&mut runtime);
         } else {
-            runtime.run_turn("do it", None).expect("the turn");
+            runtime.run_turn("do it").expect("the turn");
         }
         let heard: Vec<String> = commands.lock().expect("commands").iter().map(|ask| ask.command.clone()).collect();
         assert_eq!(heard, ["rm -rf build"], "streaming={streaming}");
@@ -23733,7 +24596,7 @@ fn the_tool_guards_read_a_call_made_through_the_wrapper() {
         if streaming {
             run_one_streaming_turn(&mut runtime);
         } else {
-            runtime.run_turn("do it", None).expect("the turn");
+            runtime.run_turn("do it").expect("the turn");
         }
         let read: Vec<(String, crate::TextSource)> =
             texts.lock().expect("texts").iter().map(|ask| (ask.tool_name.clone(), ask.source)).collect();
@@ -23956,6 +24819,40 @@ fn pre_compact_denial_blocks_auto_compaction() {
     assert!(allowed_runtime.apply_auto_compaction(cfg).is_some());
 }
 
+/// Over the request budget a fold is a session's last way out, and no hook holds
+/// it back. A helper's guard still folds in front of its request, so there a hook
+/// may, in front of a request and behind the last answer.
+#[test]
+fn a_hook_may_hold_back_a_helpers_fold_over_the_budget() {
+    let _store = HermeticTodoStore::pin();
+    let hold = shell_snippet(r#"printf '{"decision":"block","reason":"not now"}'"#);
+    let hooks = RuntimeHookConfig::default().with_pre_compact(vec![hold]);
+    let config = RuntimeFeatureConfig::default().with_hooks(hooks);
+    for (helper, behind_the_answer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut session = Session::new();
+        session.messages = Arc::new(vec![asked(4_000); 6]);
+        let mut runtime = ConversationRuntime::new_with_features(
+            session,
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            &config,
+        );
+        runtime.set_context_window(20_000);
+        runtime.helper_turn = helper;
+
+        let (shown, ids) = (nobody(), BlockIdGen::default());
+        let folded = if behind_the_answer {
+            run_blocking(runtime.maybe_auto_compact_streaming(&shown, &ids))
+        } else {
+            run_blocking(runtime.maybe_auto_compact_preflight_streaming(&shown, &ids))
+        };
+
+        assert_eq!(folded.is_none(), helper, "behind the answer: {behind_the_answer}");
+    }
+}
+
 fn review_hooks_from_settings(settings: &serde_json::Value) -> RuntimeFeatureConfig {
     let dir = tempfile::tempdir().expect("settings folder");
     let home = dir.path().join("home");
@@ -24077,6 +24974,46 @@ fn hook_review_streaming_keeps_the_configured_question() {
     assert_eq!(*questions.lock().unwrap(), 1);
 }
 
+/// A `PermissionRequest` hook answers for the person at the prompt. Nobody is at
+/// a helper's: its call is refused, and the hook is not asked.
+#[test]
+fn a_permission_hook_allows_nothing_in_a_helpers_turn() {
+    let _lock = crate::test_env_lock();
+    let dir = tempfile::tempdir().expect("scratch folder");
+    let asked = dir.path().join("asked");
+    let config = review_hooks_from_settings(&serde_json::json!({"hooks":{"PermissionRequest":[
+        shell_snippet(&format!(
+            r#"touch '{}'; printf '{{"hookSpecificOutput":{{"decision":{{"behavior":"allow"}}}}}}'"#,
+            asked.display()
+        ))
+    ]}}));
+    let ran_and_asked = |helper: bool| {
+        let mut runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            OneCall { name: "deploy", input: "{}".to_string(), called: false },
+            StaticToolExecutor::new().register("deploy", |_| Ok("deployed".to_string())),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+            &config,
+        );
+        let summary = if helper {
+            runtime.run_turn("ship it").expect("the turn")
+        } else {
+            let questions = Arc::new(Mutex::new(0));
+            let (tx, _rx) = tokio::sync::mpsc::channel(256);
+            let front = Arc::new(CountedLastingAllow(Arc::clone(&questions)));
+            let summary = run_blocking(runtime.run_turn_streaming_with_images("ship it", vec![], tx, front))
+                .expect("the turn");
+            assert_eq!(*questions.lock().unwrap(), 0, "the hook answered");
+            summary
+        };
+        let refused = matches!(&summary.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error: true, .. });
+        (!refused, fs::remove_file(&asked).is_ok())
+    };
+    assert_eq!(ran_and_asked(false), (true, true), "a session's call");
+    assert_eq!(ran_and_asked(true), (false, false), "a helper's call");
+}
+
 #[test]
 fn hook_review_guard_reads_and_labels_the_replacement() {
     let _todo = HermeticTodoStore::pin();
@@ -24090,7 +25027,7 @@ fn hook_review_guard_reads_and_labels_the_replacement() {
         ),
     );
     runtime.hook_runner = crate::HookRunner::new(hooks);
-    runtime.run_turn(GUARDED_TASK, None).expect("fixture turn");
+    runtime.run_turn(GUARDED_TASK).expect("fixture turn");
     let asks = seat.texts.lock().expect("text questions");
     assert_eq!(asks.len(), 1);
     assert!(asks[0].head.contains("replacement text"), "{:?}", asks[0]);

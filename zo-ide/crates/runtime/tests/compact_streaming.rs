@@ -129,9 +129,9 @@ fn compactable_runtime<C: ApiClient>(api: C) -> ConversationRuntime<C, StaticToo
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    runtime.run_turn("a", None).expect("turn a");
-    runtime.run_turn("b", None).expect("turn b");
-    runtime.run_turn("c", None).expect("turn c");
+    runtime.run_turn("a").expect("turn a");
+    runtime.run_turn("b").expect("turn b");
+    runtime.run_turn("c").expect("turn c");
     runtime
 }
 
@@ -744,13 +744,13 @@ async fn compact_streaming_stops_waiting_for_a_summary_that_never_ends() {
     assert!(reason.contains("not done after"), "the reason names the deadline: {reason}");
 }
 
-// ── t-69472: the sync road's summary has the same deadline ──────────────────
+// ── t-69472: a sync client's summary has the same deadline ──────────────────
 //
-// A helper's own turns run on the sync road (`run_turn`), and so do their
+// A helper's own turns (`run_turn`) ask a sync client, and so do their
 // compactions: the summary was waited on with no deadline at all. The client
 // is now asked to give the request up at t-68694's deadline
 // (`ApiClient::stream_within`); the local summary folds the conversation, one
-// line on stderr — the sync road's only screen — says so, and the turn goes on.
+// line on stderr — a helper's only screen — says so, and the turn goes on.
 
 /// Set in the child run of the sync turn's test: the child runs the turn, and
 /// the parent reads the child's stderr.
@@ -852,7 +852,7 @@ fn run_a_sync_turn_with_an_endless_summary() {
             vec!["system".to_string()],
         )
         .with_auto_compaction_input_tokens_threshold(100_000);
-        let summary = runtime.run_turn("C69472 survey", None);
+        let summary = runtime.run_turn("C69472 survey");
         let _ = done_tx.send((summary, Arc::clone(&runtime.session().messages)));
     });
     let (summary, messages) = done_rx
@@ -896,7 +896,7 @@ fn run_a_sync_turn_with_an_endless_summary() {
 /// line says what happened, and the turn goes on to its answer with the
 /// finished helper's report kept.
 ///
-/// The sync road has no render channel: its line is a `[zo]` line on stderr,
+/// The sync road has no screen: its line is a `[zo]` line on stderr,
 /// so the test runs the turn in a child of its own binary and reads it there.
 #[test]
 fn an_endless_summary_in_a_sync_turn_is_cut_at_its_deadline_and_the_turn_goes_on() {
@@ -1008,7 +1008,7 @@ fn a_sync_turn_request_longer_than_the_summary_deadline_is_not_cut() {
         vec!["system".to_string()],
     );
     conversation
-        .run_turn("C69472 think it through", None)
+        .run_turn("C69472 think it through")
         .expect("the long turn ends with its answer");
 
     assert!(

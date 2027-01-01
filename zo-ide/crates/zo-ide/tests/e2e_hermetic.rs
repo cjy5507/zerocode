@@ -4090,9 +4090,9 @@ async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
         "the spawn must name the turn that paid for it"
     );
 
-    // The timing ledger joins on the same key. Only the streaming turn loop
-    // feeds it — a row is written from the probe-channel stamps — and a
-    // spawned agent runs the sync loop, which mirrors no blocks
+    // The timing ledger joins on the same key. A row is written from the
+    // probe-channel stamps, and a spawned agent's client hands over a whole
+    // answer, which leaves none
     // (`StreamStamps::left_the_runtime`). So the child's waits are on its
     // manifest, not here; what this ledger must never do is write a row that
     // names no attempt, because such a row joins to nothing.
@@ -7838,7 +7838,9 @@ async fn e2e_an_opened_group_holds_as_calls_join_it_and_shows_a_running_calls_ou
     let (_frames, watcher) = watch_frames(&address, &session).await;
     run.send(b"Run three slow checks\r").unwrap();
     // The first call has ended and the second runs: the group has a row and a link.
-    run.wait_for_screen("Ran 1 command", usize::from(ROWS), TEST_TIMEOUT);
+    // (`Ran 1 command` alone also stands before the second begins, and a click
+    // on a group of one finished call opens that call with it.)
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 1 command") && shows(rows, "running echo first-1"));
     run.send(b"my draft").unwrap();
     wait_for_rows(&mut run, ROWS, |rows| shows(rows, "my draft"));
     let (groups, calls) = step_ids(&run.snapshot_output());
@@ -13384,6 +13386,17 @@ async fn e2e_reserved_implementation_refusal_is_followed_by_inline_work() {
     assert!(!screen.lines().any(|line| line.contains("Spawn ") && line.contains("failed")), "a policy verdict is not drawn as a failure:\n{screen}");
 }
 
+/// Stays in front until zo has recorded that the background command failed,
+/// twenty seconds at most. What the next request says of that end then hangs on
+/// the record and not on how busy the machine is.
+fn until_the_end_is_recorded(layout: &Layout) -> String {
+    format!(
+        "i=0; while ! grep -qs '\"status\":\"failed\"' '{}'/projects/*/state/{}/*.json && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; sleep 0.2; printf boundary-ready",
+        layout.state.display(),
+        runtime::task_registry::BACKGROUND_TASK_STORE_DIR,
+    )
+}
+
 /// t-3000: a server dies while another tool is running. Its next request,
 /// transcript, session state and a reopened `TaskOutput` all retain the fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13391,7 +13404,7 @@ async fn e2e_background_exit_reaches_next_boundary_and_persisted_task_output() {
     let layout = Layout::new();
     let service = ScriptedAnthropicService::tool_calls(&[
         ("bash", serde_json::json!({"command":"sleep 0.15; printf 'server-last-diagnostic\\n'; exit 7", "run_in_background":true})),
-        ("bash", serde_json::json!({"command":"sleep 1; printf boundary-ready"})),
+        ("bash", serde_json::json!({"command": until_the_end_is_recorded(&layout)})),
     ], "background-boundary-finished-marker").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     run.wait_for(READY, TEST_TIMEOUT);
@@ -13427,7 +13440,7 @@ async fn e2e_headless_background_exit_reaches_the_model_at_a_tool_boundary() {
     let layout = Layout::new();
     let service = ScriptedAnthropicService::tool_calls(&[
         ("bash", serde_json::json!({"command":"sleep 0.15; printf headless-tail; exit 9", "run_in_background":true})),
-        ("bash", serde_json::json!({"command":"sleep 1; printf boundary-ready"})),
+        ("bash", serde_json::json!({"command": until_the_end_is_recorded(&layout)})),
     ], "headless-background-finished").await.unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
         &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Run a background command and check it.\n/exit\n").unwrap();
